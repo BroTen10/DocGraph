@@ -971,12 +971,60 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] 候选召回结合名称、描述、来源上下文、字段邻域和历史负知识。
-- [ ] 唯一高置信且无冲突时自动匹配并沉淀 alias。
-- [ ] 新概念可 provisional_active，不阻塞规则编译；高风险执行前仍需验证门。
-- [ ] 多候选接近或覆盖冲突时生成 Finding。
-- [ ] reject 保留 tombstone、来源和理由，防止同类再次升级。
-- [ ] 人工不可直接维护全局别名表；人工选择写成 Resolution，由服务生成数据变更。
+- [x] 候选召回结合名称、描述、来源上下文、字段邻域和历史负知识。
+- [x] 唯一高置信且无冲突时自动匹配并沉淀 alias。
+- [x] 新概念可 provisional_active，不阻塞规则编译；高风险执行前仍需验证门。
+- [x] 多候选接近或覆盖冲突时生成 Finding。
+- [x] reject 保留 tombstone、来源和理由，防止同类再次升级。
+- [x] 人工不可直接维护全局别名表；人工选择写成 Resolution，由服务生成数据变更。
+
+> **完成记录（2026-11-22）**：commit `9e1b7e5`（数据层）、`e2ba7f4`（核心）、`02bfe79`（入口收口）、`1772249`（前端）。
+> 新增第 13 张表 `ontology_candidates`、`services/ontology_resolver.py`、`routers/ontology_candidates.py`、`migrations/ontology_candidates_v1.py`；
+> 改 `rule_compiler*.py` / `prompt_templates.py` / `settings_service.py` / `check_intent_service.py` / `doc_normalizer.py` /
+> `field_binding_service.py` / `rule_import_service.py` / `review_judge.py` / `routers/{doc_types,check_intents}.py` / `constants.py` + 前端两页。
+> 测试：`tests/test_ontology_resolver.py`（47）+ `tests/test_ontology_resolution_api.py`（8）+ 前端 111；
+> 全量 `pytest tests -q` → 997 passed / 14 skipped（基线 940/13）。
+> 独立 Reviewer 首轮判 **有条件通过**，4 项阻塞 + 6 项非阻塞**已全部修复**。
+>
+> **现状取证（真实规模）**：`DOC_TYPE_ALIASES` **2 类型/5 别名**、`FIELD_ALIASES` **3 类型/14 条**（S3 基线逐字冻结）；
+> 新意图在 `resolve_or_register` 未命中即 `pending_review`（开关 `rules.auto_confirm_new_check_intents` 默认 False）；
+> 新文档类型在 `rule_import_service.py:1793` 与 `routers/doc_types.py:542` 硬编码 `pending_review`；
+> `promote_bindings` 原本**直接**写 `dt.field_aliases`（无 provenance / 无 Resolution / 无撤销）。
+>
+> **关键设计**：
+> 1. **五维领域中立召回**（name 0.34 / neighborhood 0.24 / context 0.18 / description 0.14 / pedigree 0.10），
+>    缺维权重重归一，`basis=partial`（<3 维）硬上限 0.80；`fold_name` 是唯一归一源，解析器零业务字面量与 CJK 常量。
+> 2. **负知识三档**：精确 tombstone **硬过滤**（不建不升级、只 `tombstone_hits+1`）；目标被 tombstone 从候选剔除；
+>    同族（fold ≥0.8）**软降权 ×0.60 且禁自动匹配但不硬过滤**——避免把合法新概念静默丢掉；`hits≥3` 发**非阻塞**提醒防永久静音。
+> 3. **唯一别名写入器 + 写路径闸门**：新增必须 `authorized`、**删除一律放行**；自动匹配**只写别名、绝不合并/删除概念**，可撤销。
+> 4. **新阶段 `ontology_resolution`**（`semantic_dedup` 之后、`finding` 之前）：只裁决歧义带，**零歧义 ⇒ 零 LLM 调用**；
+>    LLM 失败/漏答一律 blocking，**绝不冒充 matched_existing 或 novel**；零 refs 也写 `skipped` 行；截断产 run 级 blocking `ontology_scan_truncated`。
+> 5. **裁决出口闭环**：新增 `ontology-candidates` 的 list/detail/resolution（`undo`/`provide_term`/`reject`），
+>    服务层同步 E1.2 `resolve_finding`——**这是"人工不可直接维护别名表"红线成立的前提：拆旧入口的同时必须建新入口**。
+> 6. 四个 KNOB（`ontology.auto_match_threshold=0.86` 等）进编译配置哈希 ⇒ `COMPILER_IDEMPOTENCY_VERSION` **3→4**；
+>    两个新提示词 key ⇒ `COMPILER_PROMPT_KEYS` 10→12；**未新增 mode key**（仍 10 个）。
+>
+> **审查修掉的 4 项阻塞（都是真实缺陷）**：
+> ① `kind="field"` 的 registry 查不到 `("field",…)` ⇒ 自动匹配**永远写不进别名**、新类型字段清单全暗（静默丢知识）；
+> ② 新检查意图"不再 pending_review"是**死代码**（无生产调用方传 mode，编译器也不观测 check_intent）；
+> ③ `detect-from-rules` 的 live 分支**从不 `commit`**（只 `close()` ⇒ 回滚，却返回"已发现新类型"）；
+> ④ 裁决后半段**生产不可达**（无 resolution 路由、undo 函数零调用方、`status="new"` 无赋值点）。
+> 非阻塞 6 项一并修：截断补 run 级 blocking Finding、`ontology_gap` 接线、三道守卫补强并**如实声明边界**、
+> `promote_bindings` 授权改由服务推导且非 live 不写、测试弱断言、新类型字段沉淀路径。
+>
+> **偏离与边界（如实登记）**：
+> - 4 个 API DTO 去掉别名字段并 `extra="forbid"` ⇒ **旧客户端带别名字段会 422**（发布说明必须写清）。
+> - `ontology_candidates` 的 `first_run_id/last_run_id/resolution_id` **不加外键**：加单列 FK 会让 E1.1 的
+>   "逆依赖序 drop 生命周期表再重建"报 `DependentObjectsStillExist`（已实测）；孤儿引用清理登记 **E8**。
+> - **"shadow 零知识资产写入"的适用范围**：仅对**编译器 ontology 阶段**与 `promote_bindings(mode≠live)` 成立；
+>   旧链路的意图/类型 `pending_review` 登记在 off/shadow 仍会发生（E1 兼容行为），切流归 **E8.3**。
+> - **组合语义**：本体写入只看编译器模式，因此 `parser_v2_mode=on` + `lifecycle_v2_mode=off` 时**仍会写 live 注册表**——
+>   切换 runbook 必须两个开关同进同出。
+> - 守卫（S1 赋值点/AST、S2 请求体 schema、S3 constants 别名规模+摘要）是**回归探针而非完备防线**，
+>   抓不到动态属性名/`__dict__` 反射/ORM 事件/动态 `create_model`（已在源码 docstring 逐条写明）。
+>
+> **登记给后续 Task**：`ontology_publish_blockers_for_run` 的**发布门接线**归 **E2.7**（本轮只提供函数，未改 `evaluate_publish_gate`）；
+> 本体候选的**前端治理卡片**归 **E6.3**；E5 证据型晋升；E8.2 迁移两张遗留别名表数据；E8 清理无 FK 的孤儿引用。
 
 ## Task E2.7：实现原子发布服务与版本 API
 
