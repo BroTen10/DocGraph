@@ -111,7 +111,11 @@ COMPILER_SETTING_KEYS: tuple[str, ...] = (MIN_CONFIDENCE_KNOB, REPAIR_MAX_ROUNDS
 COMPILER_PIPELINE_VERSION = "compiler-v2"
 
 #: 幂等键 / 编译配置哈希的算法版本（算法一变就升版）。
-COMPILER_IDEMPOTENCY_VERSION = 1
+#: v2（E2.4）：validator 阶段新增声明式字段校验，校验计划摘要进配置哈希——
+#: 同一材料在同一 Skill 快照下必须命中同一 run，Skill 校验声明一变就必须换幂等键。
+#: **升版契约**：``rule_validation_engine.PLAN_DIGEST_VERSION`` 与它必须**同批**升版
+#: （plan digest 是配置哈希的输入，两者算法同时变才谈得上"键的含义可对账"）。
+COMPILER_IDEMPOTENCY_VERSION = 2
 
 #: 幂等键载荷的域分隔标识（Q4：与 E1.3 影子键**不碰撞**）。
 COMPILER_IDEMPOTENCY_DOMAIN = "rule_compiler_v2"
@@ -151,6 +155,14 @@ VALIDATOR_FINDING_TYPES: Mapping[str, str] = {
     "e21_source_ref_unresolvable": "source_uncovered",
     "e21_source_ref_sha_invalid": "source_uncovered",
     "e21_clause_source_missing": "source_uncovered",
+    # E2.4：声明式字段/规则值校验（Q4 映射表；词表冻结在 rule_validation_engine）
+    "e24_field_value_out_of_range": "executability_violation",
+    "e24_field_value_not_allowed": "format_violation",
+    "e24_field_value_forbidden": "format_violation",
+    "e24_field_missing": "missing_value",
+    "e24_field_length_out_of_range": "format_violation",
+    "e24_field_type_mismatch": "executability_violation",
+    "e24_field_condition_unmet": "logical_contradiction",
 }
 
 #: 表②：validator **warning** 码 → Finding 类型。
@@ -160,6 +172,8 @@ VALIDATOR_WARNING_TYPES: Mapping[str, str] = {
     "e21_warn_value_type_unknown": "uncertainty",
     "e21_warn_evidence_requirement_unmapped": "evidence_plan_unresolved",
     "e21_warn_statement_too_long": "format_violation",
+    # E2.4：plan 级"未执行"出口（unsupported / 未迁移），固定**非阻塞**（R4/R5）
+    "e24_field_check_unsupported": "uncertainty",
 }
 
 #: validator error / warning 的默认类型（**全兜底**：未登记码走这里，绝不 KeyError）。
@@ -933,11 +947,29 @@ _MAX_EVIDENCE_PATHS = 20
 
 
 def _issue_ref(issue: Any) -> dict[str, Any]:
-    return {
+    ref: dict[str, Any] = {
         "rule_id": str(getattr(issue, "rule_id", "") or ""),
         "field_path": str(getattr(issue, "field_path", "") or ""),
         "message": str(getattr(issue, "message", "") or "")[:240],
     }
+    details = getattr(issue, "details", None)
+    if isinstance(details, Mapping):
+        check_id = details.get("check_id")
+        # E2.4：同一 reason_code 可由多个 check 触发 —— 证据里必须能区分
+        if isinstance(check_id, str) and check_id:
+            ref["check_id"] = check_id[:64]
+    return ref
+
+
+def _issue_discriminator(issue: Any, rule_id: str) -> str:
+    """Q4b：``details["discriminator"]`` 优先（``reason_code:check_id``），否则回落 ``rule_id``。"""
+
+    details = getattr(issue, "details", None)
+    if isinstance(details, Mapping):
+        value = details.get("discriminator")
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:128]
+    return rule_id
 
 
 def batch_index_from_path(field_path: str) -> int | None:
@@ -980,24 +1012,27 @@ def findings_from_validator_report(report: Any, *, refs: Any) -> tuple[FindingDr
     同一候选的同一 ``rule_id`` 合并为一条 Finding（证据里保留全部 ``field_path``），
     因此"同一条硬契约在 5 个字段上同时违反"不会产生 5 条噪音 Finding；
     ``target_ref`` = 候选指纹，未登记的码走默认类型（**零 KeyError**）。
+
+    Q4b：``discriminator`` 优先取 ``issue.details["discriminator"]``（``reason_code:check_id``），
+    因此同一候选上**两条不同 check** 各自成条 Finding（e21 结论没有该键 ⇒ 行为不变）。
     """
 
     resolved = _coerce_refs(refs)
-    grouped: dict[tuple[int | None, str], list[Any]] = {}
-    order: list[tuple[int | None, str]] = []
+    grouped: dict[tuple[int | None, str, str], list[Any]] = {}
+    order: list[tuple[int | None, str, str]] = []
     for index, issue in _collect_issues(report):
         rule_id = str(getattr(issue, "rule_id", "") or "")
         if not rule_id:
             continue
-        key = (index, rule_id)
+        key = (index, rule_id, _issue_discriminator(issue, rule_id))
         if key not in grouped:
             grouped[key] = []
             order.append(key)
         grouped[key].append(issue)
 
     drafts: list[FindingDraft] = []
-    for index, rule_id in order:
-        issues = grouped[(index, rule_id)]
+    for index, rule_id, discriminator in order:
+        issues = grouped[(index, rule_id, discriminator)]
         severity = str(getattr(issues[0], "severity", "error") or "error")
         candidate = resolved.by_index(index)
         if candidate is None:
@@ -1008,6 +1043,24 @@ def findings_from_validator_report(report: Any, *, refs: Any) -> tuple[FindingDr
             {"kind": "validator_rule", "ref": _issue_ref(issue)}
             for issue in issues[:_MAX_EVIDENCE_PATHS]
         ]
+        impact: dict[str, Any] = {
+            "occurrences": len(issues),
+            "field_paths": [
+                str(getattr(issue, "field_path", "") or "")
+                for issue in issues[:_MAX_EVIDENCE_PATHS]
+            ],
+            "stage": "validator",
+        }
+        check_ids = sorted(
+            {
+                str(getattr(issue, "details", {}).get("check_id"))
+                for issue in issues
+                if isinstance(getattr(issue, "details", None), Mapping)
+                and getattr(issue, "details", {}).get("check_id")
+            }
+        )
+        if check_ids:
+            impact["check_ids"] = check_ids[:_MAX_EVIDENCE_PATHS]
         drafts.append(
             FindingDraft(
                 finding_type=_validator_type(rule_id, severity),
@@ -1016,16 +1069,9 @@ def findings_from_validator_report(report: Any, *, refs: Any) -> tuple[FindingDr
                 blocking=_validator_blocking(rule_id, severity),
                 target_kind=target_kind,
                 target_ref=target_ref,
-                discriminator=rule_id,
+                discriminator=discriminator,
                 evidence=tuple(evidence),
-                impact={
-                    "occurrences": len(issues),
-                    "field_paths": [
-                        str(getattr(issue, "field_path", "") or "")
-                        for issue in issues[:_MAX_EVIDENCE_PATHS]
-                    ],
-                    "stage": "validator",
-                },
+                impact=impact,
                 recommended_action="ast_patch" if severity == "error" else None,
                 candidate_no=candidate.candidate_no if candidate is not None else None,
                 stage="validator",
@@ -1650,6 +1696,7 @@ def build_compiler_config_hash(
     prompt_snapshot: Mapping[str, Any] | None,
     settings: Mapping[str, Any] | None,
     skill_snapshot: Sequence[Mapping[str, Any]] | None,
+    validation_plan_digest: str | None = None,
 ) -> str:
     """编译器配置哈希（**不含** api_key、**不含** feature flags、**不含**提示词正文）。
 
@@ -1689,6 +1736,8 @@ def build_compiler_config_hash(
             key: {"sha256": _template_digest(key)} for key in COMPILER_PROMPT_KEYS
         },
         "settings": {key: knobs.get(key) for key in COMPILER_SETTING_KEYS},
+        # E2.4：字段校验计划摘要（None = 本次编译没有声明式字段校验）
+        "field_validation": {"plan_digest": validation_plan_digest},
         "skills": [
             {
                 "id": str(item.get("id") or ""),

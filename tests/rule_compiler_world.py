@@ -476,6 +476,7 @@ def compile_for(
     llm: FakeLLM | None = None,
     correlation_id: str | None = "corr-e23",
     skill_snapshot: Sequence[Mapping[str, Any]] = (),
+    validation_specs: Sequence[Mapping[str, Any]] = (),
     source_metadata: Mapping[str, Any] | None = None,
 ) -> Compiled:
     """建规则集（+ 可选设置）→ 跑一次完整编译，返回可断言句柄。"""
@@ -505,6 +506,7 @@ def compile_for(
         flags_snapshot={"flags": {rc.COMPILER_MODE_KEY: mode}},
         correlation_id=correlation_id,
         skill_snapshot=skill_snapshot,
+        validation_specs=tuple(validation_specs),
         source_metadata=dict(source_metadata or {}),
         run_failed=run_failed,
         force=force,
@@ -572,8 +574,6 @@ __all__ = [
     "World",
     "clause_map_for",
     "compile_for",
-    "critic_response",
-    "critic_verdict",
     "new_rule_set",
     "parser_response",
     "passing_script",

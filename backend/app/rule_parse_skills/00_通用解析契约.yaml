@@ -55,23 +55,57 @@ content:
       quantity: 0
       time_days: 0
 
+  # validations：E2.4 —— 声明式可执行校验（check 子树）。
+  # 这是一次性等价迁移：条目只是把原来的自然语言语义写成领域中立谓词，
+  # 没有新增任何判定知识；新增/放宽约束一律禁止（由 G1/G4 守卫冻结）。
+  # check 只在「旧导入链路的原始规则形状」上求值（applies_to: legacy_rule）：
+  # 规范 AST 侧的同名约束由结构契约（E2.1）负责，不重复判定。
   validations:
     - field: tolerance.amount_percent
       rule: 值必须在 0-100 之间
       message: 金额容差 '{value}' 超出 0-100 范围，请修正
       severity: error
+      status: active
+      applies_to:
+        - legacy_rule
+      check:
+        id: tolerance.amount_percent.range
+        op: numeric_range
+        path: $.tolerance.amount_percent
+        min: 0
+        max: 100
     - field: tolerance.weight_kg
       rule: 值必须 >= 0
       message: 重量容差 '{value}' 不得小于 0
       severity: error
+      status: active
+      applies_to:
+        - legacy_rule
+      check:
+        id: tolerance.weight_kg.non_negative
+        op: numeric_range
+        path: $.tolerance.weight_kg
+        min: 0
     - field: tolerance.quantity
       rule: 值必须 >= 0
       message: 数量容差 '{value}' 不得小于 0
       severity: error
+      status: retired
+      retired_reason: 规范侧已由结构契约覆盖（tolerance.value 必须为有限非负数）；本键退役后旧链路对**显式负值**不再拦截（defaults 只在键缺失时兜底为 0），该等价缺口登记给 E2.6 由本体与语义审查补位
+      superseded_by: e21_tolerance_invalid
+      deferred_to: E2.6
     - field: tolerance.time_days
       rule: 值必须 >= 0
       message: 时间容差 '{value}' 不得小于 0
       severity: error
+      status: active
+      applies_to:
+        - legacy_rule
+      check:
+        id: tolerance.time_days.non_negative
+        op: numeric_range
+        path: $.tolerance.time_days
+        min: 0
 
   text_preprocessing:
     - type: replace

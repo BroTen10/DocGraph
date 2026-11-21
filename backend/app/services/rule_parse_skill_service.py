@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -27,9 +27,33 @@ from ..schemas.rule_parse_skill import (
     SkillLearnRequest,
 )
 from .rule_service import get_rule_set
+from .rule_validation_engine import audit_skill_growth
 from .settings_service import get_prompt
 
 LEARN_SKILL_NAME = "经验修正（自动累积）"
+
+#: E2.4（G4）：人工维护面的写入闸门文案（用户可见，服务层负责措辞；引擎只出违规码）
+_GROWTH_REJECTED = (
+    "禁止通过 Skill 新增人工维护的解析期条目（field_mappings / term_normalization / "
+    "text_preprocessing）：{detail}。"
+    "解析期别名归一请走检查项与字段绑定、术语与本体由 LLM 维护的通道；"
+    "字段值约束请写成声明式 check（同一 validations 条目内），提示词经验请改 prompt_instructions。"
+    "确需收紧时可以只做删除或子集，不允许新增或改写映射目标。"
+)
+
+
+def _reject_manual_growth(previous: Any, incoming: Any) -> None:
+    """写路径单调不增闸门（E2.4 / G4）：新增键或条目一律拒绝。
+
+    - ``previous`` 为上一版内容（新建时传 ``None``/``{}``）；
+    - 判据是"相对上一版单调不增"，**不需要时间戳**；
+    - ``defaults`` 按 R3 只进指标不进硬闸门；``validations``（含 ``check``）与
+      ``prompt_instructions`` 不受限。
+    """
+
+    violations = audit_skill_growth(previous, incoming)
+    if violations:
+        raise ValueError(_GROWTH_REJECTED.format(detail="；".join(violations[:5])))
 
 
 def list_skills(
@@ -114,6 +138,7 @@ def create_skill(
     if get_rule_set(db, tenant_id, rule_set_id) is None:
         raise ValueError("规则集不存在")
     content = payload.resolved_content()
+    _reject_manual_growth(None, content.model_dump(mode="json"))
     skill = RuleParseSkill(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -165,9 +190,14 @@ def update_skill(
             for k, v in data.items():
                 setattr(copy, k, v)
             if new_content is not None:
-                copy.content = new_content.model_dump(mode="json")
+                incoming = new_content.model_dump(mode="json")
+                _reject_manual_growth(copy.content, incoming)
+                copy.content = incoming
                 copy.version += 1
         else:
+            if new_content is not None:
+                # 新建租户副本：基线 = 内置原文（副本不得比内置多出任何人工条目）
+                _reject_manual_growth(skill.content, new_content.model_dump(mode="json"))
             copy = RuleParseSkill(
                 tenant_id=tenant_id,
                 rule_set_id=rule_set_id,
@@ -194,7 +224,9 @@ def update_skill(
     for k, v in data.items():
         setattr(skill, k, v)
     if new_content is not None:
-        skill.content = new_content.model_dump(mode="json")
+        incoming = new_content.model_dump(mode="json")
+        _reject_manual_growth(skill.content, incoming)
+        skill.content = incoming
         skill.version += 1  # 只有内容变化才递增版本
     db.commit()
     db.refresh(skill)
@@ -333,6 +365,7 @@ def learn_from_correction(
     if not added:
         raise ValueError("该修正经验已存在于 Skill 中，未重复添加")
 
+    _reject_manual_growth(target.content, content)
     content["prompt_instructions"] = existing + added
     target.content = content
     target.version += 1
@@ -445,6 +478,7 @@ def consolidate_experience_skill(
     if not merged:
         raise ValueError("归并结果为空（经验保持原样）")
 
+    _reject_manual_growth(target.content, content)
     content["prompt_instructions"] = merged
     target.content = content
     target.version += 1

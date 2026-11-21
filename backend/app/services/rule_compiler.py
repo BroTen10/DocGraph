@@ -132,6 +132,16 @@ from .rule_compiler_stages import (
     stop_reason,
 )
 from .rule_lifecycle_hash import hash_canonical_ast
+from .rule_validation_engine import (
+    SHAPE_CANONICAL_AST,
+    CandidateView,
+    FieldValidationOutcome,
+    ValidationPlan,
+    compile_validation_plan,
+    empty_legacy_dependency,
+    evaluate_candidates,
+    merge_validation_report,
+)
 from .rule_lifecycle_service import (
     RUN_TERMINAL_STATUSES,
     recompute_run_stats,
@@ -186,6 +196,22 @@ _MAX_PAYLOAD_ITEMS = 50
 # ============================================================================
 
 
+def build_validation_plan(specs: Any) -> ValidationPlan | None:
+    """把冻结点快照编译成校验计划（**永不抛**：非法输入退化为"没有约束"）。
+
+    只走纯函数：编译器不读 DB、不读 Skill 表（Q8：快照冻结、运行中不漂移）。
+    """
+
+    if not specs:
+        return None
+    try:
+        plan = compile_validation_plan(specs, shape=SHAPE_CANONICAL_AST)
+    except Exception:  # noqa: BLE001 - 计划不可用只降级，绝不影响编译终态（R8）
+        logger.warning("字段校验计划编译失败（按无字段校验运行）", exc_info=True)
+        return None
+    return plan
+
+
 @dataclass(frozen=True)
 class CompileRequest:
     """一次编译请求（``clause_map_result`` 来自 E2.2；模式只从 ``flags_snapshot`` 读）。"""
@@ -201,6 +227,9 @@ class CompileRequest:
     pipeline_version: str = COMPILER_PIPELINE_VERSION
     task_id: str | None = None
     skill_snapshot: Sequence[Mapping[str, Any]] = ()
+    #: E2.4：字段校验**声明快照**（来自 Skill validations[]，由调用方在快照时刻冻结）。
+    #: 编译器内不读 DB，只按这份数据编译纯内存计划（Q8）。
+    validation_specs: Sequence[Mapping[str, Any]] = ()
     source_metadata: Mapping[str, Any] = field(default_factory=dict)
     #: 上游提取 / Clause Map 失败：覆盖门前置（E2.2 登记：``gate_passed`` 必须与
     #: ``status == "ok"`` 合取，``run_failed`` 一票否决）
@@ -271,6 +300,7 @@ class CompilerCapture:
         duplicate: bool = False,
         run_failed: bool = False,
         clause_map_result: Any = None,
+        validation_plan: ValidationPlan | None = None,
     ) -> None:
         self.tenant_id = tenant_id
         self.rule_set_id = rule_set_id
@@ -290,6 +320,9 @@ class CompilerCapture:
         self.duplicate = bool(duplicate)
         self.run_failed = bool(run_failed)
         self.clause_map_result = clause_map_result
+        #: E2.4：字段校验计划（纯内存、由 validation_specs 在快照时刻编译；异常一律降级为 None）
+        self.validation_plan: ValidationPlan | None = validation_plan
+        self.field_validation_degraded = False
 
         # 阶段产物（跨轮累积）
         self.parser = ParserOutput()
@@ -1746,13 +1779,37 @@ def _run_validator_stage(
         return
     # 硬契约：显式 compiler 模式 + 完整批次（绝不按页拆）
     report = validate_batch(asts, mode="compiler")
+    # E2.4：同一 validator 阶段内执行声明式字段校验（**不新增 stage**，Q8），
+    # 结论以批次级形状并入报告；plan 级"未执行"提示只在 attempt==1 发一条。
+    outcome = _run_field_validation(capture, asts, attempt=attempt)
+    if outcome is not None and outcome.issues:
+        report = merge_validation_report(report, outcome)
     capture.validation_report = report
     refs = capture.candidate_refs(candidate_nos)
     per_candidate = {
         int(candidate_no): _candidate_issue_counts(report, index)
         for index, candidate_no in enumerate(candidate_nos)
     }
-    status = "ok"
+    status = "ok" if outcome is None or outcome.status != "degraded" else "degraded"
+    payload: dict[str, Any] = {
+        "attempt": attempt,
+        "round": round_no,
+        "candidates": len(asts),
+        "errors": int(report.errors),
+        "warnings": int(report.warnings),
+        "mode": report.mode,
+        "error_codes": sorted(
+            {issue.rule_id for issue in report.error_issues}
+        )[:_MAX_PAYLOAD_ITEMS],
+        "warning_codes": sorted(
+            {issue.rule_id for issue in report.warning_issues}
+        )[:_MAX_PAYLOAD_ITEMS],
+    }
+    if outcome is not None:
+        # Q6①：字段校验结论与人工 Skill 依赖度只落 validator 阶段行 payload，
+        # **绝不**写 run.stats（recompute_run_stats 会整字典覆盖）。
+        payload["field_validation"] = outcome.as_payload()
+        payload["legacy_dependency"] = dict(outcome.counts)
     _write_stage(
         capture,
         StageRecord(
@@ -1762,20 +1819,7 @@ def _run_validator_stage(
             reason_code=None,
             input_digest=base_input,
             output_digest=digest_payload(report.as_dict()),
-            payload={
-                "attempt": attempt,
-                "round": round_no,
-                "candidates": len(asts),
-                "errors": int(report.errors),
-                "warnings": int(report.warnings),
-                "mode": report.mode,
-                "error_codes": sorted(
-                    {issue.rule_id for issue in report.error_issues}
-                )[:_MAX_PAYLOAD_ITEMS],
-                "warning_codes": sorted(
-                    {issue.rule_id for issue in report.warning_issues}
-                )[:_MAX_PAYLOAD_ITEMS],
-            },
+            payload=payload,
             model_snapshot=capture.model_snapshot,
             prompt_snapshot=capture.prompt_snapshot,
             duration_ms=int((time.monotonic() - started) * 1000),
@@ -1818,6 +1862,45 @@ def _run_validator_stage(
     drafts = findings_from_validator_report(report, refs=refs)
     if drafts:
         _write_findings(capture, drafts)
+
+
+def _run_field_validation(
+    capture: CompilerCapture,
+    asts: Sequence[Any],
+    *,
+    attempt: int,
+) -> FieldValidationOutcome | None:
+    """E2.4：在既有 validator 阶段内执行字段校验（**异常只降级**，绝不改 run 终态）。
+
+    - 计划为空 ⇒ ``None``（零额外 payload、零行为变化）；
+    - 候选下标**按 AST 位置**书写（与 ``capture.current_nos`` 一一对齐；缺失候选跳位
+      但下标不压缩，否则批次级结论会挂到错误的候选上）；
+    - ``attempt == 1`` 才携带 plan 级"未执行"提示（每 run 一条）。
+    """
+
+    plan = getattr(capture, "validation_plan", None)
+    if plan is None:
+        return None
+    views: list[CandidateView] = []
+    for index, ast in enumerate(asts):
+        if isinstance(ast, Mapping):
+            views.append(CandidateView.from_canonical_ast(ast, index=index))
+    try:
+        return evaluate_candidates(
+            views, plan, include_plan_issues=(attempt == 1)
+        )
+    except Exception:  # noqa: BLE001 - 引擎异常只降级，绝不打断编译（R8）
+        capture.field_validation_degraded = True
+        logger.warning("字段校验执行失败（降级为 degraded）", exc_info=True)
+        return FieldValidationOutcome(
+            status="degraded",
+            counts=empty_legacy_dependency(),
+            plan_digest=str(getattr(plan, "digest", "") or ""),
+            candidates=len(views),
+            unsupported=tuple(getattr(plan, "unsupported", ()) or ()),
+            unmigrated=tuple(getattr(plan, "unmigrated", ()) or ()),
+            check_ids=tuple(getattr(plan, "check_ids", ()) or ()),
+        )
 
 
 def _write_findings(capture: CompilerCapture, drafts: Sequence[FindingDraft]) -> int:
@@ -2760,12 +2843,16 @@ def begin_compilation(
         skills = [
             skill_identity(item) for item in (request.skill_snapshot or ())
         ]
+        validation_plan = build_validation_plan(request.validation_specs)
         config_hash = build_compiler_config_hash(
             pipeline_version=request.pipeline_version,
             model_snapshot=model_snapshot,
             prompt_snapshot=prompt_snapshot,
             settings=settings,
             skill_snapshot=skills,
+            validation_plan_digest=(
+                validation_plan.digest if validation_plan is not None else None
+            ),
         )
         idempotency_key = compute_compiler_idempotency_key(
             tenant_id=request.tenant_id,
@@ -2795,6 +2882,7 @@ def begin_compilation(
                 idempotency_key=idempotency_key,
                 duplicate=True,
                 run_failed=request.run_failed,
+                validation_plan=validation_plan,
             )
         retry_of = (
             _latest_attempt(
@@ -2858,6 +2946,7 @@ def begin_compilation(
             idempotency_key=idempotency_key,
             run_failed=request.run_failed,
             clause_map_result=request.clause_map(),
+            validation_plan=validation_plan,
         )
         return capture
     except Exception:

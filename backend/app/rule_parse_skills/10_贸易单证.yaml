@@ -39,15 +39,25 @@ content:
       信息准确性: 30
       时间逻辑: 40
 
+  # validations：E2.4 —— 两条自然语言校验显式退役（不新增判定知识）：
+  # ① 检查类别闭集与"检查项可注册新名称"的开放词表冲突，归一与否定知识改由本体层负责；
+  # ② 比较关系的自然语言判定需要 structure.semantic 标记才能数据化，规范侧已由结构契约覆盖。
+  # 迁移期本包的 field_mappings / defaults 保持不变（只做别名归一，不做判定）。
   validations:
     - field: check_category
       rule: 值必须属于 齐套性、基础判断、信息准确性、时间逻辑
       message: 检查类别 '{value}' 非法
       severity: error
+      status: retired
+      retired_reason: 闭集枚举与开放词表冲突（检查项允许注册新名称），把合法类别写死会拒绝新知识；归一与否定知识改由本体层判定
+      deferred_to: E2.6
     - field: rule_text
       rule: 信息准确性和时间逻辑规则必须包含明确比较关系
       message: 规则缺少可判定的比较关系
       severity: error
+      status: retired
+      retired_reason: 自然语言比较关系判定需要 structure.semantic 标记才能数据化；规范侧已由结构契约的算子与比较侧检查覆盖
+      superseded_by: e21_operator_missing
 
   domain_context:
     glossary:

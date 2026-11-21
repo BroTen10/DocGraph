@@ -43,6 +43,7 @@ from ..observability import (
     current_correlation_id,
     normalize_correlation_id,
 )
+from .rule_validation_engine import LEGACY_DEPENDENCY_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -552,6 +553,15 @@ def record_import_summary(
         counts["source_row_covered"] = _int(coverage.get("covered_rows"))
         counts["source_row_missing"] = _list_len(coverage.get("missing_rows"))
         counts["source_row_unexpected"] = _list_len(coverage.get("unexpected_rows"))
+    # E2.4：人工 Skill 依赖度（8 键）。**不新增** reason_code / event_type：
+    # 折算进既有的 import_summary 事件，键名与 rule_validation_engine 的词表一一对应。
+    dependency = (payload or {}).get("legacy_dependency")
+    if isinstance(dependency, dict):
+        for key in LEGACY_DEPENDENCY_KEYS:
+            value = dependency.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                continue
+            counts[key] = max(0, int(value))
     report = (payload or {}).get("conflict_report")
     if isinstance(report, dict):
         counts["defect_total"] = _int(report.get("total_defects"))

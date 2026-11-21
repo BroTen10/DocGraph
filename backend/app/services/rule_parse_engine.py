@@ -27,10 +27,43 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ValidationRule:
+    """Skill 声明的一条校验（旧四键保持不变；E2.4 新增声明式可执行体与迁移状态）。"""
+
     field: str
     rule: str
     severity: str = "error"
     message: str = ""
+    # ---- E2.4：``check`` 是既有条目的**新增可选子键**；无 check 的条目行为与今天完全一致 ----
+    check: dict[str, Any] | None = None
+    status: str = "active"
+    retired_reason: str = ""
+    superseded_by: str = ""
+    deferred_to: str = ""
+    applies_to: list[str] | None = None
+
+    def as_entry(self) -> dict[str, Any]:
+        """还原成 ``validations[]`` 条目（供校验引擎编译；无新键时与旧形状逐字一致）。"""
+
+        item: dict[str, Any] = {
+            "field": self.field,
+            "rule": self.rule,
+            "severity": self.severity,
+        }
+        if self.message:
+            item["message"] = self.message
+        if self.check is not None:
+            item["check"] = copy.deepcopy(self.check)
+        if self.status and self.status != "active":
+            item["status"] = self.status
+        if self.retired_reason:
+            item["retired_reason"] = self.retired_reason
+        if self.superseded_by:
+            item["superseded_by"] = self.superseded_by
+        if self.deferred_to:
+            item["deferred_to"] = self.deferred_to
+        if self.applies_to:
+            item["applies_to"] = list(self.applies_to)
+        return item
 
 
 @dataclass
@@ -207,6 +240,19 @@ def directive_to_content(directive: RuleParseDirective) -> dict:
         item = {"field": rule.field, "rule": rule.rule, "severity": rule.severity}
         if rule.message:
             item["message"] = rule.message
+        # E2.4：新键原样回写（缺省时不出现，保证旧条目的镜像形状不变）
+        if rule.check is not None:
+            item["check"] = copy.deepcopy(rule.check)
+        if rule.status and rule.status != "active":
+            item["status"] = rule.status
+        if rule.retired_reason:
+            item["retired_reason"] = rule.retired_reason
+        if rule.superseded_by:
+            item["superseded_by"] = rule.superseded_by
+        if rule.deferred_to:
+            item["deferred_to"] = rule.deferred_to
+        if rule.applies_to:
+            item["applies_to"] = list(rule.applies_to)
         validations.append(item)
 
     return {
@@ -234,11 +280,23 @@ def _merge_content(directive: RuleParseDirective, content: dict) -> None:
 
     for v in (content.get("validations") or []):
         if isinstance(v, dict):
+            check_spec = v.get("check")
+            applies_to = v.get("applies_to")
             directive.validations.append(ValidationRule(
                 field=v.get("field", ""),
                 rule=v.get("rule", ""),
                 severity=v.get("severity", "error"),
                 message=v.get("message", ""),
+                check=copy.deepcopy(check_spec) if isinstance(check_spec, dict) else None,
+                status=str(v.get("status") or "active"),
+                retired_reason=str(v.get("retired_reason") or ""),
+                superseded_by=str(v.get("superseded_by") or ""),
+                deferred_to=str(v.get("deferred_to") or ""),
+                applies_to=(
+                    [str(item) for item in applies_to]
+                    if isinstance(applies_to, (list, tuple))
+                    else None
+                ),
             ))
 
     for step in (content.get("text_preprocessing") or []):
@@ -267,31 +325,58 @@ def _deep_merge_dict(base: dict, override: dict) -> None:
             base[k] = copy.deepcopy(v)
 
 
-def apply_text_preprocessing(text: str, steps: list[PreprocessStep]) -> str:
-    """对原始规则文本执行预处理步骤。"""
+def apply_text_preprocessing(
+    text: str, steps: list[PreprocessStep], *, stats: dict[str, int] | None = None
+) -> str:
+    """对原始规则文本执行预处理步骤。
+
+    ``stats["legacy_skill_preprocess_total"]`` 记的是**已执行的替换步数**（成功走到
+    ``re.sub`` 的步），**不是命中次数**——正则未匹配到文本也 +1。它衡量"这条链路还在
+    依赖人工写的预处理"，因此不参与退役判据（判据只看三类真实命中 + 未迁移数）。
+    """
+
     for step in steps:
         if step.type == "replace" and step.pattern:
             try:
                 text = re.sub(step.pattern, step.replacement, text)
             except re.error as e:
                 logger.warning("文本预处理正则错误: %s → %s", step.pattern, e)
+            else:
+                if stats is not None:
+                    stats["legacy_skill_preprocess_total"] = (
+                        int(stats.get("legacy_skill_preprocess_total", 0)) + 1
+                    )
     return text
 
 
-def apply_field_mappings(rules: list[dict], mappings: dict[str, dict[str, str]]) -> list[dict]:
-    """对解析后的规则逐条应用字段映射。"""
+def apply_field_mappings(
+    rules: list[dict],
+    mappings: dict[str, dict[str, str]],
+    *,
+    stats: dict[str, int] | None = None,
+) -> list[dict]:
+    """对解析后的规则逐条应用字段映射（``stats`` 记真实替换次数 = 对人工映射的依赖度）。"""
+
     if not mappings:
         return rules
 
     for rule in rules:
         for field_name, mapping in mappings.items():
             if field_name in rule and isinstance(rule[field_name], str):
-                rule[field_name] = mapping.get(rule[field_name], rule[field_name])
+                mapped = mapping.get(rule[field_name], rule[field_name])
+                if mapped != rule[field_name] and stats is not None:
+                    stats["legacy_skill_mapping_hit"] = (
+                        int(stats.get("legacy_skill_mapping_hit", 0)) + 1
+                    )
+                rule[field_name] = mapped
     return rules
 
 
-def apply_defaults(rules: list[dict], defaults: dict) -> list[dict]:
-    """对解析后的规则应用默认值（仅在字段缺失或 null 时填充）。"""
+def apply_defaults(
+    rules: list[dict], defaults: dict, *, stats: dict[str, int] | None = None
+) -> list[dict]:
+    """对解析后的规则应用默认值（仅在字段缺失或 null 时填充；``stats`` 记填充次数）。"""
+
     if not defaults:
         return rules
 
@@ -304,6 +389,10 @@ def apply_defaults(rules: list[dict], defaults: dict) -> list[dict]:
         for k, v in tol_defaults.items():
             if k not in tol or tol[k] is None:
                 tol[k] = v
+                if stats is not None:
+                    stats["legacy_skill_default_applied"] = (
+                        int(stats.get("legacy_skill_default_applied", 0)) + 1
+                    )
         if tol_defaults:
             rule["tolerance"] = tol
 
@@ -312,12 +401,22 @@ def apply_defaults(rules: list[dict], defaults: dict) -> list[dict]:
         cc = rule.get("check_category", "")
         if cc in pri_defaults and ("priority" not in rule or rule.get("priority") is None):
             rule["priority"] = pri_defaults[cc]
+            if stats is not None:
+                stats["legacy_skill_default_applied"] = (
+                    int(stats.get("legacy_skill_default_applied", 0)) + 1
+                )
 
     return rules
 
 
-def apply_term_normalization(rules: list[dict], normalization: dict[str, list[str]]) -> list[dict]:
-    """对规则文本中的术语做归一化替换。"""
+def apply_term_normalization(
+    rules: list[dict],
+    normalization: dict[str, list[str]],
+    *,
+    stats: dict[str, int] | None = None,
+) -> list[dict]:
+    """对规则文本中的术语做归一化替换（``stats`` 记命中的变体数）。"""
+
     if not normalization:
         return rules
 
@@ -327,6 +426,10 @@ def apply_term_normalization(rules: list[dict], normalization: dict[str, list[st
             continue
         for canonical, variants in normalization.items():
             for v in variants:
+                if v and v in text and stats is not None:
+                    stats["legacy_skill_normalization_hit"] = (
+                        int(stats.get("legacy_skill_normalization_hit", 0)) + 1
+                    )
                 text = text.replace(v, canonical)
         rule["rule_text"] = text
 

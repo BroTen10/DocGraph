@@ -39,6 +39,13 @@ from .rule_parse_engine import (
     apply_text_preprocessing,
 )
 from .rule_import_task import ImportProgress, update_task
+from .rule_validation_engine import (
+    SHAPE_LEGACY_RULE,
+    CandidateView,
+    compile_validation_plan,
+    empty_legacy_dependency,
+    evaluate_candidates,
+)
 from .settings_service import get_prompt, get_setting
 from .doc_normalizer import (
     normalize_doc_type as _norm_doc_type,
@@ -872,6 +879,54 @@ def _open_shadow_capture(
         return None
 
 
+# ============ E2.4：Skill 字段校验的缺陷出口 ============
+# 缺陷 type 沿用既有自由词表（rule_defects 只按 severity 分桶），这里给出稳定细分名，
+# 便于"错误/警告"页签与指标按类型对账。
+_VALIDATION_DEFECT_TYPES: dict[str, str] = {
+    "e24_field_value_out_of_range": "field_value_invalid",
+    "e24_field_value_not_allowed": "field_value_invalid",
+    "e24_field_value_forbidden": "field_value_invalid",
+    "e24_field_length_out_of_range": "field_value_invalid",
+    "e24_field_type_mismatch": "field_value_type",
+    "e24_field_missing": "field_value_missing",
+    "e24_field_condition_unmet": "field_condition_unmet",
+}
+
+#: 缺陷描述的最大长度（与 Finding 的 message 上限一致，避免超长业务值进库）
+_MAX_VALIDATION_TEXT = 240
+
+
+def _validation_defect_text(issue: Any) -> str:
+    """校验失败 → 规则缺陷描述（保留 Skill 声明文案，附定位用的 check id）。"""
+
+    details = getattr(issue, "details", None) or {}
+    check_id = str(details.get("check_id") or "").strip()
+    message = str(getattr(issue, "message", "") or "").strip()
+    text = f"字段校验未通过：{message}" if message else "字段校验未通过"
+    if check_id:
+        text += f"（校验项 {check_id}）"
+    return text[:_MAX_VALIDATION_TEXT]
+
+
+def _validation_plan_warning(outcome: Any) -> str:
+    """计划级**非阻塞**提示（R4/R5）：未执行的声明必须可见，否则等于静默丢弃。"""
+
+    unsupported = len(getattr(outcome, "unsupported", ()) or ())
+    unmigrated = len(getattr(outcome, "unmigrated", ()) or ())
+    parts: list[str] = []
+    if unsupported:
+        parts.append(f"{unsupported} 条校验声明形状不合法、本次未执行")
+    if unmigrated:
+        parts.append(
+            f"{unmigrated} 条校验仍是自然语言描述、本次未执行（迁移期只统计不判定）"
+        )
+    detail = "；".join(parts) or "部分校验声明本次未执行"
+    return (
+        f"Skill 字段校验：{detail}。请把它们改写成声明式 check（或显式标记 retired），"
+        "新增判定知识请走本体/修正通道，不要继续往 Skill 里加人工条目"
+    )
+
+
 def import_rules_from_text(
     db: Session,
     tenant_id: uuid.UUID,
@@ -924,9 +979,14 @@ def import_rules_from_text(
     covered_source_refs: set[str] = set()
     source_warnings: list[str] = []
 
+    # E2.4：legacy dependency 计数（8 键；**绝不**写 run.stats，见 Q6 裁决）
+    legacy_dependency = empty_legacy_dependency()
+
     # 应用文本预处理（如果指定了 directive）
     if directive:
-        raw_text = apply_text_preprocessing(raw_text, directive.text_preprocessing)
+        raw_text = apply_text_preprocessing(
+            raw_text, directive.text_preprocessing, stats=legacy_dependency
+        )
 
     llm = get_llm_client()
     doc_types_str = "、".join(
@@ -1057,11 +1117,15 @@ def import_rules_from_text(
                     imported_rules=0, import_errors=0,
                     message=f"正在入库 {len(raw_rules)} 条规则…")
 
-    # 应用 Skill 后处理：字段映射、默认值、术语归一化
+    # 应用 Skill 后处理：字段映射、默认值、术语归一化（E2.4：三类 hit 进指标）
     if directive:
-        raw_rules = apply_field_mappings(raw_rules, directive.field_mappings)
-        raw_rules = apply_defaults(raw_rules, directive.defaults)
-        raw_rules = apply_term_normalization(raw_rules, directive.term_normalization)
+        raw_rules = apply_field_mappings(
+            raw_rules, directive.field_mappings, stats=legacy_dependency
+        )
+        raw_rules = apply_defaults(raw_rules, directive.defaults, stats=legacy_dependency)
+        raw_rules = apply_term_normalization(
+            raw_rules, directive.term_normalization, stats=legacy_dependency
+        )
 
     # 按全局 rule_index 建立 defects 索引
     defects_by_rule: dict[int, list[dict]] = {}
@@ -1069,6 +1133,36 @@ def import_rules_from_text(
         ri = d.get("rule_index")
         if ri is not None and isinstance(ri, int):
             defects_by_rule.setdefault(ri, []).append(d)
+
+    # E2.4：执行 Skill 声明的**声明式**字段校验（后处理之后 = 引擎看到的就是最终入库值）。
+    # 只有携带 validations 的 directive 才构造计划：无 directive 的直调路径零额外行为。
+    validation_warnings: list[str] = []
+    if directive and directive.validations:
+        validation_plan = compile_validation_plan(
+            [rule.as_entry() for rule in directive.validations],
+            shape=SHAPE_LEGACY_RULE,
+        )
+        validation_outcome = evaluate_candidates(
+            [
+                CandidateView.from_legacy_rule(item, index=index)
+                for index, item in enumerate(raw_rules)
+            ],
+            validation_plan,
+        )
+        for key, value in validation_outcome.counts.items():
+            legacy_dependency[key] = max(int(legacy_dependency.get(key, 0)), int(value))
+        for issue in validation_outcome.candidate_issues:
+            position = issue.details.get("candidate_index")
+            if isinstance(position, int) and 0 <= position < len(raw_rules):
+                defects_by_rule.setdefault(position, []).append(
+                    {
+                        "type": _VALIDATION_DEFECT_TYPES.get(issue.rule_id, "field_check"),
+                        "severity": issue.severity,
+                        "description": _validation_defect_text(issue),
+                    }
+                )
+        if validation_outcome.plan_level_issues:
+            validation_warnings.append(_validation_plan_warning(validation_outcome))
 
     imported: list[dict] = []
     errors: list[str] = []
@@ -1656,7 +1750,7 @@ def import_rules_from_text(
     source_coverage, coverage_warnings = _compute_source_coverage(
         source_rows, covered_source_refs
     )
-    import_warnings = list(dict.fromkeys(source_warnings + coverage_warnings))
+    import_warnings = list(dict.fromkeys(source_warnings + coverage_warnings + validation_warnings))
 
     # ③ 未登记字段：汇总为导入告警（明细已作为 info 缺陷挂在对应规则上）
     if unknown_field_refs:
@@ -1694,6 +1788,8 @@ def import_rules_from_text(
         "new_check_categories": registered_intents,
         "import_warnings": import_warnings,
         "source_coverage": source_coverage,
+        # E2.4：人工 Skill 依赖度（8 键；旧键集与语义一字不改）
+        "legacy_dependency": dict(legacy_dependency),
     }
 
 

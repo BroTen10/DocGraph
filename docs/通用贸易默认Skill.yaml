@@ -66,26 +66,58 @@ validations:
   rule: 值必须在 0-100 之间
   severity: error
   message: 金额容差 '{value}' 超出 0-100 范围，请修正
+  check:
+    id: tolerance.amount_percent.range
+    op: numeric_range
+    path: $.tolerance.amount_percent
+    min: 0
+    max: 100
+  applies_to:
+  - legacy_rule
 - field: tolerance.weight_kg
   rule: 值必须 >= 0
   severity: error
   message: 重量容差 '{value}' 不得小于 0
+  check:
+    id: tolerance.weight_kg.non_negative
+    op: numeric_range
+    path: $.tolerance.weight_kg
+    min: 0
+  applies_to:
+  - legacy_rule
 - field: tolerance.quantity
   rule: 值必须 >= 0
   severity: error
   message: 数量容差 '{value}' 不得小于 0
+  status: retired
+  retired_reason: 规范侧已由结构契约覆盖（tolerance.value 必须为有限非负数）；本键退役后旧链路对**显式负值**不再拦截（defaults 只在键缺失时兜底为 0），该等价缺口登记给 E2.6 由本体与语义审查补位
+  superseded_by: e21_tolerance_invalid
+  deferred_to: E2.6
 - field: tolerance.time_days
   rule: 值必须 >= 0
   severity: error
   message: 时间容差 '{value}' 不得小于 0
+  check:
+    id: tolerance.time_days.non_negative
+    op: numeric_range
+    path: $.tolerance.time_days
+    min: 0
+  applies_to:
+  - legacy_rule
 - field: check_category
   rule: 值必须属于 齐套性、基础判断、信息准确性、时间逻辑
   severity: error
   message: 检查类别 '{value}' 非法
+  status: retired
+  retired_reason: 闭集枚举与开放词表冲突（检查项允许注册新名称），把合法类别写死会拒绝新知识；归一与否定知识改由本体层判定
+  deferred_to: E2.6
 - field: rule_text
   rule: 信息准确性和时间逻辑规则必须包含明确比较关系
   severity: error
   message: 规则缺少可判定的比较关系
+  status: retired
+  retired_reason: 自然语言比较关系判定需要 structure.semantic 标记才能数据化；规范侧已由结构契约的算子与比较侧检查覆盖
+  superseded_by: e21_operator_missing
 text_preprocessing:
 - type: replace
   pattern: 我我司
