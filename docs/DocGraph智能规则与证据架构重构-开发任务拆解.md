@@ -1143,10 +1143,62 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **要求**：
 
-- [ ] AST 到计划是纯函数、可重放、无 LLM。
-- [ ] 未支持的结构输出 `semantic` 或 `non_executable` Finding，不添加业务专用 Python 分支。
-- [ ] 图谱关系可用通用 `HAS_SUBJECT/HAS_OBJECT/HAS_CONDITION/HAS_EXCEPTION/REQUIRES_EVIDENCE/COMPILES_TO`，执行原语作为数据属性。
-- [ ] 保留现有图谱关系兼容投影，直到 E8 退役。
+- [x] AST 到计划是纯函数、可重放、无 LLM。
+- [x] 未支持的结构输出 `semantic` 或 `non_executable` Finding，不添加业务专用 Python 分支。
+- [x] 图谱关系可用通用 `HAS_SUBJECT/HAS_OBJECT/HAS_CONDITION/HAS_EXCEPTION/REQUIRES_EVIDENCE/COMPILES_TO`，执行原语作为数据属性。
+- [x] 保留现有图谱关系兼容投影，直到 E8 退役。
+
+> **完成记录（2026-11-22）**：commit `30dc666`（数据层）、`d0c9b8a`（纯编译器）、`8213ead`（投影与兼容层）、`1747cde`（C4–C6 接线）。
+> 新增 `models/execution_plan.py`（第 14 张表 `rule_execution_plans`）、`services/rule_execution_compiler.py`、
+> `services/rule_graph_projector.py`、`migrations/rule_execution_plan_v1.py`；
+> 改 `models/{__init__,rule_lifecycle,rule_lifecycle_guards}.py`、`migrations/rule_lifecycle_v2.py`（TRIGGER_SPECS **8→9**，
+> 复用既有守卫函数、**函数数仍为 3**）、`database.py`、`neo4j_client.py`（白名单 **8→15**）、
+> `rule_projection.py`、`rule_compiler.py`、`rule_publish_service.py`、`routers/rule_versions.py`、`schemas/rule_publish.py`。
+> 测试 4 个新文件；全量 `pytest tests -q` → **1281 passed / 14 skipped**（E3.1 前 1105/14）。
+> **`graph_builder_service.py` / `graph_review_service.py` 真零改动**（`git diff --stat` 为空）。
+>
+> **关键设计**：
+> 1. **为什么计划要落库**：E3.2 的"可重建"不能只靠纯函数——编译器代码是变量，历史版本重放会得到**另一个计划**
+>    （与 E1.1 `hash_version_content` 已固定的教训同源）。**不存 `rule_set_version_id`**：版本→成员→计划是天然 join，
+>    同一修订被多版本复用即天然复用同一计划。组计划由 `compose_group_plan` 读时派生（避免第二事实源）。
+> 2. **49 算子 → 通用原语的完整映射**（`set(PRIMITIVE_BY_OPERATOR) == set(OPERATORS)`，长度 49）；
+>    `execution_order` 是**数据**；**容差归一只看 `value_type/unit/type`，零字段名关键词**
+>    （`_is_amount_field`/`_is_weight_field` 那套是 E8.2 退役对象）；`currency/unit normalization` 是**声明而非执行**。
+> 3. **纯函数三层可重放证明**：同输入两次同 hash；dict 插入序打乱同 hash；`PYTHONHASHSEED=0/1` 子进程逐条同 hash。
+>    **只读 HASHED AST 字段**（不读 `metadata`/`legacy_*`，有 AST 扫描守卫）；`plan_hash` **绝不进** `content_hash`。
+> 4. **`semantic`/`hybrid` 是显式计划**（`deterministic_core.authoritative=false` + `adjudication`），**绝不伪造成 `COMPARE_TO`**；
+>    **`non_executable` ⟺ 无 root 且有 blocking Finding**（双向成立，4000 条敌意 AST 零反例）。
+> 5. **不变量⑤ 收紧为四条合取**：每条修订恰有一行计划 · `plan_hash` 可由该修订 AST 复算 · `execution_route == plan.planner` ·
+>    版本 stats 的计划事实可由计划行重建。`metadata.execution_route` 改由 **`plan.planner`** 注入（不再用 `ROUTE_BY_HINT[hint]`）。
+> 6. **唯一 CJK 是与旧引擎 1:1 的已登记 legacy 词汇适配器**（算子别名 / 日期算子别名 / 检查根节点名），
+>    各有**消费侧对账测试**防漂移；定性同 E2.1 `doc_type` 别名先例，登记 **E8.4 退役**。
+>
+> **审查发现并修掉的两件事**：
+> - **一处今天就在生效的真实缺口**：`to_legacy_structure` 原把 canonical 算子**原样**写进 `rules.structure.assertion.operator`，
+>   而 `_dispatch_compare` 只认 9 个中文算子 ⇒ 投影出的 V2 `compare` 规则在旧图谱引擎会得到 `unverifiable / unsupported_operator`
+>   （因两个开关默认 off 未爆）。已加 `legacy_operator_of` 查表归一（数值域/日期域**分开**，查不到原样保留 + 记账），
+>   并用**真** `_dispatch_compare` + 负向对照回归。
+> - **计划编译与影子投影原本是零调用点的死代码**（审查者指出"兼容层只存在于单测里、E3.2 没有可 reconcile 的图"）。
+>   **Lead 裁决 (a)+(b) 都做**并已落地：活链路止血 + 在发布路由 `db.commit()` 之后接上 post-commit 投影
+>   （服务层仍零 commit；Neo4j 失败只 warning、绝不改发布结果；零计划 ⇒ `skipped` 且零客户端调用）。
+>
+> **如实登记的缺口**：
+> - **`signature` 值域无生产者 ⇒ `MUST_STAMP` 是死分支**：黄金集 20 条的投影里 `MUST_STAMP`/`REQUIRED` 边数为 **0**。
+>   "用值域替代 `check_category`"在**词表**上成立，但**没有恢复**原 `基础判断 → MUST_STAMP` 的语义。
+>   已用测试**钉住现状**（E8.2 数据迁移落地后该断言必须改成非零并升级为覆盖门禁）。
+> - **E2.1 校验器接受"对象侧只有 `role`"**（`e21_compare_side_missing` 认 `field|role`）而计划器要求可定位字段 ⇒
+>   该形状"校验通过但必然 `non_executable`"。C4 已 **fail-closed 拦在发布前**（正确处置）；更优解是让 E2.1 也要求
+>   `field|literal|object_type`（**校验期即可自修复**）——**单列登记给后续 Task**。
+> - `EXECUTION_PRIMITIVES` 里有 12 个原语**永不作为节点 `primitive` 出现**（聚合落 `aggregate` 属性）——
+>   已在注释写明"值域 ≠ 节点原语集合，E5 不得期望在 `primitive_histogram` 见到 `sum`/`count`"。
+> - 计划行 UPDATE 由 ORM 守卫 + 触发器双拒，**DELETE 在维护上下文放行**（与既有 8 张不可变表同口径，已单测钉住两种强度）。
+> - 影子投影按裁决**无开关**无条件执行：Neo4j 缺失时每次发布会多一次连接尝试（本机为即时 refused）；
+>   E3.2 接 `graph.projection_v2_mode` 时建议同时评估 `connection_timeout`。
+>
+> **登记给后续 Task**：**E3.2**（图 reconcile、读侧开关、`GET …/plan-census`、真实 Neo4j 影子写入）；
+> **E3.4**（把 `legacy_expressible=false` 例外清单以**数据**写进 manifest 并在门禁分母显式扣除）；
+> **E8.2**（legacy 侧"基础判断 → `value_type=signature`"的数据迁移；`_resolve_tolerance` 字段名关键词退役）；
+> **E8.4**（三张 legacy 词汇适配器退役）；**E2.1 后续**（compare 对象侧要求 `field|literal|object_type`）。
 
 ## Task E3.2：版本化图谱投影与可重建性
 
