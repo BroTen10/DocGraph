@@ -812,13 +812,69 @@ execution_hint: deterministic | semantic | hybrid
 
 **实现步骤**：
 
-- [ ] 将现有 validations 转成安全的声明式验证，不执行任意代码/表达式。
-- [ ] validation 失败生成 Finding，而不是只改 confidence。
-- [ ] 通用验证迁入领域中立 validator；场景包只作为迁移期上下文。
-- [ ] 记录哪些候选依赖人工 Skill/mapping/default，形成 legacy dependency 指标。
-- [ ] 禁止新增人工 `field_mappings/term_normalization/regex`；新知识必须走 ontology/correction 数据。
+- [x] 将现有 validations 转成安全的声明式验证，不执行任意代码/表达式。
+- [x] validation 失败生成 Finding，而不是只改 confidence。
+- [x] 通用验证迁入领域中立 validator；场景包只作为迁移期上下文。
+- [x] 记录哪些候选依赖人工 Skill/mapping/default，形成 legacy dependency 指标。
+- [x] 禁止新增人工 `field_mappings/term_normalization/regex`；新知识必须走 ontology/correction 数据。
 
 **退出条件**：存量 Skill 兼容，但新场景黄金集不依赖新增 YAML 或人工 Skill。
+
+> **完成记录（2026-11-22）**：commit `0b318aa`。
+> 新增 `backend/app/services/rule_validation_engine.py`、`tests/test_rule_validation_engine.py`（76）、
+> `tests/golden/legacy_skill_baseline.json`；改 `rule_parse_engine.py` / `rule_import_service.py` /
+> `rule_compiler.py` / `rule_compiler_stages.py` / `rule_parse_skill_service.py` / `refactor_metrics.py`
+> / 两个内置 skill YAML + 其文档镜像。
+> 全量 `pytest tests -q` → 883 passed / 13 skipped（基线 807/13）。
+> 独立 Reviewer 结论：**有条件通过**（生产代码无阻塞缺陷），1 项"报告结论错误"阻塞 + 4 项一并修已全部处理。
+>
+> **现状取证（"编译但不执行"的确切路径）**：`_merge_content` 把 validations 读成 `ValidationRule` 落 `RuleParseDirective`，
+> 消费者只有 `compile_directive_with_skills` 的**日志计数**与 `directive_to_content` 的**镜像回写**；
+> 旧导入链路只消费 directive 的 4 个能力；**全仓没有 `apply_validations`**；新编译链路不构造 directive。
+> ⇒ 要补的是"执行器 + 出口（Finding）+ 度量"，不是修一个坏调用。
+>
+> **关键设计**：
+> 1. **声明式 DSL，零 schema 变更**：`check` 是既有 `validations[]` 条目里的新增可选子键；
+>    14 个全域可终止谓词；路径 `$` + `.name`/`[int]`（禁通配/`..`/切片/负下标）；手写扫描器（**不 import `re`**）；
+>    三层预算超限即 `unsupported`（**绝不截断后静默执行**）；空值定义为不存在；求值器**不抛异常**。
+> 2. **DSL 不提供正则算子**：6 条存量无一需要；regex 属红线 1/3（人手维护）+ ReDoS 无法在 stdlib 内可靠超时。
+> 3. **三套校验的边界**：E2.1 判 **AST 结构**合法性（不读 Skill/场景数据）；E2.4 判**规则/字段值层面**的语义约束
+>    （数据声明 + 领域中立谓词求值）；**不存在第三套**。`check` 不落在 AST 形状时必须给
+>    `superseded_by`（真实存在的 `e21_*`，并有"该码在该样例上真报 error"的可执行证明）或 `deferred_to`。
+> 4. **Finding 出口复用** E2.3 的 `findings_from_validator_report`（只扩 8 行映射表），不新增工厂；
+>    `discriminator` 扩为 `f"{reason_code}:{check_id}"`，让同一候选的两条不同 check **各自成条** Finding；
+>    plan 级 `unsupported` **固定 warning 非阻塞**（改阻塞会打断存量租户）。confidence 是既有分量自然下降的副产物。
+> 5. **legacy dependency 指标**：**绝不写 `run.stats`**（`recompute_run_stats` 整字典覆盖）、**绝不扩 `RUN_STATS_KEYS`**、
+>    **不新增 `REASON_CODES`/`EVENT_TYPES`**。8 个计数键落 `validator` 阶段行 payload 与**既有** `import_summary` 事件。
+> 6. **集成不新增 stage**（仍在既有 `validator` 阶段内）：新增 stage 要复制决策/修复输入/置信度/收敛四条接线，
+>    且批级部分唯一索引不允许同 stage 同 attempt 第二条批级行。约束经 `CompileRequest.validation_specs` 传入
+>    （**编译器内不读 DB**，快照冻结）；引擎异常只降级（`field_validation.status="degraded"`）**绝不改 run 终态**；
+>    `COMPILER_IDEMPOTENCY_VERSION` **1→2**（算法变必升版，与 `PLAN_DIGEST_VERSION` 互为交叉引用）。
+>
+> **6 条存量 validation 的迁移结果**：`amount_percent ∈ 0-100`、`weight_kg ≥ 0`、`time_days ≥ 0` → **active（带 `check`）**；
+> `quantity ≥ 0` → **retired**（旧链路 tolerance 白名单只留 4 键，`quantity` 永不落库；并登记"显式负值不再拦截"的等价缺口，`deferred_to: E2.6`）；
+> `check_category` 闭集 → **retired**（与开放词表冲突，`deferred_to: E2.6`）；`rule_text` 须含比较关系 → **retired**
+> （`superseded_by: e21_operator_missing`）。合计 **3 active / 3 retired / NL 未迁移 0 条**。
+>
+> **四层守卫（禁止新增人工条目，机制保证而非自觉）**：
+> G1 文件级五项计数 ≤ 基线（冻结自 `f917341`）；G2 植入 +1 mapping / +1 regex / +1 NL validation **必须报违规**（有牙齿）；
+> G3 DB 内置行与 YAML 同口径；**G4 写路径单调不增**——新增 `field_mappings`/`term_normalization`/`text_preprocessing`
+> 条目 ⇒ `ValueError`（HTTP 400），而纯删除/子集/仅改 `prompt_instructions`/`validations`（含 `check`）/补 step 描述 ⇒ 放行。
+> **不需要时间戳**：判据是"相对上一版单调不增"。
+>
+> **内置包 6 条迁移是一次性等价迁移**（红线 3 的合规声明）：**无新增判定知识**，逐条等价性有 30/30 样例证明
+> （数值区间用独立 oracle；非数值/bool 的拒绝是本次**新定义**，已在用例中分别断言），
+> 且其后所有新增被 G1/G4 冻结。
+>
+> **登记给后续 Task**：
+> - **E2.7**：① `load_validation_plan → CompileRequest.validation_specs` 的生产接线；
+>   ② **统一错误语义**——`load_validation_plan` 对停用/不存在的 `skill_ids` **静默跳过**，而旧导入链路 `raise ValueError`，
+>   接线后会出现"导入报错、编译快照静默少校验"；③ `field_validation.status` 纳入发布前可查项。
+> - **E2.6 / E7**：租户侧 NL validations 的自动转换工具（本轮"只测不执行"：指标 + 非阻塞 warning 驱动）；
+>   以及 `quantity` / `check_category` 两条等价缺口的收口。
+> - **E8.2**：把 `defaults` 纳入单调不增硬闸门（本轮只进指标）。
+> - **注意**：内置 3 条 active 带 `applies_to: [legacy_rule]` 是**有意设计**（规范侧同名约束归 E2.1），
+>   因此"规范形态零 e24"是**结构必然**、不能当作"规范侧字段校验可用"的证据（后者由 I 组用例正面证明）。
 
 ## Task E2.5：实现语义去重与冲突候选检索
 
