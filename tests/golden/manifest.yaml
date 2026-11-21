@@ -283,7 +283,7 @@ coverage:
       allow_empty: false
       owner_task: E2.1
     - key: gate.source_coverage
-      requirement: 来源覆盖门（target_ratio / blocks_covered / uncovered_allowed）
+      requirement: 来源覆盖门（target_ratio / blocks_covered / uncovered_allowed）；target_ratio=0.9 只用于 shadow / 数值门校验，发布仍需 100% 覆盖且无 open blocking Finding
       min_count: 4
       match: {tag: coverage_gate}
       covered_by: [rule.dg_transport.policy, rule.edge.cases, rule.expense.policy, rule.trade.reconcile]
@@ -1347,7 +1347,10 @@ cases:
         - {type: logical_contradiction, severity: error, blocking: true, status: open, target_ref: 'pair:atomic.edge.terms_30_a|atomic.edge.terms_45', reason_code: threshold_conflict}
         - {type: redundant, severity: warning, blocking: false, status: resolved, target_ref: 'pair:atomic.edge.terms_30_a|atomic.edge.terms_30_b', reason_code: duplicate_statement}
         - {type: duplicate, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules.xlsx#xd1', reason_code: duplicate_source_block}
-        - {type: source_uncovered, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules#b9', reason_code: uncovered_block}
+        # E2.2 来源覆盖门（blocking 口径，Lead 裁决）：未覆盖块一律 **blocking**，
+        # 原因码用 E2.2 词表的 source_block_uncovered（LLM 未给分类）/ source_block_unmatched（候选块无条款引用）。
+        # 本 case 的 target_ratio=0.9 只用于 shadow / 数值门校验；**发布仍需 100% 覆盖且无 open blocking Finding**。
+        - {type: source_uncovered, severity: warning, blocking: true, status: open, target_ref: 'source:src.edge.rules#b9', reason_code: source_block_uncovered}
         - {type: ontology_collision, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules.xlsx#x5', reason_code: ontology_collision}
         - {type: evidence_plan_unresolved, severity: warning, blocking: false, status: open, target_ref: 'need:need.edge.appendix_ref', reason_code: evidence_plan_unresolved}
       dedup_conflict:

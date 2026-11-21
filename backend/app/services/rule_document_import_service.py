@@ -31,6 +31,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from .rule_import_service import import_rules_with_skills
+from .rule_lifecycle_hash import canonical_text_block
+from .rule_source_blocks import BlockMaterial, BlockMaterialItem
 
 logger = logging.getLogger(__name__)
 
@@ -689,6 +691,514 @@ def _text_document(text: str, file_type: str) -> ExtractedRuleDocument:
             "notes": declaration.get("notes") or [],
         },
     )
+
+
+# ============ Task E2.2：文档级来源块素材（只新增，既有提取路径逐字节不变）============
+
+#: md/txt 的文档标题（首个非空行是 ATX H1 时不算数据块，见 Task E2.2 §3）。
+_ATX_H1_RE = re.compile(r"^#\s")
+#: 块首行是否是 ATX 标题（决定块种类 section / paragraph）。
+_ATX_HEADING_RE = re.compile(r"^#{1,6}(\s|$)")
+
+
+def _line_run_materials(lines: list[str]) -> tuple[list[BlockMaterialItem], int]:
+    """把"连续非空行的最大串"变成块素材（md/txt 口径）。
+
+    行号是**物理行号**（1-based 闭区间），因此 locator 与文档原文一一对应；
+    首个非空行若是 ATX H1 则视为文档标题（返回计数，不是块）。
+    """
+
+    materials: list[BlockMaterialItem] = []
+    excluded_title_lines = 0
+    run: list[tuple[int, str]] = []
+    seen_nonempty = False
+
+    def flush() -> None:
+        nonlocal run
+        if not run:
+            return
+        text = canonical_text_block("\n".join(line for _idx, line in run))
+        first_line = run[0][1].strip()
+        if text.strip():
+            materials.append(
+                BlockMaterialItem(
+                    kind="section" if _ATX_HEADING_RE.match(first_line) else "paragraph",
+                    locator=f"md:L{run[0][0]}-L{run[-1][0]}",
+                    text=text,
+                    line_start=run[0][0],
+                    line_end=run[-1][0],
+                )
+            )
+        run = []
+
+    for line_idx, line in enumerate(lines, start=1):
+        if line.strip():
+            if not seen_nonempty:
+                seen_nonempty = True
+                if _ATX_H1_RE.match(line.strip()):
+                    excluded_title_lines += 1
+                    continue
+            run.append((line_idx, line))
+            continue
+        flush()
+    flush()
+    return materials, excluded_title_lines
+
+
+def _declaration_metadata(text: str, file_type: str) -> dict[str, Any]:
+    """解析文本类文档的「场景与术语」声明（**只读，不删行**：块仍来自原文）。"""
+
+    _remaining, declaration = _parse_declaration_block(text or "")
+    return {
+        "file_type": file_type,
+        "scenario": declaration.get("scenario"),
+        "scene_label": declaration.get("scene_label") or "",
+        "glossary": declaration.get("glossary") or [],
+        "notes": declaration.get("notes") or [],
+    }
+
+
+def _text_block_material(file_path: str, file_type: str) -> BlockMaterial:
+    raw = _extract_markdown_text(file_path)
+    materials, excluded_title_lines = _line_run_materials(raw.split("\n"))
+    return BlockMaterial(
+        file_type=file_type,
+        materials=tuple(materials),
+        metadata=_declaration_metadata(raw, file_type),
+        excluded_title_lines=excluded_title_lines,
+    )
+
+
+def _leading_merged_banner_rows(sheet, grid: list[list[Any]]) -> list[int]:
+    """识别表头之前的**合并横幅行**（整行同一内容、由单行横向合并撑开）。
+
+    规则表常见「A1:D1 合并的大标题」排版：展开合并后整行都是同一串标题文字，
+    旧启发式会把它当成表头行、把下一级子表头当成数据行（Task E2.2 §1.3 的真实缺陷）。
+    只吃"连续空/横幅行"的前缀，命中真实表头（多列不同值）立即停止 ——
+    表头行本身也可能带横向合并（``B2:C2``），靠"整行同值"区分。
+    """
+
+    horizontal_rows = {
+        merged_range.min_row
+        for merged_range in sheet.merged_cells.ranges
+        if merged_range.min_row == merged_range.max_row and merged_range.max_col > merged_range.min_col
+    }
+    non_empty = [idx for idx, row in enumerate(grid) if _row_has_content(row)]
+    if not non_empty:
+        return []
+    rows: list[int] = []
+    idx = non_empty[0]
+    while idx < len(grid):
+        filled = [_cell_text(cell) for cell in grid[idx] if _cell_text(cell)]
+        if len(filled) < 2 or len(set(filled)) != 1:
+            break
+        if (idx + 1) not in horizontal_rows:
+            break
+        rows.append(idx)
+        idx += 1
+    return rows
+
+
+def _header_band_after_banner(sheet, grid: list[list[Any]]) -> tuple[list[int], list[int]]:
+    """剔除合并横幅行后**重算表头带**，返回 ``(banner_rows, header_rows)``（均 0-based）。
+
+    表头带判定复用既有 ``_skip_preamble_rows`` + 单行横合并 ⇒ 下一行是子表头 的启发式，
+    但坐标是**原表行号**：横幅行不计入数据行，子表头行也不再被当成数据行。
+    """
+
+    banner_rows = _leading_merged_banner_rows(sheet, grid)
+    offset = banner_rows[-1] + 1 if banner_rows else 0
+    body = grid[offset:]
+    non_empty = [idx for idx, row in enumerate(body) if _row_has_content(row)]
+    if not non_empty:
+        return banner_rows, []
+
+    first_row = _skip_preamble_rows(body, non_empty)
+    header_rows = [first_row]
+    abs_first = offset + first_row
+    for merged_range in sheet.merged_cells.ranges:
+        if (
+            merged_range.min_row - 1 == abs_first
+            and merged_range.max_row - 1 == abs_first
+            and merged_range.max_col > merged_range.min_col
+        ):
+            next_row = first_row + 1
+            if next_row < len(body) and _row_has_content(body[next_row]):
+                header_rows.append(next_row)
+            break
+    return banner_rows, [offset + row for row in header_rows]
+
+
+def _sheet_block_material(
+    sheet, sheet_index: int
+) -> tuple[list[BlockMaterialItem], dict[str, Any], int]:
+    """单个工作表 → 数据行块素材（xlsx 口径：一行一块，文本 = 表头顺序拼接的单元格值）。"""
+
+    grid, merged_from = _expand_sheet_merged_cells(sheet)
+    if not grid:
+        return [], {}, 0
+
+    banner_rows, header_rows = _header_band_after_banner(sheet, grid)
+    if not header_rows:
+        return [], {}, 0
+
+    headers = _build_headers(grid, header_rows)
+    materials: list[BlockMaterialItem] = []
+    for row_idx in range(max(header_rows) + 1, len(grid)):
+        row = grid[row_idx]
+        if not _row_has_content(row):
+            continue
+        values = [_cell_text(row[col]) if col < len(row) else "" for col in range(len(headers))]
+        text = canonical_text_block(" | ".join(values))
+        if not text.strip():
+            continue
+        row_merged_from = {
+            headers[col]: anchor
+            for col in range(len(headers))
+            if (anchor := merged_from.get((row_idx + 1, col + 1)))
+        }
+        materials.append(
+            BlockMaterialItem(
+                kind="table_row",
+                locator=f"xlsx:{sheet.title}!r{row_idx + 1}",
+                text=text,
+                sheet=sheet.title,
+                row=row_idx + 1,
+                table_index=sheet_index,
+                merged_from=row_merged_from,
+            )
+        )
+
+    meta = {
+        "sheet": sheet.title,
+        "table_index": sheet_index,
+        "banner_rows": [row + 1 for row in banner_rows],
+        "header_rows": [row + 1 for row in header_rows],
+        "headers": headers,
+        "source_row_count": len(materials),
+        "excluded_header_rows": len(banner_rows) + len(header_rows),
+    }
+    return materials, meta, len(banner_rows) + len(header_rows)
+
+
+def _excel_block_material(file_path: str) -> BlockMaterial:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(file_path, data_only=True, read_only=False)
+    materials: list[BlockMaterialItem] = []
+    sheets_meta: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    skipped_sheets: list[str] = []
+    fallback_sheets: list[str] = []
+    declaration = _empty_declaration()
+    excluded_header_rows = 0
+    skipped_candidates: list[tuple[Any, int]] = []
+
+    try:
+        for sheet_index, sheet in enumerate(workbook.worksheets, start=1):
+            kind = _sheet_kind(sheet.title)
+            if kind == "skip":
+                skipped_sheets.append(sheet.title)
+                skipped_candidates.append((sheet, sheet_index))
+                continue
+            if kind == "metadata":
+                rows = [
+                    [_cell_text(cell) for cell in row] for row in sheet.iter_rows(values_only=True)
+                ]
+                _parse_declaration_rows(rows, declaration)
+                continue
+
+            sheet_materials, meta, excluded = _sheet_block_material(sheet, sheet_index)
+            excluded_header_rows += excluded
+            if sheet_materials:
+                sheets_meta.append(meta)
+            materials.extend(sheet_materials)
+
+        # 兜底：正规规则表一行都没提取到（工作表名叫「说明」但内容是规则矩阵）——
+        # 与旧链路同策略：把说明类工作表按规则表再解析一次，绝不静默当成空文件。
+        if not materials:
+            for sheet, sheet_index in skipped_candidates:
+                sheet_materials, meta, excluded = _sheet_block_material(sheet, sheet_index)
+                if not sheet_materials:
+                    continue
+                excluded_header_rows += excluded
+                sheets_meta.append(meta)
+                materials.extend(sheet_materials)
+                if sheet.title in skipped_sheets:
+                    skipped_sheets.remove(sheet.title)
+                fallback_sheets.append(sheet.title)
+    finally:
+        workbook.close()
+
+    if not materials:
+        warnings.append(
+            "Excel 未识别到任何来源块数据行；请确认工作表有可识别的表头行"
+            "（表头带之后的非空行才会成为来源块）"
+        )
+        if skipped_sheets:
+            warnings.append(
+                "已跳过非规则工作表："
+                + "、".join(skipped_sheets)
+                + "（这些表没有可识别的表头行；若规则数据在其中，请补全表头行）"
+            )
+
+    metadata = {
+        "file_type": "excel",
+        "sheets": sheets_meta,
+        "skipped_sheets": skipped_sheets,
+        "fallback_sheets": fallback_sheets,
+        "scenario": declaration.get("scenario"),
+        "scene_label": declaration.get("scene_label") or "",
+        "glossary": declaration.get("glossary") or [],
+        "notes": declaration.get("notes") or [],
+    }
+    return BlockMaterial(
+        file_type="excel",
+        materials=tuple(materials),
+        metadata=metadata,
+        warnings=tuple(warnings),
+        excluded_header_rows=excluded_header_rows,
+    )
+
+
+def _docx_block_material(file_path: str) -> BlockMaterial:
+    from docx import Document as DocxDocument
+
+    document = DocxDocument(file_path)
+    materials: list[BlockMaterialItem] = []
+    parts: list[str] = []
+
+    for paragraph_index, paragraph in enumerate(document.paragraphs, start=1):
+        text = (paragraph.text or "").strip()
+        if not text:
+            continue
+        parts.append(text)
+        materials.append(
+            BlockMaterialItem(
+                kind="docx_paragraph",
+                locator=f"docx:para{paragraph_index}",
+                text=text,
+                paragraph=paragraph_index,
+            )
+        )
+
+    for table_index, table in enumerate(document.tables, start=1):
+        for row_index, row in enumerate(table.rows, start=1):
+            row_text = " | ".join(cell.text.strip() for cell in row.cells)
+            if not row_text.strip(" |"):
+                continue
+            parts.append(row_text)
+            materials.append(
+                BlockMaterialItem(
+                    kind="docx_table_row",
+                    locator=f"docx:table{table_index}!r{row_index}",
+                    text=row_text,
+                    table_index=table_index,
+                    row=row_index,
+                )
+            )
+
+    return BlockMaterial(
+        file_type="docx",
+        materials=tuple(materials),
+        metadata=_declaration_metadata("\n".join(parts), "docx"),
+    )
+
+
+def _line_payload(line: Any, key: str) -> Any:
+    """pdfplumber 的文本行既是 dict-like 也可能是对象，两种都取。"""
+
+    getter = getattr(line, "get", None)
+    if callable(getter):
+        try:
+            return getter(key)
+        except Exception:  # pragma: no cover - 防御：异常实现不应影响提取
+            return None
+    return getattr(line, key, None)
+
+
+def _line_bbox(line: Any) -> tuple[float, float, float, float] | None:
+    values = [_line_payload(line, key) for key in ("x0", "top", "x1", "bottom")]
+    if any(value is None for value in values):
+        return None
+    try:
+        return (float(values[0]), float(values[1]), float(values[2]), float(values[3]))
+    except (TypeError, ValueError):  # pragma: no cover - 防御
+        return None
+
+
+def _page_text_lines(page: Any) -> list[Any]:
+    """页文本行：优先 ``extract_text_lines``（带 bbox），退化为 ``extract_text().splitlines()``。"""
+
+    extractor = getattr(page, "extract_text_lines", None)
+    if callable(extractor):
+        try:
+            lines = extractor() or []
+        except Exception:  # pragma: no cover - 防御
+            lines = []
+        if lines:
+            return list(lines)
+    text = ""
+    try:
+        text = page.extract_text() or ""
+    except Exception:  # pragma: no cover - 防御
+        text = ""
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def _page_table_row_bboxes(page: Any) -> list[list[tuple[float, float, float, float] | None]]:
+    """每张表的行 bbox（由单元格 bbox 求并集）；拿不到就返回空（bbox 留空，绝不猜）。"""
+
+    finder = getattr(page, "find_tables", None)
+    if not callable(finder):
+        return []
+    try:
+        tables = finder() or []
+    except Exception:  # pragma: no cover - 扫描型 PDF / 无表格线时 pdfplumber 可能抛
+        return []
+    out: list[list[tuple[float, float, float, float] | None]] = []
+    for table in tables:
+        rows: list[tuple[float, float, float, float] | None] = []
+        for row in getattr(table, "rows", None) or []:
+            cells = [cell for cell in (getattr(row, "cells", None) or []) if cell]
+            if not cells:
+                rows.append(None)
+                continue
+            rows.append(
+                (
+                    min(float(cell[0]) for cell in cells),
+                    min(float(cell[1]) for cell in cells),
+                    max(float(cell[2]) for cell in cells),
+                    max(float(cell[3]) for cell in cells),
+                )
+            )
+        out.append(rows)
+    return out
+
+
+def pdf_block_material_from_pages(pages: Any) -> list[BlockMaterialItem]:
+    """把 pdf 页序列折成块素材（**假 page 也可测**：只用 duck-typed 提取接口）。
+
+    页序即文档顺序；每页先出文本行（``pdf:p{page}#L{i}``，带 bbox），再出表格行
+    （``pdf:p{page}#t{i}``，``row`` = 该表内行号、``table_index`` = 页内表序号）。
+    表格行与页面文本重复时**两边都保留**：重复判定交给 ``detect_duplicate_blocks``
+    （Task E2.2 计划：重复的来源块不静默丢弃）。
+    """
+
+    materials: list[BlockMaterialItem] = []
+    for page_number, page in enumerate(pages, start=1):
+        for line_index, line in enumerate(_page_text_lines(page), start=1):
+            text = str(_line_payload(line, "text") or "").strip()
+            if not text:
+                continue
+            materials.append(
+                BlockMaterialItem(
+                    kind="page_line",
+                    locator=f"pdf:p{page_number}#L{line_index}",
+                    text=text,
+                    page=page_number,
+                    line_start=line_index,
+                    line_end=line_index,
+                    bbox=_line_bbox(line),
+                )
+            )
+
+        table_bboxes = _page_table_row_bboxes(page)
+        row_number = 0
+        try:
+            tables = page.extract_tables() or []
+        except Exception:  # pragma: no cover - 防御
+            tables = []
+        for table_index, table in enumerate(tables, start=1):
+            for row_index, row in enumerate(table, start=1):
+                row_text = " | ".join(str(cell) if cell else "" for cell in row)
+                if not row_text.strip(" |"):
+                    continue
+                row_number += 1
+                bbox: tuple[float, float, float, float] | None = None
+                if table_index - 1 < len(table_bboxes):
+                    rows = table_bboxes[table_index - 1]
+                    if row_index - 1 < len(rows):
+                        bbox = rows[row_index - 1]
+                materials.append(
+                    BlockMaterialItem(
+                        kind="page_table_row",
+                        locator=f"pdf:p{page_number}#t{row_number}",
+                        text=row_text,
+                        page=page_number,
+                        row=row_index,
+                        table_index=table_index,
+                        bbox=bbox,
+                    )
+                )
+    return materials
+
+
+def _pdf_block_material(file_path: str) -> BlockMaterial:
+    import pdfplumber
+
+    with pdfplumber.open(file_path) as pdf:
+        materials = pdf_block_material_from_pages(pdf.pages)
+
+    if sum(len(item.text.strip()) for item in materials) < 50:
+        # 可能是扫描型 PDF / pdfplumber 抽不出文本：用 PyMuPDF 兜底（无 bbox）。
+        import fitz
+
+        document = fitz.open(file_path)
+        try:
+            materials = [
+                BlockMaterialItem(
+                    kind="page_line",
+                    locator=f"pdf:p{page_number}#L{line_index}",
+                    text=line.strip(),
+                    page=page_number,
+                    line_start=line_index,
+                    line_end=line_index,
+                )
+                for page_number, page in enumerate(document, start=1)
+                for line_index, line in enumerate((page.get_text() or "").splitlines(), start=1)
+                if line.strip()
+            ]
+        finally:
+            document.close()
+
+    return BlockMaterial(
+        file_type="pdf",
+        materials=tuple(materials),
+        metadata=_declaration_metadata("\n".join(item.text for item in materials), "pdf"),
+    )
+
+
+def extract_block_material(file_path: str, filename: str) -> BlockMaterial:
+    """Task E2.2：提取**文档级来源块素材**（块级事实，不含 id / 哈希 / 分类）。
+
+    与 :func:`extract_document_from_file` 的关系（**只新增，不改旧行为**）：
+
+    - 旧函数产出"给 LLM 的文本 + 结构化来源行 + 声明元数据"，语义与输出逐字节不变；
+      本函数复用它的私有 helper，另走一条**块级**视图，供 E2.2 的 Clause Map 使用；
+    - ``text``/``source_rows`` 不在这里产生：块文本、``text_sha256``、``destination``
+      分别由 :mod:`app.services.rule_source_blocks` 与 LLM 决定；
+    - xlsx 修掉了旧启发式的两处误判（合并横幅行 + 子表头行被当成数据行），
+      数据行 = **修正表头带之后**的非空行（黄金集 ``edge_rules.xlsx`` 为 4-11 / 4-7）；
+    - md/txt 用**物理行号**建 locator（``md:L{start}-L{end}``），声明块与 HTML 注释
+      **不从块里删**（块级视图要能证明完整性），声明元数据另外照旧解析；
+    - pdf 走页序 + 行/表 bbox；docx 走段落 + 表格行序。
+
+    统一入口，按扩展名分派；不支持的扩展名与旧函数一致抛 ``ValueError``。
+    """
+
+    ext = _validate_file(filename)
+    if ext == ".pdf":
+        return _pdf_block_material(file_path)
+    if ext == ".xlsx":
+        return _excel_block_material(file_path)
+    if ext == ".xls":
+        raise ValueError("暂不支持老式 .xls 文件，请用 Excel 另存为 .xlsx 后再导入")
+    if ext == ".docx":
+        return _docx_block_material(file_path)
+    if ext in (".md", ".txt"):
+        return _text_block_material(file_path, ext.lstrip("."))
+    raise ValueError(f"不支持的文件类型: {ext}")
 
 
 def extract_document_from_file(file_path: str, filename: str) -> ExtractedRuleDocument:

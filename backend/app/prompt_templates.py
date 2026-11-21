@@ -166,6 +166,56 @@ RULE_IMPORT_USER = """{import_context}已知文件类型（建议复用，不强
 
 若输入行带 `[SOURCE_ROW=...]`，请逐行解析并原样回填 source_ref。请输出 JSON。"""
 
+# ============ 文档级 Clause Map（Task E2.2）============
+# 占位符：{file_name} {file_type} {block_count} {batch_index} {batch_total}
+# {import_context} 文档级声明（场景/术语）、{blocks} 块清单（**全量，一个都不能少**）。
+RULE_CLAUSE_CLASSIFY_SYSTEM = """你是规则文档的「来源块分类」助手。输入是一份规则文档被切成的来源块，每块带 block id、定位符与原文。
+任务：判断每个来源块在规则解析中的用途。
+
+分类词表（只能取这 5 个值）：
+- rule_candidate：承载可独立判定、可被条款引用的规则内容（含条件、阈值、时限、例外、单据要求）
+- context：文档级背景、适用范围、生效或编写说明
+- non_rule：标题、页码、页眉页脚、空表头、纯格式性内容
+- definition：术语、缩写、字段或对象定义
+- example：示例、样例、非规范性说明
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"blocks": [{"block": "b1", "category": "rule_candidate", "confidence": 0.9, "rationale": "一句话理由"}]}
+
+硬约束：
+1. 输入里的每一个 block id 必须恰好出现一次，**不得漏项**——漏项会被判为来源未覆盖并阻塞发布；
+2. **不得新增**输入里没有的 block id；
+3. 只判断用途，不要改写、不要复述原文；
+4. 只输出 JSON。"""
+
+RULE_CLAUSE_CLASSIFY_USER = """文件：{file_name}（{file_type}）
+{import_context}本批共 {batch_total} 批，这是第 {batch_index} 批，共 {block_count} 个来源块。
+来源块清单（每个 block id 恰好出现一次）：
+{blocks}
+
+请输出 JSON。"""
+
+RULE_CLAUSE_MAP_SYSTEM = """你是规则文档的「条款切分与来源映射」助手。输入是**整份文档的全部来源块**（每块带 block id、定位符、分类与原文）。
+任务：把文档切成可独立判定的条款，并给出每条条款引用的来源块。
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"clauses": [{"clause_id": "c1", "text": "条款原文", "blocks": ["b2", "b3"],
+  "condition": [{"text": "条件原文", "blocks": ["b2"]}],
+  "exceptions": [{"text": "例外原文", "blocks": ["b5"]}]}]}
+
+硬约束：
+1. 条款**可以跨多个来源块**（跨段、跨页、跨 sheet）：全部引用都要写进 blocks，不得只写第一个；
+2. text 必须是来源块原文的**连续片段**，不得改写、不得把不相邻的句子拼成一句；
+3. 引用的 block id 必须来自输入；确实找不到来源的条款把 blocks 留空数组；
+4. condition 与 exceptions 也要给出各自的来源块（通常是不同的块）；
+5. 只输出 JSON。"""
+
+RULE_CLAUSE_MAP_USER = """文件：{file_name}（{file_type}）
+{import_context}全部来源块（共 {block_count} 个，一个都不能少）：
+{blocks}
+
+请输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -382,6 +432,10 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "ocr.text.user_template": OCR_TEXT_USER_TEMPLATE,
     "rule_import.system": RULE_IMPORT_SYSTEM,
     "rule_import.user": RULE_IMPORT_USER,
+    "rule_clause.classify.system": RULE_CLAUSE_CLASSIFY_SYSTEM,
+    "rule_clause.classify.user": RULE_CLAUSE_CLASSIFY_USER,
+    "rule_clause.map.system": RULE_CLAUSE_MAP_SYSTEM,
+    "rule_clause.map.user": RULE_CLAUSE_MAP_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -405,6 +459,10 @@ PROMPT_META: dict[str, dict] = {
     "ocr.text.user_template": {"label": "OCR 文本提取 · 模板模式用户提示词", "group": "OCR 识别", "description": "占位符：{doc_type} 文件类型、{field_list} 字段清单、{text} 文档文本。"},
     "rule_import.system": {"label": "规则解析 · 系统提示词", "group": "规则解析", "description": "把自然语言规则清单解析为结构化规则 + 本体 + 缺陷检测。修改前请先备份，格式契约请保持 JSON schema。"},
     "rule_import.user": {"label": "规则解析 · 用户提示词模板", "group": "规则解析", "description": "占位符：{doc_types} 已知类型、{check_categories} 已知检查项、{raw_text} 规则原文。"},
+    "rule_clause.classify.system": {"label": "来源块分类 · 系统提示词", "group": "规则解析", "description": "Task E2.2：第一次 LLM 只做来源块分类（rule_candidate/context/non_rule/definition/example）；硬约束是「每个 block id 恰好出现一次、不得漏项、不得新增」。"},
+    "rule_clause.classify.user": {"label": "来源块分类 · 用户提示词模板", "group": "规则解析", "description": "占位符：{file_name} {file_type} {batch_index} {batch_total} {block_count} {import_context} {blocks}。"},
+    "rule_clause.map.system": {"label": "条款切分映射 · 系统提示词", "group": "规则解析", "description": "Task E2.2：第二次 LLM 把整份文档切成可独立判定的条款，给出跨块来源引用；text 必须是原文连续片段。"},
+    "rule_clause.map.user": {"label": "条款切分映射 · 用户提示词模板", "group": "规则解析", "description": "占位符：{file_name} {file_type} {block_count} {import_context} {blocks}（**必须送全量块**，不得只送候选）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},
