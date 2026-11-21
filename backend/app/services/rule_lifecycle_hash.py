@@ -11,18 +11,10 @@
 3. **Finding 落库计划**：``plan_finding_upsert``——纯函数计划器，E1.2 用它实现事务化
    ``upsert_finding``（D7：E1.1 只出计划器）。
 
-规范化要点（计划 §5，直接决定哈希能否跨 PG jsonb 往返稳定）：
-
-- dict 键排序、无空白、``ensure_ascii=False``、UTF-8；递归丢 ``None`` / ``{}`` / ``[]``
-  （**保留空字符串**与 ``0`` / ``false``）；列表顺序原样（``ORDER_INSENSITIVE_AST_FIELDS``
-  除外，按元素 canonical 形式排序）；
-- **数字统一为十进制规范字符串**：``bool`` 先于数字判断；用 ``format(Decimal, "f")``
-  定点输出（**不用** ``normalize()``——它按 context 的 28 位 ``prec`` 舍入，会让
-  29 位以上、仅末位不同的数字撞成同一哈希），再去掉小数尾零；``0`` 一律 ``"0"``
-  （消除 ``-0``）。理由：PG jsonb 往返会把 ``0.50 → 0.5``、``1e2 → 100``、
-  ``5.0 → 5.0``，只有先规范化成十进制字符串才能保证"同一语义 ⇒ 同一哈希"；
-- 非有限浮点 → ``ValueError``；不支持类型 → 带路径 ``TypeError``；
-  AST 白名单外的顶层键 → ``ValueError``（D9：字段增删必须敏感，扩白名单时同步 ``schema_version``）。
+规范化要点（计划 §5，直接决定哈希能否跨 PG jsonb 往返稳定）**已搬到纯库**
+:mod:`app.rule_ir.canonicalize` 的模块文档（E2.1 / C1 的 R1 搬迁）：dict 键排序、丢空、
+数字十进制定点、白名单外顶层键直接 ``ValueError``（D9：字段增删必须敏感，扩白名单时
+同步 ``schema_version``）。本模块**再导出同一对象**，因此既有 AST 的 sha256 逐字节不变。
 
 "不保存隐藏思维链"由 ORM/DB 守卫负责；本模块只保证**只哈希结构化字段**。
 """
@@ -30,66 +22,40 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any, Literal
 
 from ..models.rule_lifecycle import GROUP_LOGICS
-
-#: 规范化 AST 的 schema 版本（参与 AST 哈希；扩白名单必须同步升版）。
-AST_SCHEMA_VERSION = "2.0"
+from ..rule_ir.canonicalize import (  # noqa: F401 - C1 搬迁：定义在 rule_ir，这里再导出
+    # 保"零丢失"的私有名再导出：全仓已无引用（E2.1 审查确认），**保留到 E2.3 之后清理**；
+    # 公开面只有 canonical_json（对外唯一入口）。
+    _DROP,
+    _Drop,
+    _canonical_number,
+    _canonicalize,
+    _decimal_text,
+    _digest,
+    canonical_json,
+)
+from ..rule_ir.schema import (
+    AST_SCHEMA_VERSION,
+    HASHED_AST_FIELDS,
+    KNOWN_AST_FIELDS,
+    ORDER_INSENSITIVE_AST_FIELDS,
+    UNHASHED_AST_FIELDS,
+)
 
 #: Finding 指纹算法版本（参与指纹载荷）。
 FINGERPRINT_VERSION = 1
 
-#: 参与哈希的 AST 顶层字段（有序，便于评审 diff）。
-HASHED_AST_FIELDS: tuple[str, ...] = (
-    "schema_version",
-    "statement",
-    "subject",
-    "object",
-    "obligation",
-    "operator",
-    "condition",
-    "exceptions",
-    "quantifier",
-    "at_least_n",
-    "aggregate",
-    "currency",
-    "unit",
-    "tolerance",
-    "evidence_requirements",
-    "intents",
-    "execution_hint",
-    "group_id",
-    "group_kind",
-    "legacy_uncompiled",
-)
-
-#: 明确**不参与**哈希的字段（引用 / 出处 / 运行时来源）。
-#: 出现在 AST 里合法，但不允许影响内容哈希。
-UNHASHED_AST_FIELDS: tuple[str, ...] = (
-    "atomic_id",
-    "source_refs",
-    "provenance",
-    "candidate_no",
-    "run_id",
-    "artifact_id",
-    "metadata",
-)
-
-#: 顺序不敏感的 AST 字段（哈希前按元素 canonical 形式排序）。
-ORDER_INSENSITIVE_AST_FIELDS: tuple[str, ...] = ("evidence_requirements",)
-
 #: 证据列表最多保留条数（reopen 时"保留最近 N 条"）。
 MAX_EVIDENCE_ENTRIES = 20
 
-_KNOWN_AST_FIELDS = frozenset(HASHED_AST_FIELDS) | frozenset(UNHASHED_AST_FIELDS)
+#: AST 白名单（定义在 :mod:`app.rule_ir.schema`；这里保留私有别名兼容既有引用）。
+_KNOWN_AST_FIELDS = KNOWN_AST_FIELDS
 
 _ITEM_KINDS: tuple[str, ...] = ("rule", "group")
 
@@ -105,109 +71,6 @@ REOPEN_FINDING_STATUSES = frozenset(
 #: 兼容别名（E1.1 内部名，勿在新代码使用）。
 _ACTIVE_FINDING_STATUSES = ACTIVE_FINDING_STATUSES
 _REOPEN_FINDING_STATUSES = REOPEN_FINDING_STATUSES
-
-
-# ============================================================================
-# 规范化 JSON
-# ============================================================================
-
-
-class _Drop:
-    """内部哨兵：``None`` / ``{}`` / ``[]`` 在容器内被丢弃。"""
-
-    __slots__ = ()
-
-    def __repr__(self) -> str:  # pragma: no cover
-        return "<drop>"
-
-
-_DROP = _Drop()
-
-
-def _decimal_text(value: Decimal) -> str:
-    """定点十进制文本，**不依赖 decimal context 精度**。
-
-    ``Decimal.normalize()`` 会按当前 context 的 ``prec``（默认 28 位有效数字）舍入，
-    导致 29 位以上、仅末位不同的两个数字得到同一规范化串（不同数字 ⇒ 同哈希）。
-    这里用 ``format(value, "f")``（定点、按数字自身位数输出，不按 context 舍入）
-    再手工去掉小数部分的尾零；零一律 ``"0"``（消除 ``-0`` / ``0E-7``）。
-    """
-
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    if text in ("", "-", "-0", "0"):
-        return "0"
-    return text
-
-
-def _canonical_number(value: Any, *, path: str) -> str:
-    if isinstance(value, bool):  # bool 必须先于 int 判断
-        raise TypeError(f"{path}: 布尔值不应进入数字规范化")
-    if isinstance(value, int):
-        decimal_value = Decimal(value)
-    elif isinstance(value, Decimal):
-        decimal_value = value
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"{path}: 非有限浮点不能参与哈希: {value!r}")
-        decimal_value = Decimal(str(value))
-    else:  # pragma: no cover - 调用点已收敛
-        raise TypeError(f"{path}: 不支持的数字类型 {type(value).__name__}")
-
-    if not decimal_value.is_finite():
-        raise ValueError(f"{path}: 非有限数字不能参与哈希: {value!r}")
-    return _decimal_text(decimal_value)
-
-
-def _canonicalize(value: Any, *, path: str) -> Any:
-    if value is None:
-        return _DROP
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float, Decimal)):
-        return _canonical_number(value, path=path)
-    if isinstance(value, str):
-        return value
-    if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
-        for key in sorted(value.keys(), key=lambda item: str(item)):
-            if not isinstance(key, str):
-                raise TypeError(f"{path}: JSON 对象键必须是字符串，实际 {type(key).__name__}")
-            item = _canonicalize(value[key], path=f"{path}.{key}")
-            if item is _DROP:
-                continue
-            result[key] = item
-        return result if result else _DROP
-    if isinstance(value, (list, tuple)):
-        result_list: list[Any] = []
-        for index, item in enumerate(value):
-            normalized = _canonicalize(item, path=f"{path}[{index}]")
-            if normalized is _DROP:
-                continue
-            result_list.append(normalized)
-        return result_list if result_list else _DROP
-    raise TypeError(f"{path}: 不支持参与哈希的类型 {type(value).__name__}")
-
-
-def canonical_json(payload: Any) -> str:
-    """确定性 JSON 字符串（键排序、无空白、非 ASCII 原样、数字十进制规范化）。"""
-
-    normalized = _canonicalize(payload, path="$")
-    if normalized is _DROP:
-        if isinstance(payload, Mapping):
-            normalized = {}
-        elif isinstance(payload, (list, tuple)):
-            normalized = []
-        else:
-            normalized = None
-    return json.dumps(
-        normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    )
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # ============================================================================
