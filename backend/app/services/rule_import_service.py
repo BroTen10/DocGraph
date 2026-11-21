@@ -1749,12 +1749,22 @@ def import_rules_from_text(
         except Exception:
             logger.warning("更新规则集类型失败（不影响已入库规则）", exc_info=True)
 
-    # ② 新检查项登记：pending_review（人工确认后才参与矩阵分列与执行分派）
+    # ② 新检查项登记：live 档走本体解析（自动匹配沉淀别名 / 新概念 provisional），
+    #    其余档位走旧链路 pending_review（E2.6；本体写入只在 live 发生）
+    from . import ontology_resolver as _onto
+
+    intent_mode = _onto.ontology_mode_for_tenant(db, tenant_id, rule_set_id=rule_set_id)
     registered_intents: list[str] = []
     if new_check_categories:
         for name in sorted(new_check_categories):
             canonical, is_new = register_check_intent(
-                db, tenant_id, name, auto_confirm=_intent_auto_confirm()
+                db,
+                tenant_id,
+                name,
+                auto_confirm=_intent_auto_confirm(),
+                mode=intent_mode,
+                rule_set_id=rule_set_id,
+                source_kind="rule_import",
             )
             if is_new and canonical:
                 registered_intents.append(canonical)

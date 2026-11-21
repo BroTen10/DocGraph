@@ -122,6 +122,84 @@ def test_conflict_not_promoted(migrated_db, default_tenant_id) -> None:
     assert not (dt.field_aliases or {})
 
 
+def test_promotion_plan_derives_authorization_from_evidence(
+    migrated_db, default_tenant_id
+) -> None:
+    """复审非阻塞 8①：可晋升清单由**服务自己**按判据推导（不是调用方自报）。"""
+
+    db = migrated_db
+    _ensure_doc_type(db, default_tenant_id, "计划单")
+    for rule_field, doc_key, times in (
+        ("金额", "合计", 3),      # 达阈值、无冲突 ⇒ 可晋升
+        ("数量", "件数", 2),      # 未达阈值 ⇒ 不可晋升
+        ("总价", "汇总", 3),      # 与下一条冲突（同一 doc_key 两个目标）⇒ 不可晋升
+        ("金额", "汇总", 3),
+    ):
+        for _ in range(times):
+            svc.record_bindings(
+                db,
+                default_tenant_id,
+                "计划单",
+                [{"rule_field": rule_field, "doc_key": doc_key, "kind": "alias"}],
+            )
+    db.flush()
+    rows = list(
+        db.execute(
+            select(FieldBinding).where(FieldBinding.tenant_id == default_tenant_id)
+        ).scalars()
+    )
+    conflicts = {(item.doc_type, item.doc_key) for item in svc.find_conflicts(db, default_tenant_id)}
+    plan = svc.plan_binding_promotions(rows, threshold=3, conflicted=conflicts)
+    assert [(doc_key, rule_field) for _row, doc_key, rule_field in plan] == [("合计", "金额")]
+    assert ("计划单", "汇总") in conflicts  # 冲突对确实被判为冲突（前提成立）
+    # 判据外的条目即使被调用方塞进 additions，闸门也会拒绝（授权来自推导结果）
+    from app.services.ontology_resolver import audit_alias_mutation
+
+    authorized = {(doc_key, rule_field) for _row, doc_key, rule_field in plan}
+    assert audit_alias_mutation(
+        {},
+        {"件数": "数量"},
+        origin="binding_promotion",
+        resolution_id=None,
+        resolver_type="system",
+        authorized=authorized,
+        kind="field",
+    ) == ("alias_unattributed:field.数量.件数",)
+
+
+def test_promote_bindings_skips_write_outside_live_mode(migrated_db, default_tenant_id) -> None:
+    """复审非阻塞 8②③：shadow/off 档**不写** field_aliases（影子零知识资产写入）。"""
+
+    db = migrated_db
+    _ensure_doc_type(db, default_tenant_id, "影子单")
+    for _ in range(3):
+        svc.record_bindings(
+            db,
+            default_tenant_id,
+            "影子单",
+            [{"rule_field": "报销金额", "doc_key": "报销金额（元）", "kind": "alias"}],
+        )
+    db.flush()
+    for mode in ("shadow", "off"):
+        assert svc.promote_bindings(db, default_tenant_id, threshold=3, mode=mode) == []
+        dt = db.execute(
+            select(DocumentType).where(
+                DocumentType.tenant_id == default_tenant_id,
+                DocumentType.name == "影子单",
+            )
+        ).scalars().one()
+        assert not (dt.field_aliases or {}), mode
+    # live 档才写；写入后同一条绑定标记 confirmed
+    promoted = svc.promote_bindings(db, default_tenant_id, threshold=3, mode="live")
+    assert [item["doc_key"] for item in promoted] == ["报销金额（元）"]
+    dt = db.execute(
+        select(DocumentType).where(
+            DocumentType.tenant_id == default_tenant_id, DocumentType.name == "影子单"
+        )
+    ).scalars().one()
+    assert (dt.field_aliases or {}).get("报销金额（元）") == "报销金额"
+
+
 def test_learned_role_fields(migrated_db, default_tenant_id) -> None:
     db = migrated_db
     svc.record_bindings(

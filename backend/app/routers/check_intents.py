@@ -11,7 +11,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from ..auth.dependencies import AuthContext, require_permission
@@ -40,17 +40,23 @@ class CheckIntentOut(BaseModel):
 
 
 class CheckIntentCreate(BaseModel):
+    """新建检查项（**不含** ``aliases``：人不可直接维护全局别名表，传了即 422）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     description: str | None = None
-    aliases: list[str] = []
     sort_order: int = 100
     status: str = "active"
 
 
 class CheckIntentUpdate(BaseModel):
+    """更新检查项（同样不接受 ``aliases``，传了即 422）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = None
     description: str | None = None
-    aliases: list[str] | None = None
     sort_order: int | None = None
     status: str | None = None
 
@@ -101,7 +107,6 @@ def create_check_intent(
             ctx.tenant.id,
             name=payload.name,
             description=payload.description,
-            aliases=payload.aliases,
             sort_order=payload.sort_order,
             status=payload.status,
         )
@@ -125,7 +130,6 @@ def update_check_intent(
             intent_id,
             name=payload.name,
             description=payload.description,
-            aliases=payload.aliases,
             sort_order=payload.sort_order,
             status=payload.status,
         )
@@ -143,7 +147,12 @@ def merge_check_intent(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> CheckIntentOut:
-    """把本检查项合并进目标检查项（存量规则引用改写为 target，本项旧名转为 target 的别名）。"""
+    """把本检查项合并进目标检查项。
+
+    E2.6 起这是**人工裁决路径**：动作写成 Resolution（``ontology_candidates`` 收据），
+    由服务经唯一写入器 ``apply_alias_mutation`` 生成别名数据变更；
+    请求体不接收裸别名清单（``aliases`` 传入即 422）。
+    """
     try:
         row = check_intent_service.merge_intent(
             db, ctx.tenant.id, intent_id, payload.target_id

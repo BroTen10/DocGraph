@@ -108,9 +108,22 @@ def test_resolve_or_register_can_auto_confirm(migrated_db, admin_auth) -> None:
 
 
 def test_alias_maps_to_canonical(migrated_db, admin_auth) -> None:
+    """E2.6：别名不再由人工直接写入（``create_intent`` 已无 aliases 参数）。
+
+    人工裁决路径 = 把同义检查项合并进规范项（动作写成 Resolution，
+    由 ``ontology_resolver.apply_alias_mutation`` 唯一写入器生成别名数据）。
+    """
+
     target = check_intent_service.create_intent(
-        migrated_db, admin_auth.tenant_id, name="金额一致性", aliases=["金额校验", "金额核对"]
+        migrated_db, admin_auth.tenant_id, name="金额一致性"
     )
+    for alias in ("金额校验", "金额核对"):
+        source = check_intent_service.create_intent(
+            migrated_db, admin_auth.tenant_id, name=alias
+        )
+        check_intent_service.merge_intent(
+            migrated_db, admin_auth.tenant_id, source.id, target.id
+        )
 
     for alias in ("金额校验", "金额核对"):
         assert (
@@ -377,11 +390,19 @@ def test_check_intent_api_crud(client, admin_auth) -> None:
     created = client.post(
         "/api/check-intents",
         headers=headers,
-        json={"name": "金额一致性", "aliases": ["金额校验"], "sort_order": 50},
+        json={"name": "金额一致性", "sort_order": 50},
     )
     assert created.status_code == 201, created.text
     intent_id = created.json()["id"]
     assert created.json()["status"] == "active"
+
+    # E2.6（Q8）：别名是全局知识，**不接受**在入参契约里裸编辑（传了即 422）
+    rejected = client.post(
+        "/api/check-intents",
+        headers=headers,
+        json={"name": "另一个项", "aliases": ["金额校验"]},
+    )
+    assert rejected.status_code == 422
 
     listed = client.get("/api/check-intents", headers=headers)
     assert listed.status_code == 200

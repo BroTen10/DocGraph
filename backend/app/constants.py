@@ -154,13 +154,24 @@ STAMP_REQUIREMENTS: dict[str, str | None] = {
 }
 
 
-# ============ 类型/字段显式别名（批次 11：写时归一） ============
+# ============ 类型/字段显式别名（批次 11：写时归一；E2.6 起**只读**） ============
+# ⚠️ Task E2.6 起：下面两张表是**历史遗留种子**（``ALIAS_TABLE_PROVENANCE = "legacy_seed"``），
+#    **只读冻结**——规模由 ``ontology_resolver.frozen_alias_scale_violations()``（守卫 S3）钉住，
+#    新增/修改一律拒绝。原因（AGENTS.md 红线 1）：人手维护的别名表正是本项目要消除的东西；
+#    别名的唯一合法来源是 LLM/确定性解析产出的数据，写入走
+#    ``ontology_resolver.apply_alias_mutation``（写路径闸门 + Resolution 收据）。
+#    迁移到 ontology alias/binding 数据由 **E8.2** 负责，迁完才删这两张表。
 # 原则：
 # 1. 只登记业务上确定同义的说法，不做模糊/近似猜测，避免过拟合；
 # 2. 别名在"写入那一刻"翻译成规范名（规则解析落库、文档分类落库、OCR 提取落库），
 #    审查匹配仍用精确等值，行为可预期、可审计；
-# 3. 未命中规范名/别名的新名称不硬猜，走新类型检测 → pending_review 人工确认。
-# 用户可在"文档类型"页维护各类型的 aliases / field_aliases，注册表优先于此处常量。
+# 3. 未命中规范名/别名的新名称交给本体解析（E2.6）：能自动匹配就沉淀别名，
+#    匹配不上就登记 provisional，**不再逐条 pending_review**。
+# 4. 人工**不可**直接维护全局别名表（前端只读展示 + 引导走 Resolution）。
+#    注册表（document_types / check_intents）仍优先于此处常量。
+#: 两张遗留别名表的来源标记（E8.2 迁数据；守卫 S3 与审计读这个值）。
+ALIAS_TABLE_PROVENANCE = "legacy_seed"
+
 DOC_TYPE_ALIASES: dict[str, list[str]] = {
     # 内置规范名 → 常见同义叫法
     DOC_CUSTOMS_DECLARATION: ["报关单", "出口货物报关单", "海关报关单"],

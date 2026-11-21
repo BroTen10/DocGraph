@@ -215,6 +215,31 @@ def build_doc_type_alias_index(
     return index
 
 
+def doc_type_alias_sources(
+    db: Optional[Session] = None,
+    tenant_id: uuid.UUID | None = None,
+) -> dict[str, str]:
+    """``别名 → 来源``（``legacy_seed`` 常量表 / ``registry`` 注册行）。
+
+    E2.6 的召回"谱系"维度与审计读它：**常量别名是历史遗留种子**（E8.2 迁数据），
+    注册行别名才是唯一合法写入路径的产物。
+    """
+    sources: dict[str, str] = {}
+    for canonical, aliases in C.DOC_TYPE_ALIASES.items():
+        for alias in aliases:
+            value = str(alias).strip()
+            if value:
+                sources.setdefault(value, C.ALIAS_TABLE_PROVENANCE)
+    for dt in _registry_rows(db, tenant_id):
+        if not dt or dt.status != "active":
+            continue
+        for alias in dt.aliases or []:
+            value = str(alias).strip()
+            if value and value != dt.name:
+                sources[value] = "registry"
+    return sources
+
+
 def normalize_doc_type(
     db: Optional[Session],
     name: Any,
@@ -344,7 +369,7 @@ def strip_unit_qualifier(field: Any) -> str:
 class _FieldNameIndex:
     """字段名归一索引：规范名集合 + 歧义 base + 别名词表（一次构建，逐键复用）。"""
 
-    __slots__ = ("canonical", "ambiguous", "aliases")
+    __slots__ = ("canonical", "ambiguous", "alias_map")
 
     def __init__(self, canonical_fields, aliases: dict | None):
         raw = [normalize_field_name(f) for f in (canonical_fields or [])]
@@ -355,7 +380,9 @@ class _FieldNameIndex:
         self.canonical = set(base_index)
         # 同一 base 对应多个不同规范字段（如 金额（元）/金额（美元））→ 不猜
         self.ambiguous = {b for b, group in base_index.items() if len(group) > 1}
-        self.aliases = {
+        # 命名刻意避开 ``aliases``：注册表别名列只有唯一写入器
+        # （``ontology_resolver.apply_alias_mutation``），守卫 S1 按属性名扫描赋值。
+        self.alias_map = {
             normalize_field_name(k): v for k, v in (aliases or {}).items()
         }
 
@@ -370,14 +397,14 @@ def _canonicalize_with_index(key: Any, index: _FieldNameIndex) -> str:
     raw = normalize_field_name(key)
     if not raw:
         return raw
-    if raw in index.aliases:
-        return _alias_target(index.aliases[raw], raw)
+    if raw in index.alias_map:
+        return _alias_target(index.alias_map[raw], raw)
     if raw in index.canonical:
         return raw  # 已是规范字段名：即使存在同 base 歧义也保持原样
     base = strip_unit_qualifier(raw)
     if base != raw and base:
-        if base in index.aliases:
-            return _alias_target(index.aliases[base], raw)
+        if base in index.alias_map:
+            return _alias_target(index.alias_map[base], raw)
         if base in index.canonical and base not in index.ambiguous:
             return base
     return raw
@@ -608,9 +635,9 @@ def normalize_extracted_keys(
     if not isinstance(fields, dict):
         return fields
     index = _build_field_name_index(db, doc_type, tenant_id, canonical_fields, aliases)
-    if not index.canonical and not index.aliases:
+    if not index.canonical and not index.alias_map:
         return fields
-    preferred = index.canonical | set(index.aliases)
+    preferred = index.canonical | set(index.alias_map)
 
     def _rank(item: tuple) -> int:
         name = normalize_field_name(item[0])

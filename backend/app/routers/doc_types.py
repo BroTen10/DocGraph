@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
@@ -50,12 +50,17 @@ class DocTypeOut(BaseModel):
 
 
 class DocTypeCreate(BaseModel):
-    """创建文档类型请求。"""
+    """创建文档类型请求。
+
+    **不含** ``aliases`` / ``field_aliases``（E2.6，Q8）：人不可直接维护全局别名表，
+    别名只能由本体解析（``ontology_resolver``）或 Resolution 生成；传了即 422。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     description: str | None = None
     key_fields: list[str] = []
-    aliases: list[str] = []
-    field_aliases: dict = {}
     stamp_required: str | None = None
     business_meaning: str | None = None
     ocr_extract_instructions: str | None = None
@@ -64,12 +69,13 @@ class DocTypeCreate(BaseModel):
 
 
 class DocTypeUpdate(BaseModel):
-    """更新文档类型请求（所有字段可选）。"""
+    """更新文档类型请求（所有字段可选；同样不接受别名字段，传了即 422）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = None
     description: str | None = None
     key_fields: list[str] | None = None
-    aliases: list[str] | None = None
-    field_aliases: dict | None = None
     stamp_required: str | None = None
     business_meaning: str | None = None
     ocr_extract_instructions: str | None = None
@@ -245,8 +251,9 @@ def create_doc_type(
         name=body.name,
         description=body.description,
         key_fields=body.key_fields,
-        aliases=body.aliases,
-        field_aliases=body.field_aliases,
+        # aliases / field_aliases 只由 ontology_resolver 的唯一写入器维护
+        aliases=[],
+        field_aliases={},
         stamp_required=body.stamp_required,
         business_meaning=body.business_meaning,
         ocr_extract_instructions=body.ocr_extract_instructions,
@@ -539,13 +546,44 @@ class DetectNewTypesResponse(BaseModel):
     total: int = 0
 
 
+def match_canonical(outcome, observed: str) -> str:
+    """本体解析结果 → 落地规范名（自动匹配给 canonical，否则就用观察到的叫法）。"""
+
+    for ref in outcome.refs:
+        if ref.get("action") == "matched_existing" and ref.get("canonical"):
+            return str(ref["canonical"])
+    return observed
+
+
+def _ontology_mode(db: Session, tenant_id: uuid.UUID) -> str:
+    """读本租户解析出的编译模式（``off`` / ``shadow`` / ``live``；不新增 mode key）。
+
+    与编译器同一把开关（``rules.parser_v2_mode``）与同一套 fail-closed 解析
+    （``resolve_compiler_mode``）：读不到一律 ``off``。
+    """
+    from ..services import settings_service
+    from ..services.rule_compiler_stages import resolve_compiler_mode
+
+    try:
+        flags = settings_service.get_pipeline_flags(db, tenant_id)
+    except Exception:  # pragma: no cover - 读取失败一律 off（fail-closed）
+        logger.warning("读取流水线开关失败，本体解析按 off 处理", exc_info=True)
+        return "off"
+    return resolve_compiler_mode(flags).mode
+
+
 @router.post("/detect-from-rules", response_model=DetectNewTypesResponse)
 def detect_new_types_from_rules(
     body: DetectNewTypesRequest,
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("doc_types.manage")),
 ):
-    """给定规则中提到的一组文档类型名称，检测其中哪些是新的（不在活跃列表中）。"""
+    """给定规则中提到的一组文档类型名称，检测其中哪些是新的（不在活跃列表中）。
+
+    E2.6：``rules.parser_v2_mode=on``（live）时走**本体解析**——唯一高置信且无冲突的
+    自动匹配既有类型并沉淀别名，其余登记为 ``active`` + provisional 候选行，
+    **不再逐条 pending_review**；``off`` / ``shadow`` 保持旧行为（shadow 零注册表写入）。
+    """
     if not body.rule_doc_types:
         return DetectNewTypesResponse(new_types=[], total=0)
 
@@ -558,9 +596,57 @@ def detect_new_types_from_rules(
         )
     ).scalars().all()
     existing_set = set(existing)
+    mode = _ontology_mode(db, ctx.tenant.id)
 
     new_discovered = []
     for name in body.rule_doc_types:
+        if mode == "live" and name not in existing_set:
+            from ..services import ontology_resolver as onto
+
+            outcome = onto.resolve_observations(
+                db,
+                tenant_id=ctx.tenant.id,
+                rule_set_id=None,
+                run_id=None,
+                observations=[
+                    onto.ObservedRef(
+                        kind="doc_type",
+                        observed_name=name,
+                        source_kind="rule_import",
+                        pedigree=("rule_import",),
+                        ref_id="r1",
+                    )
+                ],
+                mode="live",
+            )
+            resolved = match_canonical(outcome, name)
+            row = db.execute(
+                select(DocumentType).where(
+                    DocumentType.tenant_id == ctx.tenant.id,
+                    DocumentType.name == resolved,
+                )
+            ).scalars().first()
+            if row is None:
+                db.rollback()
+                continue
+            try:
+                # 本体解析写了注册行/候选行/别名：**必须提交**（get_db 只 close 不 commit，
+                # 不提交等于会话关闭即回滚，接口却已返回"已发现"）
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.warning("本体解析结果提交失败: %s", name, exc_info=True)
+                raise HTTPException(status_code=502, detail="本体解析结果写入失败")
+            new_discovered.append(
+                NewDocTypeInfo(name=row.name, id=str(row.id), is_new=resolved == name)
+            )
+            logger.info(
+                "本体解析处理新文档类型: %s → %s（%s）",
+                name,
+                row.name,
+                outcome.refs[0]["status"] if outcome.refs else "-",
+            )
+            continue
         if name not in existing_set:
             # 检查是否已存在 pending_review 的记录
             pending = db.execute(

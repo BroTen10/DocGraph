@@ -126,16 +126,61 @@ def find_conflicts(db: Session, tenant_id: uuid.UUID) -> list[FieldBinding]:
     return [r for r in rows if (r.doc_type, r.doc_key) in conflicted]
 
 
+#: 可写入别名的模式（**本体写入只在 live 发生**；``None`` = 调用方未声明，按旧行为写）。
+WRITE_MODES: tuple[str, ...] = ("live",)
+
+
+def plan_binding_promotions(
+    rows: Iterable[FieldBinding],
+    *,
+    threshold: int,
+    conflicted: Iterable[tuple[str, str]] = (),
+) -> tuple[tuple[FieldBinding, str, str], ...]:
+    """**纯函数**：按"已达阈值 + 无冲突"从绑定行推导可晋升清单。
+
+    返回 ``((行, doc_key, rule_field), ...)``——这份推导结果是唯一写入器的
+    ``authorized`` 集合来源：授权由**服务依据数据判据**给出，不是调用方自报
+    （否则闸门形同虚设）。
+    """
+
+    conflict_set = {(str(a), str(b)) for a, b in conflicted}
+    planned: list[tuple[FieldBinding, str, str]] = []
+    for row in rows:
+        if (str(row.doc_type), str(row.doc_key)) in conflict_set:
+            continue
+        if int(row.evidence_count or 0) < int(threshold):
+            continue
+        if not str(row.rule_field or "").strip() or not str(row.doc_key or "").strip():
+            continue
+        planned.append((row, str(row.doc_key), str(row.rule_field)))
+    return tuple(planned)
+
+
 def promote_bindings(
     db: Session,
     tenant_id: uuid.UUID,
     *,
     threshold: Optional[int] = None,
+    mode: Optional[str] = None,
 ) -> list[dict]:
-    """把达到阈值的绑定升级为该文档类型的别名。Returns 升级明细。"""
+    """把达到阈值的绑定升级为该文档类型的别名。Returns 升级明细。
+
+    E2.6 收口（Q8）：
+    - 别名写入走**唯一写入器** ``apply_alias_mutation``，``authorized`` 由
+      :func:`plan_binding_promotions` 从"阈值 + 无冲突"判据推导（不是调用方自报）；
+    - ``mode`` 非 live（``off`` / ``shadow`` / ``canary``）时**一律不写**：影子档必须
+      "零知识资产写入"（§1.3）。``mode=None`` = 调用方未声明模式，保持旧行为（写），
+      生产调用方应显式传 ``ontology_resolver.ontology_mode_for_tenant(...)``。
+    """
+
     if db is None or tenant_id is None:
         return []
     threshold = int(threshold or DEFAULT_PROMOTE_THRESHOLD)
+    if mode is not None and str(mode) not in WRITE_MODES:
+        logger.info(
+            "字段绑定升级跳过（mode=%s 非 live，影子/关闭档不写知识资产）", mode
+        )
+        return []
     conflicted = {(r.doc_type, r.doc_key) for r in find_conflicts(db, tenant_id)}
     rows = list(
         db.execute(
@@ -147,15 +192,12 @@ def promote_bindings(
             )
         ).scalars()
     )
+    # 授权集合 = 服务自己按判据推导出来的可晋升清单（唯一写入器的 authorized）
+    plan = plan_binding_promotions(rows, threshold=threshold, conflicted=conflicted)
+    authorized = {(doc_key, rule_field) for _row, doc_key, rule_field in plan}
     promoted: list[dict] = []
     touched_types: dict[str, DocumentType] = {}
-    for row in rows:
-        if (row.doc_type, row.doc_key) in conflicted:
-            logger.info(
-                "字段绑定冲突，暂不自动升级：%s.%s（%s 命中 %d 次）",
-                row.doc_type, row.doc_key, row.rule_field, row.evidence_count,
-            )
-            continue
+    for row, doc_key, rule_field in plan:
         dt = touched_types.get(row.doc_type)
         if dt is None:
             dt = db.execute(
@@ -167,29 +209,40 @@ def promote_bindings(
             if dt is None:
                 continue
             touched_types[row.doc_type] = dt
-        aliases = dict(dt.field_aliases or {})
-        existing = normalize_field_name(aliases.get(row.doc_key))
-        if existing and existing != row.rule_field:
+        existing = normalize_field_name(dict(dt.field_aliases or {}).get(doc_key))
+        if existing and existing != rule_field:
             continue  # 已有不同映射，交给人工
-        if existing == row.rule_field:
+        if existing == rule_field:
             row.status = "confirmed"
             row.promoted_at = datetime.now()
             continue
-        aliases[row.doc_key] = row.rule_field
-        dt.field_aliases = aliases
+        from .ontology_resolver import apply_alias_mutation
+
+        apply_alias_mutation(
+            db,
+            row=dt,
+            kind="field",
+            additions=((doc_key, rule_field),),
+            origin="binding_promotion",
+            resolver_type="system",
+            authorized=authorized,
+        )
         row.status = "confirmed"
         row.promoted_at = datetime.now()
         promoted.append(
             {
                 "doc_type": row.doc_type,
-                "doc_key": row.doc_key,
-                "rule_field": row.rule_field,
+                "doc_key": doc_key,
+                "rule_field": rule_field,
                 "evidence_count": row.evidence_count,
             }
         )
         logger.info(
             "字段绑定自动升级为别名：%s「%s」→「%s」（命中 %d 次）",
-            row.doc_type, row.doc_key, row.rule_field, row.evidence_count,
+            row.doc_type,
+            doc_key,
+            rule_field,
+            row.evidence_count,
         )
     if promoted:
         db.flush()

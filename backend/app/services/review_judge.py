@@ -569,7 +569,14 @@ def run_unified_judgement(
             db, tenant_id, "review.binding_promote_threshold", DEFAULT_PROMOTE_THRESHOLD
         )
         try:
-            promoted = promote_bindings(db, tenant_id, threshold=threshold)
+            from . import ontology_resolver as _onto
+
+            promoted = promote_bindings(
+                db,
+                tenant_id,
+                threshold=threshold,
+                mode=_onto.ontology_mode_for_tenant(db, tenant_id),
+            )
             report.bindings_promoted += len(promoted)
         except Exception as e:  # pragma: no cover - 沉淀失败不影响审查结论
             logger.warning("字段绑定升级失败（不影响本次判定）：%s", e)
