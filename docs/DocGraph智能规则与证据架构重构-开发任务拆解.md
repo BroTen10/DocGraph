@@ -481,14 +481,42 @@ RuleSetVersion: draft → publishing → published | failed → superseded
 
 **实现步骤**：
 
-- [ ] 在原始文件提取完成后保存 SourceArtifact hash 和提取元数据。
-- [ ] 在开关开启时创建 CompilationRun。
-- [ ] 将旧 `raw_rules + defects + ontology + provenance` 适配为 Candidate/Finding；不改变 live Rule 写入。
-- [ ] 整批 shadow 写入使用一个事务；失败只标 run failed，不影响旧导入。
-- [ ] 幂等键为 tenant + rule_set + source hash + compiler config hash。
-- [ ] 记录旧 live rule 与 candidate 的映射，供差异比较。
+- [x] 在原始文件提取完成后保存 SourceArtifact hash 和提取元数据。
+- [x] 在开关开启时创建 CompilationRun。
+- [x] 将旧 `raw_rules + defects + ontology + provenance` 适配为 Candidate/Finding；不改变 live Rule 写入。
+- [x] 整批 shadow 写入使用一个事务；失败只标 run failed，不影响旧导入。
+- [x] 幂等键为 tenant + rule_set + source hash + compiler config hash。
+- [x] 记录旧 live rule 与 candidate 的映射，供差异比较。
 
 **验收**：开关关闭零行为变化；开启后旧导入结果完全一致，V2 可查询且失败可见。
+
+> **完成记录（2026-11-21）**：commit `fcd30fb`。新增 `backend/app/services/rule_shadow_adapter.py`；
+> 改 `rule_import_service.py`（7 个观测插入点 + contextvar 传递）、`rule_import_task.py`（构造 shadow 请求）。
+> 测试：`tests/test_rule_shadow_adapter.py`（54）+ `tests/test_rule_lifecycle_shadow_write.py`（31）；
+> 全量 `pytest tests -q` → 570 passed / 13 skipped（基线 485/13）。
+> 独立 Reviewer 首轮判**有条件通过**，阻塞项与 4 项要求**已全部修复**：
+> `_AUTO_SHADOW_REQUEST` 哨兵在调用点被塌陷成 `None`，导致文件入口 off 判定可被绕过——
+> 在"任务快照 off、执行期开关翻成 shadow"的窗口下会把文件导入写成 `pasted_text` 材料身份（已改为透传哨兵，显式 `None` 不再回读开关）。
+> off 对照取证：与"把影子入口全部炸掉"逐字段一致（导入结果 / live Rule / RuleImportRun / SQL 语句多重集），
+> 4 张影子表 0 行、零文本请求构造、无 `rule_lifecycle.%` 审计、Neo4j 未被调用。
+>
+> **对计划的修订（实施中发现，已落地）**：
+> 1. **不改 `rule_document_import_service.py`**：生产上传入口是 `routers/graph.py → rule_import_task._run_import_task`，
+>    `import_rules_from_document` 全仓无调用方；影子接线放在 `rule_import_task.py`。
+> 2. 影子 run 停在 **`resolving`**，**不**获取 `ready_to_publish`（发布准入属 E2.7，影子候选不应可发布）。
+> 3. 旧 `ontology` 声明落 `uncertainty / ontology_new_concept / target_kind="ontology"` 的非阻塞 Finding（不新增表、不扩 15 值词表）。
+> 4. 影子捕获用 **contextvar** 而非形参传递（`import_rules_from_text` 的调用签名与既有 mock 断言逐字不变）；
+>    `_AUTO_SHADOW_REQUEST` 哨兵区分"未提供"与"显式 None=已判定 off"。
+> 5. 孤儿缺陷（`rule_index` 指向不存在的规则）与批次级缺陷一起落到 run 级，**绝不静默丢弃**。
+> 6. 重试链改为指向**最近一次尝试**（原实现按键查回祖先，呈星形）。
+>
+> **登记给后续 Task**：
+> - **E2.7**：publish 前必须拒绝 shadow artifact 所属 run；`find_candidates_for_live_rule` 届时加 GIN 索引（本任务零迁移）。
+> - **口径变化**：`aggregate_events(event_type="import_summary")` 的 `event_count` 不再等于导入次数——影子 run 也发同名事件
+>   （`dedup_key=f"shadow:{run_id}"`、counts 前缀 `shadow_*`），零词汇变更。
+> - **已知覆盖缺口**：`logical_contradiction / boundary_overlap / redundant` 三类缺陷由 `run_conflict_detection`
+>   在影子 finalize **之后**写入 live Rule，因此当前链路拿不到——映射表已防御性覆盖，实际补齐归 E2。
+> - `rule_document_import_service.py` 内的哨兵自建分支目前是死代码（无调用方）；若日后复活需重新评估。
 
 ## Task E1.4：存量规则回填 legacy v0 版本
 
