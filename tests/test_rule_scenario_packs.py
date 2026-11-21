@@ -397,7 +397,7 @@ def test_skill_ids_already_in_preset_is_not_double_merged(
 def test_skill_ids_unknown_skill_still_errors(migrated_db, admin_auth) -> None:
     rule_set = _make_rule_set(migrated_db, admin_auth.tenant_id, scenario="trade")
 
-    with pytest.raises(ValueError, match="指定的 Skill 不存在"):
+    with pytest.raises(ValueError, match="指定的 Skill 不存在") as excinfo:
         import_rules_with_skills(
             migrated_db,
             admin_auth.tenant_id,
@@ -405,6 +405,14 @@ def test_skill_ids_unknown_skill_still_errors(migrated_db, admin_auth) -> None:
             "报销单金额应与发票金额一致",
             skill_ids=[uuid.uuid4()],
         )
+    # E2.7 / E2.4 §登记 ⑧：中文文案不变，但类型与 code 与编译快照**同源**
+    from app.services.rule_validation_engine import (
+        SKILL_INVALID_UNKNOWN,
+        ValidationPlanSkillInvalid,
+    )
+
+    assert isinstance(excinfo.value, ValidationPlanSkillInvalid)
+    assert excinfo.value.code == SKILL_INVALID_UNKNOWN
 
 
 def test_skill_ids_disabled_skill_still_errors(migrated_db, admin_auth) -> None:
@@ -413,7 +421,7 @@ def test_skill_ids_disabled_skill_still_errors(migrated_db, admin_auth) -> None:
         migrated_db, admin_auth.tenant_id, rule_set.id, enabled=False
     )
 
-    with pytest.raises(ValueError, match="已停用"):
+    with pytest.raises(ValueError, match="已停用") as excinfo:
         import_rules_with_skills(
             migrated_db,
             admin_auth.tenant_id,
@@ -421,6 +429,13 @@ def test_skill_ids_disabled_skill_still_errors(migrated_db, admin_auth) -> None:
             "报销单金额应与发票金额一致",
             skill_ids=[disabled.id],
         )
+    from app.services.rule_validation_engine import (
+        SKILL_INVALID_DISABLED,
+        ValidationPlanSkillInvalid,
+    )
+
+    assert isinstance(excinfo.value, ValidationPlanSkillInvalid)
+    assert excinfo.value.code == SKILL_INVALID_DISABLED
 
 
 def test_unknown_scenario_warning_not_raised_in_custom_channel(

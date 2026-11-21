@@ -1137,21 +1137,92 @@ def _source_row_index(source_rows: Any) -> dict[str, Mapping[str, Any]]:
     return index
 
 
-def _source_block_ref(row: Mapping[str, Any] | None, source_ref: str) -> str:
-    """``{sheet}:{row}:{text_sha256}``（哈希的是行内结构化值，不落正文）。"""
+def _coverage_source(artifact: Any) -> str:
+    """E2.2 的 ``source`` 维度：优先用 artifact 内容哈希（同字节 ⇒ 同 source ⇒ 跨运行稳定）。"""
 
-    if isinstance(row, Mapping):
-        sheet = str(row.get("sheet") or "").strip()
-        number = row.get("row")
-        payload = row.get("values")
-        digest = hash_text_block(canonical_json(payload)) if payload is not None else None
-    else:
-        sheet = ""
-        number = None
-        digest = hash_text_block(canonical_text_block(source_ref))
-    prefix = f"{sheet or 'unknown'}:{number if number is not None else 'unknown'}"
-    ref = f"{prefix}:{digest}" if digest else prefix
-    return ref[:255]
+    for attr in ("content_hash", "artifact_id"):
+        value = getattr(artifact, attr, None)
+        if value:
+            return str(value)
+    if isinstance(artifact, Mapping):
+        for key in ("content_hash", "artifact_id"):
+            if artifact.get(key):
+                return str(artifact[key])
+    return ""
+
+
+def _coverage_block_materials(
+    refs: Any, index: Mapping[str, Mapping[str, Any]]
+) -> list[Any]:
+    """legacy 覆盖缺口行 → E2.2 的**块素材**（id / 顺序 / 哈希一律由 E2.2 生成）。
+
+    - ``locator`` 用 E2.2 的 xlsx 口径 ``xlsx:{sheet}!r{row}``；sheet/row 缺失时退化到
+      原始 ``source_ref``（**不猜介质**，也不编造坐标）；
+    - ``text`` 用行内结构化值的 canonical JSON（与旧 ``_source_block_ref`` 的哈希输入
+      **同源**，因此 ``text_sha256`` 与旧实现的摘要逐字节一致）；
+    - 不在这里造块 —— 建块层的 fail-closed 规则（空文本不成块、id 由顺序派生）只有一处。
+    """
+
+    from .rule_source_blocks import BlockMaterialItem
+
+    materials: list[BlockMaterialItem] = []
+    if not isinstance(refs, (list, tuple)):
+        return materials
+    for raw in refs:
+        text_ref = str(raw or "").strip()
+        if not text_ref:
+            continue
+        row = index.get(text_ref)
+        payload = row.get("values") if isinstance(row, Mapping) else None
+        sheet = str(row.get("sheet") or "").strip() if isinstance(row, Mapping) else ""
+        number = row.get("row") if isinstance(row, Mapping) else None
+        if payload is not None:
+            text = canonical_json(payload)
+        else:
+            text = canonical_text_block(text_ref)
+        if not text.strip():
+            continue
+        if sheet and isinstance(number, int):
+            locator = f"xlsx:{sheet}!r{number}"
+        else:
+            locator = text_ref
+        materials.append(
+            BlockMaterialItem(
+                kind="table_row" if sheet else "paragraph",
+                locator=locator,
+                text=text,
+                sheet=sheet or None,
+                row=number if isinstance(number, int) else None,
+            )
+        )
+    return materials
+
+
+def _draft_from_clause_map_finding(finding: Any) -> FindingDraft:
+    """E2.2 的 :class:`ClauseMapFinding` → 影子链路的 :class:`FindingDraft`（逐字段搬运）。"""
+
+    return FindingDraft(
+        finding_type=str(getattr(finding, "finding_type", "uncertainty")),
+        reason_code=str(getattr(finding, "reason_code", "") or ""),
+        severity=str(getattr(finding, "severity", "warning")),
+        blocking=bool(getattr(finding, "blocking", False)),
+        target_kind=str(getattr(finding, "target_kind", "source_block")),
+        target_ref=str(getattr(finding, "target_ref", "") or ""),
+        discriminator=getattr(finding, "discriminator", None),
+        evidence=tuple(
+            item
+            for item in (getattr(finding, "evidence", ()) or ())
+            if isinstance(item, Mapping)
+        ),
+        impact=dict(getattr(finding, "impact", {}) or {}),
+        proposals=tuple(
+            item
+            for item in (getattr(finding, "proposals", ()) or ())
+            if isinstance(item, Mapping)
+        ),
+        recommended_action=getattr(finding, "recommended_action", None),
+        candidate_no=None,
+    )
 
 
 def map_source_coverage(
@@ -1160,71 +1231,41 @@ def map_source_coverage(
     source_rows: Any,
     artifact: Any,
 ) -> list[FindingDraft]:
-    """源表覆盖率缺口 → Finding。
+    """源行覆盖率缺口 → Finding（**委托 E2.2 实现**，E2.2 §登记 ④）。
 
-    - ``missing_rows``（源表有行但 LLM 没解析出规则）：``source_uncovered`` /
-      ``source_row_missing``，**阻塞**且 ``recommended_action="recompile"``；
-    - ``unexpected_rows``（LLM 返回了不存在的来源行）：``format_violation`` /
-      ``source_ref_unknown``，非阻塞。
+    - ``missing_rows``（源表有行但 LLM 没解析出规则）：合成块素材 → E2.2 建块 →
+      :func:`~app.services.rule_source_blocks.build_coverage_findings`
+      ⇒ ``source_uncovered`` / ``source_block_uncovered``，**阻塞**且
+      ``recommended_action="recompile"``；
+    - ``unexpected_rows``（LLM 返回了不存在的来源行）：E2.2 的
+      :func:`~app.services.rule_source_blocks.build_unknown_ref_finding`
+      ⇒ ``format_violation`` / ``source_ref_unknown``，非阻塞；
+    - **已登记的后果**：``target_ref`` 由旧形状 ``{sheet}:{row}:{digest}``（3 段）改为
+      E2.2 形状 ``{locator}:{text_sha256}``（2 段）⇒ 影子 Finding 的 fingerprint 会重建。
+      影子链路不写 live ``rules``，因此 **live 零副作用**；``text_sha256`` 与旧 digest
+      同源（同一 canonical JSON 输入），变化只在定位段。
     """
 
     if not isinstance(coverage, Mapping):
         return []
-    index = _source_row_index(source_rows)
-    drafts: list[FindingDraft] = []
+    from .rule_source_blocks import (
+        build_coverage_findings,
+        build_source_blocks,
+        build_unknown_ref_finding,
+    )
 
-    for ref in coverage.get("missing_rows") or []:
-        text = str(ref or "").strip()
-        if not text:
-            continue
-        row = index.get(text)
-        drafts.append(
-            FindingDraft(
-                finding_type="source_uncovered",
-                reason_code="source_row_missing",
-                severity="warning",
-                blocking=True,
-                target_kind="source_block",
-                target_ref=_source_block_ref(row, text),
-                discriminator=_sha256_text(canonical_text_block(text)),
-                evidence=(
-                    {
-                        "kind": "source_row",
-                        "ref": {
-                            "source_ref": text[:200],
-                            "sheet": str((row or {}).get("sheet") or "") or None,
-                            "row": (row or {}).get("row"),
-                        },
-                    },
-                ),
-                impact={"degraded_mapping": False, "coverage_gap": "missing_row"},
-                proposals=(),
-                recommended_action="recompile",
-                candidate_no=None,
-            )
-        )
+    index = _source_row_index(source_rows)
+    source = _coverage_source(artifact)
+    materials = _coverage_block_materials(coverage.get("missing_rows"), index)
+    blocks = build_source_blocks(materials, source=source) if materials else []
+    drafts = [_draft_from_clause_map_finding(item) for item in build_coverage_findings(blocks, source=source)]
 
     for ref in coverage.get("unexpected_rows") or []:
         text = str(ref or "").strip()
         if not text:
             continue
         drafts.append(
-            FindingDraft(
-                finding_type="format_violation",
-                reason_code="source_ref_unknown",
-                severity="warning",
-                blocking=False,
-                target_kind="source_block",
-                target_ref=_source_block_ref(None, text),
-                discriminator=_sha256_text(canonical_text_block(text)),
-                evidence=(
-                    {"kind": "source_row", "ref": {"source_ref": text[:200], "known": False}},
-                ),
-                impact={"degraded_mapping": False, "coverage_gap": "unexpected_row"},
-                proposals=(),
-                recommended_action=None,
-                candidate_no=None,
-            )
+            _draft_from_clause_map_finding(build_unknown_ref_finding(source, text))
         )
 
     return drafts

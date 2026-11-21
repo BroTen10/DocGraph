@@ -83,6 +83,7 @@ from .rule_lifecycle_service import (
     recompute_version_stats,
     refresh_version_content_hash,
 )
+from .rule_projection import is_projected_row
 from .rule_shadow_adapter import (
     LegacyRuleProjection,
     legacy_rule_view,
@@ -570,6 +571,25 @@ def expected_version_content_hash(rule_asts: Iterable[Mapping[str, Any]]) -> str
 # ============================================================================
 
 
+def _is_backfill_eligible(rule: Rule) -> bool:
+    """这条 live ``Rule`` 行算不算"存量规则"（E1.4 回填的输入）。
+
+    除原有的 ``status == "confirmed"`` + ``enabled`` 外，**排除 V2 兼容投影写出来的行**
+    （E2.7 / C3）：那种行的事实源是 ``rule_set_versions``，不是旧链路。把它当存量回填会
+
+    - 为同一条规则再建一个 ``legacy.rule.<id>`` 身份，与发布侧的 ``v2.<atomic_id>`` 身份
+      争 ``uq_rule_identities_rule_no``（E1.4 登记的冲突面）；
+    - 把投影行（``check_category=None``、"不搬运 Finding" 的空 ``defects``）反向写成
+      legacy 修订，等于让 live 表的兼容层倒灌不可变事实——正是"投影不可反向"要挡住的事。
+
+    判定只看 ``provenance``（复用既有列，``Rule`` 表零列变更）。
+    """
+
+    if rule.status != "confirmed" or not bool(rule.enabled):
+        return False
+    return not is_projected_row(rule)
+
+
 def _chunk_index_of(rule: Rule) -> int | None:
     raw = rule.provenance
     if not isinstance(raw, Mapping):
@@ -913,7 +933,7 @@ def plan_legacy_v0_version(
     _load_rule_set_or_raise(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
     rows = _rule_entries(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
     included = [
-        row for row in rows if row.status == "confirmed" and bool(row.enabled)
+        row for row in rows if _is_backfill_eligible(row)
     ]
     excluded = len(rows) - len(included)
 
@@ -1378,7 +1398,7 @@ def _current_snapshot_digest(
     rows = _rule_entries(
         db, tenant_id=tenant_id, rule_set_id=rule_set_id, populate_existing=True
     )
-    included = [row for row in rows if row.status == "confirmed" and bool(row.enabled)]
+    included = [row for row in rows if _is_backfill_eligible(row)]
     if not included:
         return None
     entries: list[dict[str, Any]] = []

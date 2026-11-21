@@ -610,7 +610,8 @@ def test_source_coverage_gap_is_blocking_finding(env: SimpleNamespace) -> None:
         assert kinds["source_uncovered"].blocking is True
         assert kinds["source_uncovered"].recommended_action == "recompile"
         assert kinds["source_uncovered"].target_kind == "source_block"
-        assert kinds["source_uncovered"].target_ref.startswith("规则:3:")
+        # E2.7（E2.2 §登记 ④）：委托 E2.2 后 target_ref = ``{locator}:{text_sha256}``（2 段）
+        assert kinds["source_uncovered"].target_ref.startswith("xlsx:规则!r3:")
         assert kinds["format_violation"].blocking is False
         run = _fetch_run(db, capture)
         assert run.stats["finding_blocking_open"] == 1

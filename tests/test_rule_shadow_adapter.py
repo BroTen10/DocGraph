@@ -645,9 +645,17 @@ def test_source_coverage_missing_row_is_blocking_finding() -> None:
     assert missing.blocking is True and missing.severity == "warning"
     assert missing.recommended_action == "recompile"
     assert missing.target_kind == "source_block"
-    assert missing.target_ref.startswith("规则:3:")
+    # E2.7（E2.2 §登记 ④）：委托 E2.2 后 target_ref 由旧 3 段 ``{sheet}:{row}:{digest}``
+    # 改为 E2.2 的 2 段 ``{locator}:{text_sha256}``（已登记：影子 fingerprint 重建，
+    # 影子链路不写 live rules ⇒ live 零副作用）。reason_code 同步取 E2.2 词表。
+    assert missing.reason_code == "source_block_uncovered"
+    assert missing.target_ref.startswith("xlsx:规则!r3:")
+    assert len(missing.target_ref.split(":")[-1]) == 64
+    assert missing.evidence[0]["kind"] == "source_block"
+    assert missing.evidence[0]["ref"]["sheet"] == "规则"
     assert missing.candidate_no is None
     assert unexpected.blocking is False and unexpected.reason_code == "source_ref_unknown"
+    assert unexpected.target_ref.endswith("#规则!99")
     # 同一缺口跨运行稳定
     again = map_source_coverage(coverage=coverage, source_rows=source_rows, artifact=_Artifact())
     assert [d.target_ref for d in drafts] == [d.target_ref for d in again]
@@ -749,3 +757,73 @@ def test_shadow_mode_does_not_warn(caplog) -> None:
         assert resolve_shadow_mode(_flat_snapshot("shadow")) == "shadow"
         assert resolve_shadow_mode(_flat_snapshot("off")) == "off"
     assert not [record for record in caplog.records if "V2 读路径" in record.getMessage()]
+
+
+# ============================================================================
+# E2.7 / C3：map_source_coverage **委托 E2.2**（E2.2 §登记 ④）
+# ============================================================================
+
+
+def test_map_source_coverage_delegates_to_e22_block_factories() -> None:
+    """委托取证：影子侧的 Finding 与 E2.2 工厂**逐字段同源**（不是"看起来像"）。
+
+    同一份缺口分别走两条路：① 影子适配器（legacy ``missing_rows``）；
+    ② E2.2 的建块 + ``build_coverage_findings``。两条必须给出同一个
+    ``target_ref`` / ``reason_code`` / ``discriminator`` / ``evidence``。
+    """
+
+    from app.services import rule_source_blocks as rsb
+
+    source_rows = [
+        {"source_ref": "规则!2", "sheet": "规则", "row": 2, "values": {"规则描述": "甲"}},
+        {"source_ref": "规则!3", "sheet": "规则", "row": 3, "values": {"规则描述": "乙"}},
+    ]
+    coverage = {"expected_rows": 2, "covered_rows": 1, "missing_rows": ["规则!3"]}
+    artifact = _Artifact()
+    shadow = map_source_coverage(coverage=coverage, source_rows=source_rows, artifact=artifact)
+    assert len(shadow) == 1
+    draft = shadow[0]
+
+    # E2.2 侧：同样的行 → 块素材 → 建块 → 覆盖率 Finding
+    blocks = rsb.build_source_blocks(
+        [
+            rsb.BlockMaterialItem(
+                kind="table_row",
+                locator="xlsx:规则!r3",
+                text=__import__("json").dumps(
+                    {"规则描述": "乙"}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ),
+                sheet="规则",
+                row=3,
+            )
+        ],
+        source=artifact.content_hash,
+    )
+    expected = rsb.build_coverage_findings(blocks, source=artifact.content_hash)[0]
+
+    assert draft.finding_type == expected.finding_type == "source_uncovered"
+    assert draft.reason_code == expected.reason_code == "source_block_uncovered"
+    assert draft.target_kind == expected.target_kind == "source_block"
+    assert draft.target_ref == expected.target_ref
+    assert draft.discriminator == expected.discriminator
+    assert draft.blocking is True and draft.recommended_action == "recompile"
+    assert [dict(item) for item in draft.evidence] == [dict(item) for item in expected.evidence]
+    assert dict(draft.impact) == dict(expected.impact)
+
+
+def test_map_source_coverage_unknown_rows_and_missing_source_rows_are_kept() -> None:
+    """未命中的来源行与不存在的行都不能被静默丢掉（fail-closed）。"""
+
+    artifact = _Artifact()
+    # 源表里查不到这一行 ⇒ 仍要出一条阻塞 Finding（用 ref 自身兜底建块）
+    drafts = map_source_coverage(
+        coverage={"missing_rows": ["规则!77"], "unexpected_rows": []},
+        source_rows=[],
+        artifact=artifact,
+    )
+    assert len(drafts) == 1
+    assert drafts[0].blocking is True
+    assert drafts[0].target_ref.startswith("规则!77:")
+    # 空/缺失输入零 Finding（不编造）
+    assert map_source_coverage(coverage={}, source_rows=[], artifact=artifact) == []
+    assert map_source_coverage(coverage=None, source_rows=[], artifact=artifact) == []
