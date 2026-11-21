@@ -682,13 +682,52 @@ execution_hint: deterministic | semantic | hybrid
 
 **实现步骤**：
 
-- [ ] 将提取结果统一成 `SourceBlock(id,page/sheet,row,text,parent,order)`。
-- [ ] 第一次 LLM 只做 block 分类：rule_candidate/context/non_rule/definition/example。
-- [ ] 建立 clause → source blocks 多对多映射，允许跨 block 条款。
-- [ ] 每个 source block 必须有最终去向；未覆盖生成 `source_uncovered` Finding。
-- [ ] 定义来源覆盖率，目标发布门为 100%。
-- [ ] PDF 表格与页面文本重复时按位置/文本/hash 形成 duplicate source block，不直接静默丢弃。
-- [ ] 测试跨页、跨 chunk、合并单元格、重复表格、非规则说明。
+- [x] 将提取结果统一成 `SourceBlock(id,page/sheet,row,text,parent,order)`。
+- [x] 第一次 LLM 只做 block 分类：rule_candidate/context/non_rule/definition/example。
+- [x] 建立 clause → source blocks 多对多映射，允许跨 block 条款。
+- [x] 每个 source block 必须有最终去向；未覆盖生成 `source_uncovered` Finding。
+- [x] 定义来源覆盖率，目标发布门为 100%。
+- [x] PDF 表格与页面文本重复时按位置/文本/hash 形成 duplicate source block，不直接静默丢弃。
+- [x] 测试跨页、跨 chunk、合并单元格、重复表格、非规则说明。
+
+> **完成记录（2026-11-21）**：commit `bc6918c`。
+> 新增 `backend/app/services/rule_source_blocks.py`（确定性：建块/重复判定/去向/覆盖率/门/Finding 工厂）、
+> `backend/app/schemas/rule_clause.py`（契约与词表唯一真源）、`backend/app/services/rule_clause_mapper.py`（两次 LLM：分类 + 条款切分映射）；
+> 改 `rule_document_import_service.py`（**只新增** `extract_block_material` 一族，+510/−0）、
+> `prompt_templates.py`（+58/−0，4 个租户可覆盖模板）。
+> 测试：`tests/test_rule_clause_mapper.py`（46，零 DB 独立脚本入口）；全量 `pytest tests -q` → 723 passed / 13 skipped（基线 677/13）。
+> **黄金集锚点**（独立复现）：xlsx **12/12** 块与 4 个 md 文档的 `locator`+`text_sha256` **逐个命中** manifest；
+> 既有提取输出经 12 份文档双跑取证**逐字节不变**（`git diff` 0 deletions）。
+> 独立 Reviewer 结论：**有条件通过**（代码无阻塞缺陷），6 项修复 + 1 项裁决收敛已全部落地。
+>
+> **关键设计**：
+> 1. **chunk 是 block 序列的派生视图，不再是事实源**；`chunk_index` 只在调用方传入旧 chunks 时按块文本精确子串定位，找不到填 `None`（绝不猜）。
+> 2. **块身份**：`id=f"b{order}"`、`source` = artifact 的 `content_hash`；AST 引用只写 `source|block|text_sha256|chunk_index`，
+>    `page/sheet/row` 不进 ref（E2.1 硬契约），定位明细留在 `SourceBlock.locator`。
+> 3. **LLM 漏项 ≠ 没有内容**：分类只给 5 类，`uncovered` 由引擎判定；漏项/非法 JSON/超时会降级并保留**全部**块，
+>    未覆盖一律产 blocking `source_uncovered`（原因码 `source_block_uncovered` / `source_block_unmatched`）。
+> 4. **重复块**按 canonical `text_sha256` 判定（位置/bbox 只作证据），`duplicate_of` 指向顺序最靠前者，
+>    **仍计入 `blocks_total`**（不静默丢弃）；分类与去向**以组为单位**跟随源头。
+> 5. **覆盖率口径逐字复刻黄金集** `compute_source_coverage`（分母是块数、`duplicate_of` 传递覆盖、`total==0→1.0`、`target_ratio=1.0` 特例）；
+>    门新增 `run_failed` 前置（LLM/提取失败一律不放行）。
+> 6. **四态**：`off` → `skipped`（零读文件/零 LLM/零写入/零 Finding）；`shadow` 与 `on` 行为一致但 `mode` 不同；裸 `canary` 按 shadow + warning。
+>    模式只从任务启动时捕获的 `flags_snapshot` 读（有 AST 守卫禁止直读设置）。
+>
+> **顺带修正的既有缺陷**：旧提取器会把 xlsx 子表头行（r3）当成规则数据行（每张表多一行），
+> 经"先剔合并横幅行、再重算表头带"在**新路径**修正（数据行 4-11 / 4-7，与黄金集一致）。
+> **未回灌旧提取器**（那会改 `source_rows` 语义，属行为变化，登记为独立事项）。
+>
+> **对黄金集的收敛（Lead 裁决）**：`tests/golden/manifest.yaml` 的 `source_uncovered` 统一为
+> `blocking: true` + `reason_code: source_block_uncovered`，并注明 `target_ratio=0.9` **只用于 shadow/数值门**，
+> 发布仍需 **100% 覆盖且无 open blocking Finding**（否则 E2.7 的两条不变量会互相矛盾）。
+>
+> **登记给后续 Task**：
+> - **E2.3**：① 接线点两处（`rule_import_task._run_import_task` 提取之后；`import_rules_with_skills` 透传旧 chunks）；
+>   ② **`gate_passed` 必须与 `status == "ok"` 合取**（不能只看 `gate_passed`）；
+>   ③ 把 `source_blocks` / `source_blocks_covered` 加进 `RUN_STATS_KEYS`（当前会被 `recompute_run_stats` 整字典覆盖）；
+>   ④ 让 `rule_shadow_adapter.map_source_coverage` 委托 E2.2 实现（`target_ref` 从 3 段改为 2 段，影子 fingerprint 会重建，live 零副作用）。
+> - **E2.7**：覆盖门事实源 = 该 run **无 open blocking `source_uncovered` Finding**（`ix_rule_findings_open_blocking` 直查）；数值视图为上一条的补充。
+> - **E5**：真实 PDF 的块级 locator/bbox 端到端验收（黄金集规则文档无 PDF 锚点，本轮只有假 page 单测）。
 
 ## Task E2.3：实现 Parser → Atomic Splitter → Critic → Self Repair 编排
 
