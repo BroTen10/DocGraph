@@ -434,14 +434,39 @@ RuleSetVersion: draft → publishing → published | failed → superseded
 
 **实现步骤**：
 
-- [ ] 为每种状态定义允许转换和原因码。
-- [ ] blocking Finding 未关闭或未 waiver 时禁止 run ready_to_publish。
-- [ ] `waived` 必须有理由、适用范围、操作者和影响快照。
-- [ ] 状态变化写审计日志。
-- [ ] 并发状态更新使用版本号或 compare-and-set，避免重复发布。
-- [ ] 提供运行统计重算函数，不信任客户端计数。
+- [x] 为每种状态定义允许转换和原因码。
+- [x] blocking Finding 未关闭或未 waiver 时禁止 run ready_to_publish。
+- [x] `waived` 必须有理由、适用范围、操作者和影响快照。
+- [x] 状态变化写审计日志。
+- [x] 并发状态更新使用版本号或 compare-and-set，避免重复发布。
+- [x] 提供运行统计重算函数，不信任客户端计数。
 
 **验收**：非法状态转换均失败；异常不能让候选直接进入 published。
+
+> **完成记录（2026-11-21）**：commit `1122333`。新增 `backend/app/services/rule_lifecycle_service.py`、
+> `backend/app/schemas/rule_lifecycle.py`；改 `rule_lifecycle_hash.py`（公开词表名 + 向后兼容的 `waiver_effective`）、
+> `models/rule_lifecycle.py`（新增 `REASON_CODE_PATTERN_TEXT` 常量）。
+> 测试：`tests/test_rule_lifecycle_state_machine.py`（34）；全量 `pytest tests -q` → 485 passed / 13 skipped（基线 451/13）。
+> 独立 Reviewer 首轮判**不通过**，2 个阻塞项与 9 项非阻塞项**已全部修复**：
+> ① `publish_version(gate_scope="skip")` 可被调用方关掉门禁 —— 已删除，免门禁改为显式
+> `allow_ungated_publish` 且强制维护上下文 + 独立审计；② `waive_finding(impact_snapshot=…)` 客户端值直接落库 ——
+> 已改为服务无条件生成，客户端入参不再存在。
+>
+> **对计划的修订（实施中发现，已落地）**：
+> 1. **`Candidate.accepted` 不是终态**（E6.2 撤销处置 / 退回重编译），唯一终态是 `rejected`。
+> 2. **`RuleSetVersion` 没有 `failed → superseded`**：`failed` 被守卫与触发器冻结，重发 = 新建版本。
+> 3. 增加 `auto_repairing → escalated`（原因码 `escalation_requested`）：处置入口期望集合含
+>    `auto_repairing`，而原有两个原因码语义都不是"自动修复中决定介入"。
+> 4. 门禁范围增加 `rule_set_only`（版本无 `publish_run_id` 的 E1.4 手工版本用它，而不是跳过门禁）。
+> 5. `recompute_version_stats` 对 `failed` 同样拒绝持久化（`failed` 也被冻结，只有 draft/publishing 可改）。
+> 6. 新增 ORM **状态守卫**：三张新表的 `status` 只能在服务层转换上下文（或维护上下文）内变更，
+>    裸 ORM 赋值抛 `IllegalStateTransition(status_change_requires_service)`。
+>    **已知边界**：raw SQL / Core `update()` 仍可绕过，DB 触发器列为后续硬化项。
+>
+> **移交后续 Task 的约束**：`publish_version` **不 commit**（事务归调用方，须用短事务，否则长期持规则集行锁）；
+> E2.7 需在发布入口惰性调用 `reconcile_stale_publishing_versions`（并在 lifespan 用 `force_all=True`）；
+> `undo_resolution` 的候选降级优先用 `finding.candidate_id`；黄金集 `FINDING_STATUSES` 含 `resolved`
+> 与 E1.1 七值词表不一致，E2/E6 读取时需映射、E2 收紧 golden schema。
 
 ## Task E1.3：旧导入 shadow 写入 SourceArtifact/Run/Candidate
 
