@@ -94,12 +94,17 @@ _KNOWN_AST_FIELDS = frozenset(HASHED_AST_FIELDS) | frozenset(UNHASHED_AST_FIELDS
 _ITEM_KINDS: tuple[str, ...] = ("rule", "group")
 
 #: 再检出时视为"已在处理中"的状态：只 touch，不 reopen（避免打断自动修复/升级流程）。
-_ACTIVE_FINDING_STATUSES = frozenset({"open", "auto_repairing", "escalated"})
+#: E1.2 起为**公开名**（服务层 import 公开名，私有别名保留兼容）。
+ACTIVE_FINDING_STATUSES = frozenset({"open", "auto_repairing", "escalated"})
 
-#: 再检出时应当 reopen 的终态状态。
-_REOPEN_FINDING_STATUSES = frozenset(
+#: 再检出时应当 reopen 的终态状态（``waived`` 由服务层按豁免是否生效决定）。
+REOPEN_FINDING_STATUSES = frozenset(
     {"verified_resolved", "human_resolved", "rejected"}
 )
+
+#: 兼容别名（E1.1 内部名，勿在新代码使用）。
+_ACTIVE_FINDING_STATUSES = ACTIVE_FINDING_STATUSES
+_REOPEN_FINDING_STATUSES = REOPEN_FINDING_STATUSES
 
 
 # ============================================================================
@@ -477,6 +482,7 @@ def plan_finding_upsert(
     incoming: FindingSnapshot,
     *,
     now: datetime | None = None,
+    waiver_effective: bool | None = None,
 ) -> FindingUpsertPlan:
     """决定"新建 / 重开 / 触碰 / 命中豁免"以及要写哪些列。
 
@@ -491,6 +497,10 @@ def plan_finding_upsert(
       保留 ``id/first_seen_run_id/created_at``，``status='open'``、``reopen_count+1``、
       ``resolved_at=NULL``、``attempt_count=0``，刷新严重度/提案/影响/置信缺口，
       证据追加去重后保留最近 :data:`MAX_EVIDENCE_ENTRIES` 条。
+
+    ``waiver_effective``（E1.2 D6，**向后兼容的新增参数**）：``None``（默认）保持 E1.1
+    旧行为——``waived`` 行一律按"豁免生效"处理；显式传 ``False`` 时表示服务层已判定
+    豁免失效（过期 / 范围不符 / 没有 waiver 行），此时 ``waived`` 行走 ``reopen``。
 
     本函数**不落库**；E1.2 的事务化 ``upsert_finding`` 负责加锁、写行与并发去重。
     """
@@ -530,19 +540,6 @@ def plan_finding_upsert(
         "evidence": merge_evidence(existing.evidence, incoming.evidence),
     }
 
-    if existing.status == "waived":
-        # 豁免期内的再检出只留痕，不累积证据（是否解除豁免由 E2 的复审策略决定）
-        return FindingUpsertPlan(
-            action="waiver_applies",
-            updates={"run_id": incoming.run_id, "last_seen_at": stamp},
-        )
-
-    if existing.status in _ACTIVE_FINDING_STATUSES:
-        return FindingUpsertPlan(action="touch", updates=dict(touch_updates))
-
-    if existing.status not in _REOPEN_FINDING_STATUSES:
-        raise ValueError(f"未知 Finding 状态: {existing.status!r}")
-
     reopen_updates: dict[str, Any] = {
         **touch_updates,
         "status": "open",
@@ -552,6 +549,23 @@ def plan_finding_upsert(
         "evidence": merge_evidence(existing.evidence, incoming.evidence),
         **_incoming_updates(incoming),
     }
+
+    if existing.status == "waived":
+        if waiver_effective is None or waiver_effective:
+            # 豁免期内（或调用方沿用旧行为）：只留痕，不累积证据
+            return FindingUpsertPlan(
+                action="waiver_applies",
+                updates={"run_id": incoming.run_id, "last_seen_at": stamp},
+            )
+        # 豁免失效：同一问题再次出现 = reopen（原因码由服务层记 waiver_expired）
+        return FindingUpsertPlan(action="reopen", updates=reopen_updates)
+
+    if existing.status in ACTIVE_FINDING_STATUSES:
+        return FindingUpsertPlan(action="touch", updates=dict(touch_updates))
+
+    if existing.status not in REOPEN_FINDING_STATUSES:
+        raise ValueError(f"未知 Finding 状态: {existing.status!r}")
+
     return FindingUpsertPlan(action="reopen", updates=reopen_updates)
 
 
@@ -562,6 +576,8 @@ __all__ = [
     "UNHASHED_AST_FIELDS",
     "ORDER_INSENSITIVE_AST_FIELDS",
     "MAX_EVIDENCE_ENTRIES",
+    "ACTIVE_FINDING_STATUSES",
+    "REOPEN_FINDING_STATUSES",
     "VersionItemDigest",
     "FindingSnapshot",
     "FindingUpsertPlan",

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -66,6 +67,12 @@ from app.services.rule_lifecycle_hash import (
     hash_version_content,
     merge_evidence,
     plan_finding_upsert,
+)
+# E1.2：Finding 的状态变化必须经服务层（本用例的写路径已改用它）
+from app.services.rule_lifecycle_service import (
+    transition_finding,
+    upsert_finding,
+    waive_finding,
 )
 from rule_lifecycle_world import (  # noqa: F401  (world / autouse fixture 由 pytest 发现)
     World,
@@ -654,21 +661,14 @@ def _snapshot_from_row(row: RuleFinding) -> FindingSnapshot:
     )
 
 
-def _apply_plan(db, existing_row: RuleFinding | None, plan) -> None:
-    """把计划器的 updates 落到 ORM 行上。
+def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
+    """再检出同一问题 → reopen 同一行，而不是新增。
 
-    E1.2 会用事务化 ``upsert_finding`` 服务替换这段测试内实现（D7）。
+    E1.2 起本用例改用**真实写路径** ``rule_lifecycle_service.upsert_finding``（删除了
+    测试内的 ``_apply_plan``）：断言逐条保留，只是从"计划器的 updates 字典"改成
+    "服务结果 + 数据库行"——因为状态变化现在必须经过服务层（E1.2 的验收要求）。
     """
 
-    if plan.action == "create":
-        db.add(RuleFinding(**dict(plan.updates)))
-        return
-    assert existing_row is not None
-    for key, value in plan.updates.items():
-        setattr(existing_row, key, value)
-
-
-def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
     with session_for(world.tenant_a) as db:
         rule_set = new_rule_set(db, world.tenant_a)
         run1 = make_run(db, rule_set)
@@ -694,11 +694,10 @@ def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
             blocking=True,
             evidence=tuple(evidence1),
         )
-        plan = plan_finding_upsert(None, incoming1)
-        assert plan.action == "create"
-        assert plan.updates["status"] == "open"
-        assert plan.updates["first_seen_run_id"] == run1.id
-        _apply_plan(db, None, plan)
+        created = upsert_finding(db, tenant_id=world.tenant_a, incoming=incoming1)
+        assert created.action == "create"
+        assert created.status == "open"
+        assert created.reopened is False
         db.commit()
         rule_set_id = rule_set.id
 
@@ -707,11 +706,19 @@ def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
         ).scalars().all()
         assert len(rows) == 1
         finding_id = rows[0].id
-        first_seen_run_id = rows[0].first_seen_run_id
+        first_seen_run_id = rows[0].first_seen_run_id == run1.id
+        assert first_seen_run_id
+        created_at = rows[0].created_at
+        assert created_at is not None
 
-        # 人工/LLM 处置为"已验证解决"
-        rows[0].status = "verified_resolved"
-        rows[0].resolved_at = utcnow()
+        # 人工/LLM 处置为"已验证解决"（状态变化同样经服务层）
+        transition_finding(
+            db,
+            tenant_id=world.tenant_a,
+            finding_id=finding_id,
+            target_status="verified_resolved",
+            reason_code="verification_passed",
+        )
         db.commit()
 
     # 再次检出（新运行）→ reopen 同一行，而不是新增
@@ -739,31 +746,28 @@ def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
             confidence_gap=0.18,
             evidence=tuple(evidence2),
         )
-        plan = plan_finding_upsert(_snapshot_from_row(row), incoming2)
-        assert plan.action == "reopen"
-        # 保留 id / first_seen_run_id / created_at：不进入 updates
-        assert "id" not in plan.updates
-        assert "first_seen_run_id" not in plan.updates
-        assert "created_at" not in plan.updates
-        assert plan.updates["status"] == "open"
-        assert plan.updates["reopen_count"] == 1
-        assert plan.updates["resolved_at"] is None
-        assert plan.updates["attempt_count"] == 0
-        assert plan.updates["run_id"] == run2.id
-        assert plan.updates["severity"] == "error"
-        assert plan.updates["cluster_key"] == "cluster-1"
-        assert len(plan.updates["evidence"]) == 2  # 重复证据被去重
-
-        _apply_plan(db, row, plan)
+        reopened = upsert_finding(db, tenant_id=world.tenant_a, incoming=incoming2)
+        assert reopened.action == "reopen"
+        assert reopened.reopened is True
+        assert reopened.reopen_count == 1
         db.commit()
 
+        # 保留 id / first_seen_run_id / created_at；刷新其它语义列
         row = db.get(RuleFinding, finding_id)
+        assert row.id == finding_id
+        assert row.created_at == created_at
         assert row.run_id == run2.id
-        assert row.first_seen_run_id == first_seen_run_id == run1.id
+        assert row.first_seen_run_id == run1.id
         assert row.reopen_count == 1
         assert row.status == "open"
+        assert row.resolved_at is None
+        assert row.attempt_count == 0
         assert row.severity == "error"
-        assert len(row.evidence) == 2
+        assert row.cluster_key == "cluster-1"
+        assert row.confidence_gap == 0.18
+        assert row.proposals[0]["proposal_id"] == "p1"
+        assert row.impact == {"risk_level": "high", "bulkable": False}
+        assert len(row.evidence) == 2  # 重复证据被去重
 
         # 同一问题仍然存在（已 open）→ touch：只更新 run_id/last_seen_at，不涨 reopen_count
         run3 = make_run(db, rule_set)
@@ -777,21 +781,30 @@ def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
             rule_set_id=rule_set_id,
             evidence=tuple(evidence2),
         )
-        plan = plan_finding_upsert(_snapshot_from_row(row), incoming3)
-        assert plan.action == "touch"
-        # touch 不涨 reopen_count、不改 status，但**必须继续累积证据**（有意偏离计划字面）
-        assert set(plan.updates) == {"run_id", "last_seen_at", "evidence"}
-        assert plan.updates["status"] if "status" in plan.updates else True
-        assert "status" not in plan.updates and "reopen_count" not in plan.updates
-        _apply_plan(db, row, plan)
+        touched = upsert_finding(db, tenant_id=world.tenant_a, incoming=incoming3)
+        assert touched.action == "touch"
+        assert touched.reopened is False
         db.commit()
         row = db.get(RuleFinding, finding_id)
         assert row.reopen_count == 1 and row.run_id == run3.id
         assert row.status == "open"
         assert len(row.evidence) == 2  # 去重后仍是两条（同一问题的新证据没有被丢掉）
 
-        # 被豁免的问题再出现 → waiver_applies（不 reopen）
-        row.status = "waived"
+        # 被豁免的问题再出现 → waiver_applies（豁免经真实四要素写路径授权）
+        waive_finding(
+            db,
+            tenant_id=world.tenant_a,
+            finding_id=finding_id,
+            rationale={"summary": "该冲突属于历史遗留编号规则，本期确认不影响执行"},
+            applicability={
+                "scope": "finding_type",
+                "rule_set_id": str(rule_set_id),
+                "finding_type": "conflict",
+                "expires_at": (utcnow() + timedelta(days=1)).isoformat(),
+            },
+            resolver_type="llm",
+            resolver_id="llm:critic-v2",
+        )
         db.commit()
         run4 = make_run(db, rule_set)
         incoming4 = FindingSnapshot(
@@ -803,14 +816,14 @@ def test_finding_refind_reopens_instead_of_inserting(world: World) -> None:
             run_id=run4.id,
             rule_set_id=rule_set_id,
         )
-        plan = plan_finding_upsert(_snapshot_from_row(row), incoming4)
-        assert plan.action == "waiver_applies"
-        _apply_plan(db, row, plan)
+        applies = upsert_finding(db, tenant_id=world.tenant_a, incoming=incoming4)
+        assert applies.action == "waiver_applies"
+        assert applies.waiver_resolution_id is not None
         db.commit()
         row = db.get(RuleFinding, finding_id)
         assert row.status == "waived" and row.reopen_count == 1
 
-        # 指纹不一致是调用错误（唯一约束按指纹去重）
+        # 指纹不一致是调用错误（计划器的纯函数契约，唯一约束按指纹去重）
         with pytest.raises(ValueError):
             plan_finding_upsert(
                 _snapshot_from_row(row),

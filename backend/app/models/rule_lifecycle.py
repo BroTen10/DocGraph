@@ -123,6 +123,10 @@ FINDING_TYPES: tuple[str, ...] = (
 
 FINDING_SEVERITIES: tuple[str, ...] = ("error", "warning", "info")
 
+#: 原因码形态：小写蛇形、首字母为字母、≤48 字符（``rule_findings.reason_code`` 列宽）。
+#: 原因码会进审计 ``metadata`` 与指标事件，是**有界入口**——服务层与入参契约共用这一条正则。
+REASON_CODE_PATTERN_TEXT: str = r"^[a-z][a-z0-9_]{0,47}$"
+
 #: Finding 生命周期状态（reopen 不是状态，是 open 的再次进入）。
 FINDING_STATUSES: tuple[str, ...] = (
     "open",
