@@ -377,14 +377,39 @@ Shadow 硬约束：不得修改 live Rule、`active_version_id`、正式 Neo4j g
 
 **测试先行**：
 
-- [ ] 跨租户不可见。
-- [ ] 已发布版本不能修改。
-- [ ] 相同 AST 得到相同 hash。
-- [ ] 不同顺序但语义声明有序时 hash 行为明确。
-- [ ] 同 Finding 再检出执行 reopen 而非重复新增。
-- [ ] 迁移重复执行幂等。
+- [x] 跨租户不可见。
+- [x] 已发布版本不能修改。
+- [x] 相同 AST 得到相同 hash。
+- [x] 不同顺序但语义声明有序时 hash 行为明确。
+- [x] 同 Finding 再检出执行 reopen 而非重复新增。
+- [x] 迁移重复执行幂等。
 
 **验收**：仅新增模型，不改变现有规则导入和审查行为。
+
+> **完成记录（2026-11-21）**：commit `e60a598`。新增 `backend/app/models/rule_lifecycle.py`（11 张表）、
+> `models/rule_lifecycle_guards.py`（ORM 不可变 + 思维链键守卫）、`services/rule_lifecycle_hash.py`
+> （规范化哈希 / Finding 指纹 / reopen 计划器）、`migrations/rule_lifecycle_v2.py`（幂等建表 + 7 个触发器）。
+> 测试：`tests/test_rule_lifecycle_models.py`（17）+ `tests/test_rule_lifecycle_migration.py`（11）；
+> 全量 `pytest tests -q` → 451 passed / 13 skipped（基线 423/13）。独立 Reviewer 复核：**有条件通过**，
+> 2 个阻塞项（大数哈希静默舍入、发布两步法未固化）与 6 项非阻塞项**已全部修复**并补用例。
+>
+> **对计划的修订（实施中发现，已落地）**：
+> 1. `rule_findings.status` 宽度 **VARCHAR(16) → VARCHAR(24)**：计划自带的状态词表含 17 字符的
+>    `verified_resolved`，16 位落库直接 `DataError`，reopen 流程不可能实现。
+> 2. **发布必须两步**：`RuleSetVersion(rule_set_id) WHERE status='published'` 是部分唯一索引，
+>    PG 不允许其 DEFERRABLE，且 SQLAlchemy 的 UPDATE 批次顺序不由赋值顺序决定 →
+>    发布事务必须「旧版本置 `superseded` + `flush()`」再「新版本置 `published` + `commit()`」。
+>    单次 flush 的写法在 PK 顺序不利时必然 `IntegrityError`（已用确定性用例钉住，E1.2 不得依赖顺序）。
+> 3. 不可变性边界补充：版本**只能以 `draft` 插入**（其余状态只能由 UPDATE 到达）；
+>    已发布版本**不允许增删改成员**（含 INSERT）；`publishing` 状态禁止 DELETE；
+>    维护上下文 `app.rule_lifecycle_maintenance` 是唯一回填通道（事务级，`SET LOCAL`）。
+> 4. `RuleCompilationRun.flags_snapshot` → **`feature_flags_snapshot`**（与 E0.1 三张任务表同一词汇）。
+> 5. `RuleSourceArtifact` 只存 `storage_ref`，不存原文件正文（无损存储属 E4）。
+> 6. `touch`（同一 open 问题再检出）也追加去重证据（不涨 `reopen_count`），避免新证据被丢弃。
+>
+> **移交后续 Task 的约束**：触发器不约束 `rule_set_versions` 的目标状态（状态机由 E1.2 保证）；
+> 思维链键守卫在 ORM 层，raw SQL 可绕过（DB 侧无此守卫，已知边界，E2 起改为结构化 schema 白名单）；
+> E1.4 删除未被引用的 backfill 版本必须显式开启维护上下文。
 
 ## Task E1.2：实现生命周期仓储与状态机
 
