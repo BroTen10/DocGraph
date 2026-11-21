@@ -43,8 +43,15 @@ from datetime import datetime, timezone
 from typing import Any, Final
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased
 
+from ..models.execution_plan import (
+    COMPILER_VERSION as PLAN_COMPILER_VERSION,
+    PLAN_SCHEMA_VERSION,
+    RuleExecutionPlan,
+)
+from ..rule_ir import canonical_json
 from ..models.rule_lifecycle import (
     CandidateRuleRevision,
     RuleCompilationRun,
@@ -59,9 +66,17 @@ from ..models.rule_lifecycle import (
 )
 from ..rule_ir.schema import EXECUTION_HINTS, GROUP_KIND_TO_LOGIC
 from ..rule_ir.validators import validate_ast, validate_batch
+from ..schemas.rule_lifecycle import FindingUpsertInput
 from . import rule_projection as projection
 from . import rule_service
+from .rule_compiler import PLAN_CENSUS_PAYLOAD_KEY, plan_census_payload
 from .rule_compiler_stages import PARSER_STAGE
+from .rule_execution_compiler import (
+    PLAN_HASHED_FIELDS,
+    ExecutionPlan,
+    compile_execution_plan,
+)
+from .rule_graph_projector import PlanRef, plan_ref_from_row
 from .rule_lifecycle_hash import hash_canonical_ast
 from .rule_lifecycle_service import (
     GATE_SCOPES,
@@ -80,6 +95,7 @@ from .rule_lifecycle_service import (
     refresh_version_content_hash,
     recompute_run_stats,
     transition_run as lcs_transition_run,
+    upsert_finding,
 )
 from .rule_shadow_adapter import SHADOW_EXTRACTOR_VERSION, SHADOW_TASK_ID
 
@@ -88,10 +104,16 @@ __all__ = [
     "INVARIANT_CODES",
     "INVARIANT_NAMES",
     "PLAN_ALIAS_CODES",
+    "PLAN_CENSUS_DRIFT_CODE",
+    "PLAN_NOT_EXECUTABLE_CODE",
+    "PLAN_STATS_KEYS",
     "REGISTRY_ONLY_CODES",
+    "ROUTE_DOWNGRADED_CODE",
     "PUBLISH_EFFECTIVE_MODES",
     "InvariantReport",
     "InvariantViolation",
+    "PlanCensusDrift",
+    "PlanCompilationFailed",
     "ProjectionFailed",
     "PublishDisabled",
     "PublishError",
@@ -108,6 +130,9 @@ __all__ = [
     "diff_versions",
     "evaluate_publish_invariants",
     "latest_stage_payload",
+    "member_plans",
+    "plan_census_payload",
+    "plan_refs_for_version",
     "revalidate_run",
     "is_shadow_artifact",
     "shadow_artifact_run",
@@ -117,6 +142,22 @@ __all__ = [
 
 #: 发布开关的**生效**形态（``canary`` 已由 E0.3 的稳定分桶解析成 on/off，故不在此列）。
 PUBLISH_EFFECTIVE_MODES: tuple[str, ...] = ("off", "shadow", "on")
+
+#: 版本 ``stats`` 里的**计划事实**键（E3.1 / Q2b）：发布前定稿、发布后冻结。
+#: 它们不是 ``recompute_version_stats`` 的列计数（那是成员行的函数），而是"这一版执行的
+#: 是哪些计划"的版本级事实；``assert_version_snapshot`` 只对列计数比全集，对本组键
+#: 逐键校验（见 :func:`_plan_fact_violations`）。
+PLAN_STATS_KEYS: tuple[str, ...] = ("plan_set_hash", "plan_census")
+
+#: 计划编译失败（``non_executable``）⇒ 整个发布回滚。
+#: 原因码是 ``e31_*`` 命名空间，与编译器 Finding 同一词表。
+PLAN_NOT_EXECUTABLE_CODE: str = "e31_plan_not_executable"
+
+#: run 侧 census 与发布侧 census 不等 ⇒ 整个发布回滚（**不容忍**：执行事实对不上）。
+PLAN_CENSUS_DRIFT_CODE: str = "e31_plan_census_drift"
+
+#: 计划路由与声明路由不一致时的**非阻塞** Finding 原因码（预检同时给 warning）。
+ROUTE_DOWNGRADED_CODE: str = "e31_route_downgraded"
 
 #: 八条不变量的**固定枚举**（API 契约里 ``violations[].invariant`` 的取值域）。
 INVARIANT_NAMES: tuple[str, ...] = (
@@ -448,6 +489,33 @@ class VersionSnapshotMismatch(PublishError):
         )
 
 
+class PlanCompilationFailed(PublishError, LifecycleValidationError):
+    """任一叶子修订的计划判 ``non_executable`` ⇒ **整个发布回滚**（E3.1 / C5）。
+
+    继承两条链是有意的：语义上它是发布链路错误（:class:`PublishError`），HTTP 上必须是
+    **409**（``LifecycleValidationError`` 是路由既有的 409 分支，路由本轮零改动）。
+    """
+
+    code = PLAN_NOT_EXECUTABLE_CODE
+
+    def __init__(self, message: str, *, details: Mapping[str, Any] | None = None):
+        LifecycleValidationError.__init__(self, message, code=self.code, details=details)
+
+
+class PlanCensusDrift(PublishError, LifecycleValidationError):
+    """run 侧计划 census 与发布侧重算的 census **不等** ⇒ 整个发布回滚。
+
+    不等即回滚（Q8）：census 是"这一批 AST 编译出来的是什么"的内容指纹，对不上就说明
+    执行事实在两处之间变过（AST 被改、编译器版本变了、成员集合变了），此时发布等于把
+    未经编译验证的内容写成正式规则。
+    """
+
+    code = PLAN_CENSUS_DRIFT_CODE
+
+    def __init__(self, message: str, *, details: Mapping[str, Any] | None = None):
+        LifecycleValidationError.__init__(self, message, code=self.code, details=details)
+
+
 # ============================================================================
 # ③ 叶子成员（发布只认叶子候选）
 # ============================================================================
@@ -570,6 +638,409 @@ def latest_stage_payload(
         return None
     payload = row[0]
     return dict(payload) if isinstance(payload, Mapping) else None
+
+
+# ============================================================================
+# ③b 执行计划（E3.1 / C5，Q8：publish 侧的**第二次**纯编译）
+# ============================================================================
+#
+# 三次判定都在**同一个发布事务内、写版本之前**完成，因此任何一条判死都是"零版本、零计划
+# 行、零投影"的整体回滚：
+#   1. 任一叶子修订的计划 ``non_executable`` ⇒ :class:`PlanCompilationFailed`；
+#   2. run 侧 ``finding`` 阶段 payload 的 census 与本次 census 不等 ⇒ :class:`PlanCensusDrift`
+#      （run 侧没有该 payload 时**无法比较**，登记预检 warning，不假装相等也不假装漂移）；
+#   3. 计划行与版本 stats 在 ``draft → publishing`` **之前**写入（stats 发布后冻结）。
+
+
+def member_plans(members: Sequence[PublishMember]) -> dict[uuid.UUID, ExecutionPlan]:
+    """叶子成员 AST → 执行计划（纯函数；**不写库**、不改变任何输入）。"""
+
+    return {
+        member.candidate_id: compile_execution_plan(member.ast) for member in members
+    }
+
+
+def _member_census(
+    members: Sequence[PublishMember], plans: Mapping[uuid.UUID, ExecutionPlan]
+) -> dict[str, Any]:
+    """成员 + 计划 → census 载荷（身份键 = ``member.rule_key``，与 run 侧同公式）。"""
+
+    return plan_census_payload(
+        [
+            (member.rule_key, plans[member.candidate_id])
+            for member in members
+            if member.candidate_id in plans
+        ]
+    )
+
+
+def _run_side_census(
+    db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+) -> dict[str, Any] | None:
+    """run 侧 ``finding`` 阶段 payload 里的 census（缺 ⇒ ``None``，由调用方记 warning）。"""
+
+    payload = latest_stage_payload(db, tenant_id=tenant_id, run_id=run_id, stage="finding")
+    if payload is None:
+        return None
+    census = payload.get(PLAN_CENSUS_PAYLOAD_KEY)
+    return dict(census) if isinstance(census, Mapping) else None
+
+
+def plan_refs_for_version(
+    db: Session, *, tenant_id: uuid.UUID, version_id: uuid.UUID
+) -> tuple[PlanRef, ...]:
+    """版本的**规则成员**计划 → 投影引用（E3.1/C6 的 post-commit 入口用它；只读）。
+
+    - 组计划**不落库**（Q2b）：这里只给规则成员；组关系由 E3.2 读时经
+      ``compose_group_plan`` 派生；
+    - 缺计划行的成员**跳过**（不猜）：这种不一致已由 ``assert_version_snapshot`` 的
+      不变量⑤ 判为违例，投影侧不重复裁决、也不伪造计划。
+    """
+
+    revision_ids = list(
+        db.execute(
+            select(RuleSetVersionItem.rule_revision_id)
+            .where(
+                RuleSetVersionItem.tenant_id == tenant_id,
+                RuleSetVersionItem.rule_set_version_id == version_id,
+                RuleSetVersionItem.rule_revision_id.isnot(None),
+            )
+            .order_by(RuleSetVersionItem.ordinal.asc())
+        )
+        .scalars()
+        .all()
+    )
+    rows = _plan_rows_for_revisions(db, tenant_id=tenant_id, revision_ids=revision_ids)
+    entries: list[PlanRef] = []
+    for revision_id in revision_ids:
+        row = rows.get(revision_id)
+        if row is None:
+            continue
+        entries.append(
+            plan_ref_from_row(
+                str(row.rule_key),
+                {
+                    "plan": row.plan,
+                    "plan_hash": row.plan_hash,
+                    "status": row.status,
+                    "planner": row.planner,
+                },
+            )
+        )
+    return tuple(entries)
+
+
+def _plan_rows_for_revisions(
+    db: Session, *, tenant_id: uuid.UUID, revision_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, RuleExecutionPlan]:
+    """本编译器版本下、逐修订的计划行（``{revision_id: row}``）。
+
+    唯一索引 ``uq_rule_execution_plans_revision_version`` 保证同一 (修订, schema, 编译器)
+    至多一行；``setdefault`` 只是防御性写法（真出现多行时以最早一行为准并继续校验）。
+    """
+
+    if not revision_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(RuleExecutionPlan)
+            .where(
+                RuleExecutionPlan.tenant_id == tenant_id,
+                RuleExecutionPlan.rule_revision_id.in_(list(revision_ids)),
+                RuleExecutionPlan.plan_schema_version == PLAN_SCHEMA_VERSION,
+                RuleExecutionPlan.compiler_version == PLAN_COMPILER_VERSION,
+            )
+            .order_by(RuleExecutionPlan.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    out: dict[uuid.UUID, RuleExecutionPlan] = {}
+    for row in rows:
+        out.setdefault(row.rule_revision_id, row)
+    return out
+
+
+def _plan_body_facts(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """从库里的计划体**重算**列上的事实（``root_primitive`` / ``node_count`` / 直方图）。
+
+    ``ExecutionPlan`` 的派生口径（C2）是 ``root.walk()``：``node_count`` 与
+    ``primitive_histogram`` 都只数 **root 子树**（``deterministic_core`` 不重复计）。
+    这里逐字复刻同一口径，防"列与体各说一套"。
+    """
+
+    def walk(node: Any) -> list[Mapping[str, Any]]:
+        if not isinstance(node, Mapping):
+            return []
+        out: list[Mapping[str, Any]] = [node]
+        for child in node.get("children") or ():
+            out.extend(walk(child))
+        return out
+
+    nodes = walk(plan.get("root"))
+    histogram: dict[str, int] = {}
+    for node in nodes:
+        primitive = node.get("primitive")
+        if isinstance(primitive, str) and primitive:
+            histogram[primitive] = histogram.get(primitive, 0) + 1
+    root = plan.get("root")
+    return {
+        "root_primitive": root.get("primitive") if isinstance(root, Mapping) else None,
+        "node_count": len(nodes),
+        "primitive_histogram": {key: histogram[key] for key in sorted(histogram)},
+    }
+
+
+def _plan_body_hash(plan: Mapping[str, Any]) -> str:
+    """库中计划体 → ``plan_hash``（与 C2 ``plan_hash(ExecutionPlan)`` 同一口径）。"""
+
+    payload = {key: plan.get(key) for key in PLAN_HASHED_FIELDS}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _plan_body_mismatches(row: RuleExecutionPlan) -> dict[str, Any]:
+    """计划**列**与计划**体**的逐字段差异（``{列名: (列值, 体值)}``，空 dict = 自洽）。"""
+
+    plan = row.plan if isinstance(row.plan, Mapping) else {}
+    derived = _plan_body_facts(plan)
+    legacy = plan.get("legacy") if isinstance(plan.get("legacy"), Mapping) else {}
+    mismatches: dict[str, Any] = {}
+    for column, body_value in (
+        ("status", plan.get("status")),
+        ("planner", plan.get("planner")),
+        ("root_primitive", derived["root_primitive"]),
+        ("node_count", derived["node_count"]),
+        ("primitive_histogram", derived["primitive_histogram"]),
+        ("compat", legacy),
+    ):
+        stored = getattr(row, column)
+        if column == "compat":
+            stored = stored if isinstance(stored, Mapping) else {}
+        if stored != body_value:
+            mismatches[column] = {"stored": stored, "in_plan_body": body_value}
+    return mismatches
+
+
+def _plan_fact_violations(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    version: RuleSetVersion,
+    revision_members: Sequence[tuple[Any, RuleRevision]],
+    plan_stats: Mapping[str, Any],
+) -> tuple[list[InvariantViolation], list[dict[str, Any]]]:
+    """不变量⑤收紧后的合取判定（发布后只读校验）。
+
+    ① 每个成员修订**恰有一行**计划（本 schema + 本编译器版本，唯一索引保证至多一行）；
+    ② 计划行的 ``plan_hash`` 可由该修订的 AST **复算**（``content_hash`` 与修订对账）；
+    ③ ``metadata.execution_route`` **等于** ``plan.planner``（不再等于 ``ROUTE_BY_HINT[hint]``：
+       路由的事实源是计划，不是提示词的静态映射）；
+    ④ 版本 stats 的计划事实（``plan_set_hash`` / ``plan_census``）与计划行逐键一致。
+
+    任一条不成立都进 ``violations``（复用既有 code：路由 → ``execution_route_missing``；
+    计划事实 → ``version_snapshot_mismatch`` + ``reason``），因此**不扩违例码闭集**。
+    """
+
+    violations: list[InvariantViolation] = []
+    warnings: list[dict[str, Any]] = []
+    plans: list[ExecutionPlan] = []
+    identities: list[str] = []
+    rows = _plan_rows_for_revisions(
+        db, tenant_id=tenant_id, revision_ids=[revision.id for _item, revision in revision_members]
+    )
+    for _item, revision in revision_members:
+        row = rows.get(revision.id)
+        if row is None:
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version.id),
+                        "revision_id": str(revision.id),
+                        "reason": "plan_row_missing",
+                        "plan_schema_version": PLAN_SCHEMA_VERSION,
+                        "compiler_version": PLAN_COMPILER_VERSION,
+                    },
+                )
+            )
+            continue
+        ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
+        recomputed = compile_execution_plan(ast)
+        plans.append(recomputed)
+        identities.append(str(row.rule_key))
+        if _text(row.content_hash) != _text(revision.content_hash):
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version.id),
+                        "revision_id": str(revision.id),
+                        "reason": "plan_content_hash_mismatch",
+                        "plan_content_hash": _text(row.content_hash),
+                        "revision_content_hash": _text(revision.content_hash),
+                    },
+                )
+            )
+        if _text(row.plan_hash) != recomputed.plan_hash:
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version.id),
+                        "revision_id": str(revision.id),
+                        "reason": "plan_hash_not_recomputable",
+                        "stored": _text(row.plan_hash),
+                        "recomputed": recomputed.plan_hash,
+                    },
+                )
+            )
+        # ①b 库中**计划体**必须与列上事实自洽：从 ``row.plan`` 重算 ``plan_hash``，
+        # 再逐字段比对 status / planner / root_primitive / node_count /
+        # primitive_histogram / compat。只查"体 ↔ 修订 AST"会漏掉"改了体或改了列"的篡改
+        # （唯一索引只防重复行，不防 DELETE+INSERT 换掉整行）。
+        body_hash = _plan_body_hash(row.plan if isinstance(row.plan, Mapping) else {})
+        if body_hash != _text(row.plan_hash):
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version.id),
+                        "revision_id": str(revision.id),
+                        "reason": "plan_body_hash_mismatch",
+                        "stored": _text(row.plan_hash),
+                        "recomputed_from_body": body_hash,
+                    },
+                )
+            )
+        mismatches = _plan_body_mismatches(row)
+        if mismatches:
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version.id),
+                        "revision_id": str(revision.id),
+                        "reason": "plan_body_mismatch",
+                        "columns": sorted(mismatches)[:_MAX_VIOLATION_IDS],
+                        "diff": mismatches,
+                    },
+                )
+            )
+        metadata = ast.get("metadata")
+        actual = _text(metadata.get("execution_route")) if isinstance(metadata, Mapping) else ""
+        if not actual or actual != _text(row.planner):
+            violations.append(
+                InvariantViolation(
+                    code="execution_route_missing",
+                    invariant="execution_route",
+                    details={
+                        "revision_id": str(revision.id),
+                        "reason": "route_not_from_plan",
+                        "expected": _text(row.planner) or None,
+                        "actual": actual or None,
+                    },
+                )
+            )
+    # ④ 版本级计划事实：stats 里的两个键必须能由计划行（= 修订 AST 的复算结果）重建
+    recomputed_census = plan_census_payload(list(zip(identities, plans)))
+    stored_set_hash = _text(plan_stats.get("plan_set_hash"))
+    if stored_set_hash != recomputed_census["plan_set_hash"]:
+        violations.append(
+            InvariantViolation(
+                code="version_snapshot_mismatch",
+                invariant="version_snapshot",
+                details={
+                    "version_id": str(version.id),
+                    "reason": "plan_set_hash_mismatch",
+                    "stored": stored_set_hash or None,
+                    "recomputed": recomputed_census["plan_set_hash"],
+                },
+            )
+        )
+    stored_census = plan_stats.get("plan_census")
+    if not isinstance(stored_census, Mapping) or dict(stored_census) != recomputed_census:
+        violations.append(
+            InvariantViolation(
+                code="version_snapshot_mismatch",
+                invariant="version_snapshot",
+                details={
+                    "version_id": str(version.id),
+                    "reason": "plan_census_mismatch",
+                    "stored_keys": sorted(
+                        (stored_census or {}).keys()
+                        if isinstance(stored_census, Mapping)
+                        else []
+                    )[:_MAX_VIOLATION_IDS],
+                    "expected_keys": sorted(recomputed_census.keys())[:_MAX_VIOLATION_IDS],
+                },
+            )
+        )
+    return violations, warnings
+
+
+def _emit_route_downgraded(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    run_id: uuid.UUID,
+    members: Sequence[PublishMember],
+    plans: Mapping[uuid.UUID, ExecutionPlan],
+) -> tuple[str, ...]:
+    """``plan.planner != ROUTE_BY_HINT[hint]`` ⇒ 非阻塞 ``e31_route_downgraded`` Finding。
+
+    只登记事实、不拦发布：降级（声明确定性、计划根却是 ``semantic``）是"谁消费计划"的
+    标签事实，消费者（E5）据此选裁决通道。返回被登记降级的 ``rule_key``。
+    """
+
+    downgraded: list[str] = []
+    for member in members:
+        plan = plans.get(member.candidate_id)
+        if plan is None:
+            continue
+        hint = _text(member.execution_hint)
+        declared = projection.ROUTE_BY_HINT.get(hint)
+        if declared is None or declared == plan.planner:
+            continue
+        downgraded.append(member.rule_key)
+        upsert_finding(
+            db,
+            tenant_id=tenant_id,
+            incoming=FindingUpsertInput(
+                rule_set_id=rule_set_id,
+                run_id=run_id,
+                finding_type="executability_violation",
+                reason_code=ROUTE_DOWNGRADED_CODE,
+                target_kind="candidate",
+                target_ref=_text(member.fingerprint) or member.rule_key,
+                severity="warning",
+                blocking=False,
+                candidate_id=member.candidate_id,
+                discriminator=ROUTE_DOWNGRADED_CODE,
+                recommended_action="recompile",
+                cluster_key="plan.semantic",
+                evidence=[
+                    {
+                        "kind": "execution_plan",
+                        "ref": {
+                            "rule_key": member.rule_key,
+                            "execution_hint": hint,
+                            "declared_route": declared,
+                            "planner": plan.planner,
+                            "plan_hash": plan.plan_hash,
+                            "status": plan.status,
+                        },
+                    }
+                ],
+                impact={"stage": "publish", "plan_status": plan.status},
+            ),
+        )
+    return tuple(downgraded)
 
 
 def _classify_gate_reason(reason: str) -> tuple[str, str]:
@@ -789,6 +1260,11 @@ def evaluate_publish_invariants(
                     "blocking_finding_ids": [str(item) for item in gate.blocking_finding_ids][
                         :_MAX_VIOLATION_IDS
                     ],
+                    # E3.1/C4：未决 blocking Finding 的**原因码**（``e31_*`` 计划裁决会出现在
+                    # 这里）。发布被拒时调用方据此把"为什么不能发"一路指到编译器裁决。
+                    "blocking_finding_reason_codes": _reason_codes_of(
+                        db, tenant_id=tenant_id, finding_ids=gate.blocking_finding_ids
+                    ),
                     "counts_by_type": dict(gate.counts_by_type),
                     "ontology_blockers": [dict(item) for item in gate.ontology_blockers][
                         :_MAX_VIOLATION_IDS
@@ -860,7 +1336,8 @@ def evaluate_publish_invariants(
                 )
             )
 
-    # ---- ⑤ 每条规则有 execution route ----
+    # ---- ⑤ 每条规则有 execution route（事实源 = 计划；静态映射只用于对账降级）----
+    plans = member_plans(members)
     for member in members:
         hint = member.execution_hint
         if hint not in EXECUTION_HINTS:
@@ -876,12 +1353,28 @@ def evaluate_publish_invariants(
                 )
             )
             continue
-        expected = projection.ROUTE_BY_HINT[hint]
+        declared = projection.ROUTE_BY_HINT[hint]
+        plan = plans[member.candidate_id]
+        expected = plan.planner
+        if expected != declared:
+            # Q8b：`planner != ROUTE_BY_HINT[hint]` ⇒ 预检给 warning（非阻塞），
+            # 非阻塞 Finding `e31_route_downgraded` 由发布事务登记（这里只读）。
+            warnings.append(
+                {
+                    "code": ROUTE_DOWNGRADED_CODE,
+                    "rule_key": member.rule_key,
+                    "execution_hint": hint,
+                    "declared_route": declared,
+                    "planner": expected,
+                    "plan_status": plan.status,
+                    "plan_hash": plan.plan_hash,
+                }
+            )
         metadata = member.ast.get("metadata")
         actual = _text(metadata.get("execution_route")) if isinstance(metadata, Mapping) else ""
         if not actual:
-            # 候选 AST 上还没有路由标签是**正常态**：发布服务在建 RuleRevision 之前注入
-            # （Q3）。这里登记一条 warning，真正的"必须存在"由 assert_version_snapshot 判。
+            # 候选 AST 上还没有路由标签是**正常态**：发布服务在建 RuleRevision 之前按计划
+            # 注入（Q3/Q8b）。这里登记一条 warning，真正的"必须存在"由 assert_version_snapshot 判。
             warnings.append(
                 {
                     "code": "execution_route_injected_at_publish",
@@ -903,6 +1396,34 @@ def evaluate_publish_invariants(
                         "actual": actual,
                     },
                 )
+            )
+
+    # ---- ⑤b 计划 census 对账（**只读**：不等由发布事务硬拒，这里只给 warning）----
+    # run 侧没有 census（旧 run / 手搓 run）⇒ ``plan_census_unavailable``：不假装相等，
+    # 也不假装漂移——"缺事实"与"事实不等"必须可区分。
+    if members:
+        run_census = _run_side_census(db, tenant_id=tenant_id, run_id=run_id)
+        publish_census = _member_census(members, plans)
+        if run_census is None:
+            warnings.append(
+                {
+                    "code": "plan_census_unavailable",
+                    "run_id": str(run_id),
+                    "publish_side_plan_set_hash": publish_census["plan_set_hash"],
+                    "plan_total": publish_census["plan_total"],
+                    "hint": "run 侧 finding 阶段没有 plan_census（非本编译器路径产出）",
+                }
+            )
+        elif run_census != publish_census:
+            warnings.append(
+                {
+                    "code": PLAN_CENSUS_DRIFT_CODE,
+                    "run_id": str(run_id),
+                    "run_side_plan_set_hash": _text(run_census.get("plan_set_hash")) or None,
+                    "publish_side_plan_set_hash": publish_census["plan_set_hash"],
+                    "run_side_plan_total": run_census.get("plan_total"),
+                    "publish_side_plan_total": publish_census.get("plan_total"),
+                }
             )
 
     # ---- ⑥ 版本成员（叶子候选 + 组一致性 + 批次内身份唯一）----
@@ -956,6 +1477,23 @@ def _finding_model():
     return RuleFinding
 
 
+def _reason_codes_of(
+    db: Session, *, tenant_id: uuid.UUID, finding_ids: Sequence[uuid.UUID]
+) -> list[str]:
+    """一组 Finding 的**去重原因码**（只读；给违例详情用，缺行不报错）。"""
+
+    ids = [item for item in finding_ids if item is not None]
+    if not ids:
+        return []
+    model = _finding_model()
+    rows = db.execute(
+        select(model.reason_code).where(
+            model.tenant_id == tenant_id, model.id.in_(ids[:_MAX_VIOLATION_IDS])
+        )
+    ).scalars().all()
+    return sorted({_text(item) for item in rows if _text(item)})
+
+
 def _open_source_uncovered_ids(
     db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID
 ) -> tuple[uuid.UUID, ...]:
@@ -985,14 +1523,18 @@ def _open_source_uncovered_ids(
 
 
 def _inject_publish_metadata(
-    ast: Mapping[str, Any], *, member: PublishMember, run_id: uuid.UUID
+    ast: Mapping[str, Any], *, member: PublishMember, run_id: uuid.UUID, route: str
 ) -> dict[str, Any]:
-    """在建 ``RuleRevision`` **之前**把执行路由与出处注入 AST（``metadata`` 不参与哈希）。"""
+    """在建 ``RuleRevision`` **之前**把执行路由与出处注入 AST（``metadata`` 不参与哈希）。
 
-    route = member.execution_route
-    if route is None:
+    ``route`` 由调用方从**计划**（``plan.planner``）传入，而不是 ``ROUTE_BY_HINT[hint]``：
+    E3.1/Q8b 之后"谁消费计划"的事实源是计划本身，静态映射只用于**对账降级**
+    （:func:`_emit_route_downgraded`）。
+    """
+
+    if not _text(route):
         raise LifecycleValidationError(
-            f"候选 {member.candidate_no} 的 execution_hint {member.execution_hint!r} 不能映射到执行路由",
+            f"候选 {member.candidate_no} 的计划没有路由标签",
             code="execution_route_missing",
             details={"rule_key": member.rule_key},
         )
@@ -1291,10 +1833,15 @@ def assert_version_snapshot(
             )
         )
     stored_stats = dict(version.stats or {})
-    if dict(recomputed.counts) != stored_stats:
+    # 计划事实（``plan_set_hash`` / ``plan_census``）不是成员行的计数，而是"这一版执行的是
+    # 哪些计划"的版本级事实——从计数字典里**显式摘出**后逐键校验（见下），任何**未登记**的
+    # 额外键仍然是漂移（不许往 stats 里塞无人校验的事实）。
+    plan_stats = {key: stored_stats.pop(key, None) for key in PLAN_STATS_KEYS}
+    unknown_stats = sorted(set(stored_stats) - set(recomputed.counts))
+    if dict(recomputed.counts) != stored_stats or unknown_stats:
         drifted = sorted(
             key
-            for key in set(stored_stats) | set(recomputed.counts)
+            for key in set(stored_stats) | set(recomputed.counts) | set(unknown_stats)
             if stored_stats.get(key) != recomputed.counts.get(key)
         )
         violations.append(
@@ -1429,13 +1976,13 @@ def assert_version_snapshot(
                     },
                 )
             )
-        # ⑤ 落库后的"路由必须存在且匹配"（预检阶段只做合法性）
+        # ⑤ 落库后的"路由必须存在且来自计划"：事实源是 ``plan.planner``（E3.1/Q8b），
+        # 静态映射 ``ROUTE_BY_HINT[hint]`` 只用于对账降级（非阻塞 Finding），不再定义路由。
         ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
         hint = _text(ast.get("execution_hint"))
         metadata = ast.get("metadata")
         actual = _text(metadata.get("execution_route")) if isinstance(metadata, Mapping) else ""
-        expected = projection.ROUTE_BY_HINT.get(hint)
-        if expected is None or actual != expected:
+        if not actual:
             violations.append(
                 InvariantViolation(
                     code="execution_route_missing",
@@ -1443,8 +1990,8 @@ def assert_version_snapshot(
                     details={
                         "revision_id": str(revision.id),
                         "execution_hint": hint or None,
-                        "expected": expected,
-                        "actual": actual or None,
+                        "expected": projection.ROUTE_BY_HINT.get(hint),
+                        "actual": None,
                     },
                 )
             )
@@ -1544,6 +2091,18 @@ def assert_version_snapshot(
                 )
             )
 
+    # ⑤b E3.1/C5：不变量⑤收紧后的计划事实（每条修订恰有一行计划、plan_hash 可复算、
+    # route == plan.planner、版本 stats 的计划事实可重建）。只读、逐条可机械判定。
+    plan_violations, plan_warnings = _plan_fact_violations(
+        db,
+        tenant_id=tenant_id,
+        version=version,
+        revision_members=revision_members,
+        plan_stats=plan_stats,
+    )
+    violations.extend(plan_violations)
+    warnings.extend(plan_warnings)
+
     return InvariantReport(
         tenant_id=tenant_id,
         run_id=version.publish_run_id,
@@ -1552,7 +2111,12 @@ def assert_version_snapshot(
         warnings=tuple(warnings),
         members=tuple(members or ()),
         gate=None,
-        checked=("version_snapshot", "compat_projection", "execution_route"),
+        checked=(
+            "version_snapshot",
+            "compat_projection",
+            "execution_route",
+            "execution_plan",
+        ),
     )
 
 
@@ -1804,6 +2368,69 @@ def publish_run(
         if not preflight.passed:
             raise PublishPreflightFailed(preflight)
 
+    # ---- ③a 执行计划：对**同一批 AST** 再编译一次（纯函数；同输入 ⇒ 同 plan_hash）----
+    #   - 任一 ``non_executable`` ⇒ 整体回滚（此处尚未写任何行，拒绝是"零写入"的）；
+    #   - census 与 run 侧对账：不等即回滚；run 侧缺 census（旧 run / 手搓 run）时无法比较，
+    #     登记 warning（不假装相等，也不假装漂移）。
+    plans = member_plans(members)
+    not_executable = sorted(
+        member.rule_key
+        for member in members
+        if plans[member.candidate_id].status == "non_executable"
+    )
+    if not_executable:
+        reason_codes = sorted(
+            {
+                item.reason_code
+                for member in members
+                for item in plans[member.candidate_id].findings
+                if item.blocking
+            }
+        )
+        raise PlanCompilationFailed(
+            "计划编译判 non_executable，发布被拒"
+            f"（{len(not_executable)} 条；reason_codes={reason_codes}）",
+            details={
+                "run_id": str(run_id),
+                "rule_set_id": str(rule_set_id),
+                "rule_keys": not_executable[:_MAX_VIOLATION_IDS],
+                "reason_codes": reason_codes[:_MAX_VIOLATION_IDS],
+            },
+        )
+    census = _member_census(members, plans)
+    run_census = _run_side_census(db, tenant_id=tenant_id, run_id=run_id)
+    if run_census is not None and run_census != census:
+        drifted_rule_keys = sorted(
+            key
+            for key in set(run_census.get("plans") or {}) | set(census.get("plans") or {})
+            if (run_census.get("plans") or {}).get(key) != (census.get("plans") or {}).get(key)
+        )
+        run_set_hash = _text(run_census.get("plan_set_hash")) or "<missing>"
+        publish_set_hash = str(census["plan_set_hash"])
+        raise PlanCensusDrift(
+            "run 侧计划 census 与发布侧重算的 census 不一致，发布被拒"
+            f"（run_side={run_set_hash} publish_side={publish_set_hash}）",
+            details={
+                "run_id": str(run_id),
+                "rule_set_id": str(rule_set_id),
+                "run_side_plan_set_hash": run_set_hash,
+                "publish_side_plan_set_hash": publish_set_hash,
+                "run_side_plan_total": run_census.get("plan_total"),
+                "publish_side_plan_total": census.get("plan_total"),
+                "drifted_rule_keys": drifted_rule_keys[:_MAX_VIOLATION_IDS],
+            },
+        )
+    # 路由降级：非阻塞 Finding（预检的 warning 由 ``evaluate_publish_invariants`` 给出）。
+    # 返回值只用于把"哪几条被降级"带进审计可见的 Finding 证据（见 `_emit_route_downgraded`）。
+    _emit_route_downgraded(
+        db,
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        run_id=run_id,
+        members=members,
+        plans=plans,
+    )
+
     # ---- ③④⑤ identity + revision（先注入 metadata，再算哈希）----
     identities: dict[uuid.UUID, RuleIdentity] = {}
     revisions: dict[uuid.UUID, RuleRevision] = {}
@@ -1814,7 +2441,12 @@ def publish_run(
             db, tenant_id=tenant_id, rule_set=rule_set, member=member
         )
         identities[member.candidate_id] = identity
-        ast = _inject_publish_metadata(member.ast, member=member, run_id=run_id)
+        ast = _inject_publish_metadata(
+            member.ast,
+            member=member,
+            run_id=run_id,
+            route=plans[member.candidate_id].planner,
+        )
         revision, created = _get_or_create_revision(
             db,
             tenant_id=tenant_id,
@@ -1923,6 +2555,62 @@ def publish_run(
                 "computed": str(verify_stats.content_hash_computed),
             },
         )
+
+    # ---- ⑩a E3.1/C5：对**已建 RuleRevision** 的同批 AST 再编译一次 ----
+    # 同输入必然同 ``plan_hash``（纯函数）；不一致说明"注入 metadata 改变了计划"这类缺陷，
+    # 此时宁可整个回滚也不能把对不上的计划写成事实。之后的行与 stats 都用**修订侧**计划。
+    for member in members:
+        revision = revisions[member.candidate_id]
+        revision_plan = compile_execution_plan(
+            revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
+        )
+        if revision_plan.plan_hash != plans[member.candidate_id].plan_hash:
+            raise PlanCompilationFailed(
+                "计划哈希在候选 AST 与修订 AST 之间不稳定（同一输入必须同哈希）",
+                details={
+                    "run_id": str(run_id),
+                    "rule_set_id": str(rule_set_id),
+                    "rule_key": member.rule_key,
+                    "reason_codes": ["e31_plan_hash_unstable"],
+                },
+            )
+        plans[member.candidate_id] = revision_plan
+    census = _member_census(members, plans)
+
+    # ---- ⑩b E3.1/C5：计划行 + 版本级计划事实（**必须在 publishing 之前**）----
+    # 计划行只 INSERT（不可变表：UPDATE/DELETE 由 ORM 守卫 + DB 触发器双拒）。同一修订 +
+    # 同一编译器重复发布是**幂等冲突**（同内容必然同 plan_hash），故 ON CONFLICT DO NOTHING
+    # ——"重发旧内容"复用旧修订时不得因此炸掉整个发布。
+    for member in members:
+        revision = revisions[member.candidate_id]
+        plan = plans[member.candidate_id]
+        db.execute(
+            pg_insert(RuleExecutionPlan)
+            .values(
+                tenant_id=tenant_id,
+                rule_set_id=rule_set_id,
+                rule_revision_id=revision.id,
+                rule_key=member.rule_key,
+                atomic_id=member.atomic_id,
+                content_hash=revision.content_hash,
+                **plan.as_row(),
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    "tenant_id",
+                    "rule_revision_id",
+                    "plan_schema_version",
+                    "compiler_version",
+                ]
+            )
+        )
+    db.flush()
+    version.stats = {
+        **dict(version.stats or {}),
+        "plan_set_hash": census["plan_set_hash"],
+        PLAN_CENSUS_PAYLOAD_KEY: census,
+    }
+    db.flush()
 
     # ---- ⑪⑫ 门禁 + 两步法发布（publish_version 内部再查一次门禁，防 TOCTOU）----
     if run.status == "resolving":

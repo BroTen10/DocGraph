@@ -79,6 +79,13 @@ from .rule_dedup_v2 import (
     render_pairs,
     undecided_outcomes,
 )
+from .rule_execution_compiler import (
+    ExecutionPlan,
+    PlanFinding,
+    compile_execution_plan,
+    plan_census,
+    plan_set_hash,
+)
 from .rule_semantic_index import (
     MAX_BUCKET_RULES,
     build_index,
@@ -3139,6 +3146,154 @@ def _write_confidence(capture: CompilerCapture, session: Any) -> None:
     session.flush()
 
 
+# ============================================================================
+# C3-⑨c 执行计划（E3.1 / C4，Q8：run 侧的**第一次**纯编译）
+# ============================================================================
+#
+# 集成方式（Q8 裁决的落地）：**不新增 stage、不新增开关、不新增门禁**——
+#   - 编译发生在既有的 ``finding`` 阶段内（终局判定之后、Finding 落库之前）；
+#   - ``non_executable`` ⇒ 计划里的阻塞 Finding 追加进 ``capture.findings``，走既有
+#     ``upsert_finding`` 与既有发布门（② 未决 blocking Finding）；
+#   - ``downgraded_semantic`` ⇒ 非阻塞 Finding 同样入库（可观测，不拦发布）；
+#   - 该阶段 payload 记 ``plan_census``，发布侧（C5）按**同一形状**再算一次并对账。
+#
+# 只编译 ``current_nos ∩ accepted``（= 发布侧 ``_leaf_members`` 的同一集合）：被升级
+# （escalated）的叶子候选不会成为版本成员，把它们算进 census 会让两侧**必然**不等。
+
+#: ``finding`` 阶段 payload 里的计划 census 键（C5 的镜像实现按同一形状对账）。
+PLAN_CENSUS_PAYLOAD_KEY = "plan_census"
+
+#: 计划 census 的身份键前缀（与 ``rule_publish_service._leaf_members`` 的 ``rule_key``
+#: **同一公式**：``v2.{atomic_id}`` / ``v2.candidate.{candidate_id}``）。
+#: 用规则身份键而不是裸 ``atomic_id``：无 ``atomic_id`` 的候选也必须有一致可对账的键，
+#: 且该键在发布行（``rule_execution_plans.rule_key``）上原样可读。
+PLAN_RULE_KEY_PREFIX = "v2."
+
+
+def plan_rule_key(ast: Any, candidate_id: Any) -> str:
+    """候选 AST + 候选 id → 计划身份键（与发布侧逐字一致；对账测试钉住）。"""
+
+    atomic_id = ""
+    if isinstance(ast, Mapping):
+        raw = ast.get("atomic_id")
+        atomic_id = str(raw).strip() if isinstance(raw, str) else ""
+    if atomic_id:
+        return f"{PLAN_RULE_KEY_PREFIX}{atomic_id}"
+    return f"{PLAN_RULE_KEY_PREFIX}candidate.{candidate_id}"
+
+
+def plan_census_payload(entries: Sequence[tuple[str, ExecutionPlan]]) -> dict[str, Any]:
+    """``[(身份键, 计划)]`` → 可对账的 census 载荷（run 侧与 publish 侧**同一形状**）。
+
+    - 内容部分直接取纯函数 :func:`plan_census`（身份/时间无关 ⇒ 同批 AST 两次编译必然相等）；
+    - ``plans`` 按身份键排序（键序不影响相等性，但让落库载荷可 diff）；
+    - ``plan_set_hash`` 是 :func:`plan_set_hash` 的值（版本 stats 的同一口径）。
+    """
+
+    ordered = sorted(entries, key=lambda item: str(item[0]))
+    plans = [plan for _key, plan in ordered]
+    census: dict[str, Any] = dict(plan_census(plans))
+    census["plans"] = {
+        str(key): {
+            "plan_hash": plan.plan_hash,
+            "status": plan.status,
+            "planner": plan.planner,
+            "node_count": plan.node_count,
+        }
+        for key, plan in ordered
+    }
+    census["plan_set_hash"] = plan_set_hash(plans)
+    return census
+
+
+def _plan_finding_draft(
+    item: PlanFinding, *, candidate_no: int, target_ref: str
+) -> FindingDraft:
+    """计划 Finding → 既有 Finding 通道的草稿（blocking 由编译器裁决，这里不改写）。"""
+
+    return FindingDraft(
+        finding_type=item.finding_type,
+        reason_code=item.reason_code,
+        severity=item.severity,
+        blocking=bool(item.blocking),
+        target_kind="candidate",
+        target_ref=target_ref or item.target_ref or item.reason_code,
+        discriminator=item.reason_code,
+        evidence=({"kind": "execution_plan", "ref": item.as_dict()},),
+        impact={
+            "stage": "finding",
+            "plan_reason_code": item.reason_code,
+            "plan_blocking": bool(item.blocking),
+        },
+        recommended_action=item.recommended_action,
+        cluster_key=item.cluster_key,
+        candidate_no=int(candidate_no),
+        stage="finding",
+    )
+
+
+def _leaf_plan_asts(
+    capture: CompilerCapture, session: Any, candidate_ids: Sequence[Any]
+) -> dict[Any, Mapping[str, Any]]:
+    """叶子候选的最新 AST（读 DB，读不到再退回内存草案；**只读**）。"""
+
+    asts: dict[Any, Mapping[str, Any]] = {}
+    if candidate_ids:
+        rows = session.execute(
+            select(CandidateRuleRevision.id, CandidateRuleRevision.canonical_ast).where(
+                CandidateRuleRevision.tenant_id == capture.tenant_id,
+                CandidateRuleRevision.id.in_(list(candidate_ids)),
+            )
+        ).all()
+        for candidate_id, ast in rows:
+            if isinstance(ast, Mapping):
+                asts[candidate_id] = ast
+    return asts
+
+
+def _write_leaf_plans(capture: CompilerCapture, session: Any) -> dict[str, Any]:
+    """叶子候选 AST → 执行计划；把计划 Finding 追加进 ``capture.findings``。
+
+    返回该 run 的 ``plan_census`` 载荷（写进 ``finding`` 阶段 payload）。**绝不新增写入
+    目标**：Finding 仍由 ``_finalize`` 的既有循环 ``upsert_finding``；这里只读候选 AST
+    并做纯编译。``compile_execution_plan`` 对任何输入都不抛（敌意 AST 落 ``non_executable``）。
+    """
+
+    accepted = {int(no) for no in capture.accepted}
+    leaf_nos = sorted({int(no) for no in capture.current_nos} & accepted)
+    if not leaf_nos:
+        return plan_census_payload(())
+    refs = {
+        no: ref
+        for no in leaf_nos
+        if (ref := capture.ref_for(no)) is not None and ref.candidate_id is not None
+    }
+    asts = _leaf_plan_asts(capture, session, [ref.candidate_id for ref in refs.values()])
+    entries: list[tuple[str, ExecutionPlan]] = []
+    for candidate_no in sorted(refs):
+        ref = refs[candidate_no]
+        ast = asts.get(ref.candidate_id)
+        if not isinstance(ast, Mapping):
+            draft = capture.draft_for(candidate_no)
+            ast = draft.canonical_ast if draft is not None else {}
+        plan = compile_execution_plan(ast)
+        entries.append((plan_rule_key(ast, ref.candidate_id), plan))
+        for item in plan.findings:
+            if plan.status == "non_executable" and item.blocking:
+                capture.findings.append(
+                    _plan_finding_draft(
+                        item, candidate_no=candidate_no, target_ref=ref.target_ref
+                    )
+                )
+            elif plan.status == "downgraded_semantic" and not item.blocking:
+                capture.findings.append(
+                    _plan_finding_draft(
+                        item, candidate_no=candidate_no, target_ref=ref.target_ref
+                    )
+                )
+    return plan_census_payload(entries)
+
+
 def _finalize(capture: CompilerCapture) -> CompilerOutcome:
     session = _compiler_session(capture.tenant_id)
     try:
@@ -3193,6 +3348,10 @@ def _finalize(capture: CompilerCapture) -> CompilerOutcome:
             )
         # 自修复失败但没有子候选可升级时的父候选（停在 self_repairing）留在原状态（R1）
 
+        # E3.1/C4：叶子候选 AST → 执行计划（纯编译）。计划里的阻塞 Finding 在这里追加进
+        # ``capture.findings``，因此下面既有的 ``upsert_finding`` 循环会把它落库、既有
+        # 发布门会据此拦住发布——**没有新增写入路径，也没有新增门禁**。
+        plan_census_block = _write_leaf_plans(capture, session)
         pending = [draft for draft in capture.findings]
         for draft in pending:
             candidate_id = None
@@ -3241,6 +3400,7 @@ def _finalize(capture: CompilerCapture) -> CompilerOutcome:
                         "accepted": capture.accepted,
                         "escalated": capture.escalated,
                         "stops": stops,
+                        "plan_set_hash": plan_census_block.get("plan_set_hash"),
                     }
                 ),
                 payload={
@@ -3248,6 +3408,7 @@ def _finalize(capture: CompilerCapture) -> CompilerOutcome:
                     "escalated": len(capture.escalated),
                     "repair_rounds": int(capture.repair_rounds),
                     "stop_reasons": stops,
+                    PLAN_CENSUS_PAYLOAD_KEY: plan_census_block,
                     "confidence_min": (
                         min(item.value for item in capture.confidence.values())
                         if capture.confidence
@@ -3726,6 +3887,8 @@ __all__ = [
     "SEMANTIC_DEDUP_STAGE",
     "COMPILER_EXTRACTOR_VERSION",
     "LLM_CALL_PARAMS",
+    "PLAN_CENSUS_PAYLOAD_KEY",
+    "PLAN_RULE_KEY_PREFIX",
     "CompileRequest",
     "validation_specs_from_plan",
     "CompilerOutcome",
@@ -3737,4 +3900,6 @@ __all__ = [
     "compile_document",
     "load_run_stages",
     "load_run_outcome",
+    "plan_census_payload",
+    "plan_rule_key",
 ]

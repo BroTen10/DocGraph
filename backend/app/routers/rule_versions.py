@@ -780,6 +780,49 @@ def _publish_error_detail(error: str, **extra: Any) -> dict[str, Any]:
     return {"error": error, **extra}
 
 
+def _shadow_projection_after_commit(
+    db: Session, *, tenant_id: uuid.UUID, outcome: pub.PublishOutcome
+) -> dict[str, Any]:
+    """E3.1 / C6：**提交之后**的影子投影（外部 I/O 只能在这里做）。
+
+    三条硬纪律：
+
+    - 调用点在 ``db.commit()`` **之后**：发布事务持有规则集行锁，事务内做外部 I/O 会拉长
+      锁窗口，而且 Neo4j 写入**不可回滚**（PG 回滚会留下孤儿图）；
+    - **失败只 warning**：绝不抛、绝不影响已提交的发布结果（响应里如实带 ``status``）；
+    - ``project_version_post_commit`` 自己吞掉写入异常；这里再兜一层，把"取图引用 / 取客户端"
+      这类**入口前**失败也降级成 ``status="failed"``。
+
+    ``graph.projection_v2_mode`` 是 E3.2 的读侧开关：本轮按 Lead 裁决无条件做影子写入，
+    失败只告警（E3.2 用 ``graph_id`` / ``projection_hash`` reconcile）。
+    """
+
+    try:
+        from ..neo4j_client import get_neo4j_client
+        from ..services import rule_graph_projector as projector
+
+        entries = pub.plan_refs_for_version(
+            db, tenant_id=tenant_id, version_id=outcome.version_id
+        )
+        result = projector.project_version_post_commit(
+            version_id=outcome.version_id,
+            tenant_id=tenant_id,
+            entries=entries,
+            client=get_neo4j_client(),
+            content_hash=outcome.content_hash,
+        )
+        return result.as_payload()
+    except Exception as exc:  # noqa: BLE001 - 影子投影绝不能影响发布结果
+        logger.warning(
+            "影子投影入口失败（只告警，不影响发布）: version=%s", outcome.version_id, exc_info=True
+        )
+        return {
+            "status": "failed",
+            "reason_code": type(exc).__name__,
+            "error": str(exc)[:2000],
+        }
+
+
 @router.post(
     "/api/rule-compilations/{run_id}/publish",
     response_model=PublishResponse | ShadowPublishResponse,
@@ -904,9 +947,19 @@ def publish_compilation(
             reason_code="skipped",
             correlation_id=correlation_id,
         )
-        return outcome.as_payload()
+        payload = outcome.as_payload()
+        # shadow 档没有版本 ⇒ 没有可投影的事实（零 Neo4j 调用）
+        payload["shadow_projection"] = {
+            "status": "skipped",
+            "reason_code": "shadow_publish_no_version",
+        }
+        return payload
 
     db.commit()
+    # E3.1 / C6：影子投影在**提交之后**（外部 I/O 失败只告警，绝不影响上面这次提交）
+    shadow_projection = _shadow_projection_after_commit(
+        db, tenant_id=ctx.tenant.id, outcome=outcome
+    )
     _record_publish_metric(
         tenant_id=ctx.tenant.id,
         counts={
@@ -917,7 +970,9 @@ def publish_compilation(
         reason_code=None,
         correlation_id=correlation_id,
     )
-    return outcome.as_payload()
+    payload = outcome.as_payload()
+    payload["shadow_projection"] = shadow_projection
+    return payload
 
 
 # ============================================================================

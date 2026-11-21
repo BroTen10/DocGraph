@@ -1757,6 +1757,111 @@ def test_golden_twenty_atomics_survive_six_stages(world: World) -> None:
 
 
 # ============================================================================
+# E3.1 / C4：finding 阶段的执行计划 census（纯契约，零 DB）
+# ============================================================================
+
+
+def _plan_for(operator: str = "le", **overrides: Any):
+    from app.services.rule_execution_compiler import compile_execution_plan
+
+    ast = {
+        "statement": "alpha must not exceed beta",
+        "subject": {"object_type": "alpha_record", "field": "alpha_amount", "value_type": "number"},
+        "object": {"object_type": "beta_record", "field": "beta_amount", "value_type": "number"},
+        "obligation": "compare",
+        "operator": operator,
+        "quantifier": "one",
+        "execution_hint": "deterministic",
+        "evidence_requirements": [{"need_id": "need.alpha", "object_type": "alpha_record", "field": "alpha_amount"}],
+    }
+    ast.update(overrides)
+    return compile_execution_plan(ast)
+
+
+def test_plan_rule_key_matches_publish_side_rule_key() -> None:
+    """身份键 = 发布侧 ``rule_key``（``v2.{atomic_id}`` / 无 atomic_id 时 ``v2.candidate.{id}``）。"""
+
+    from app.services import rule_compiler as rc
+
+    assert rc.plan_rule_key({"atomic_id": "atomic.alpha"}, "cid") == "v2.atomic.alpha"
+    assert rc.plan_rule_key({"atomic_id": "  "}, "cid") == "v2.candidate.cid"
+    assert rc.plan_rule_key({}, "cid") == "v2.candidate.cid"
+    assert rc.PLAN_CENSUS_PAYLOAD_KEY == "plan_census"
+    # 与发布侧 `_leaf_members` 的公式逐字一致（同一份身份键是两侧可对账的前提）
+    import inspect
+
+    source = inspect.getsource(rc.plan_rule_key)
+    assert 'PLAN_RULE_KEY_PREFIX' in source and 'candidate.' in source
+
+
+def test_plan_census_payload_is_deterministic_and_identity_keyed() -> None:
+    """census：内容部分与身份/顺序无关；``plans`` 按身份键定位；``plan_set_hash`` 稳定。"""
+
+    from app.services import rule_compiler as rc
+
+    first = _plan_for("le")
+    second = _plan_for("ge")
+    left = rc.plan_census_payload([("v2.b", second), ("v2.a", first)])
+    right = rc.plan_census_payload([("v2.a", first), ("v2.b", second)])
+    assert left == right
+    assert left["plan_total"] == 2
+    assert set(left["plans"]) == {"v2.a", "v2.b"}
+    assert left["plans"]["v2.a"]["plan_hash"] == first.plan_hash
+    assert left["plan_set_hash"] == rc.plan_census_payload([("x", first), ("y", second)])[
+        "plan_set_hash"
+    ]
+    # 内容变了 ⇒ 集合哈希必须变（漂移可判定的前提）
+    assert (
+        rc.plan_census_payload([("v2.a", _plan_for("lt"))])["plan_set_hash"]
+        != rc.plan_census_payload([("v2.a", first)])["plan_set_hash"]
+    )
+    # 计划体不含运行时身份（Q7）：census 里只有内容与身份键
+    assert "run_id" not in left and "candidate_id" not in left
+
+
+def test_plan_finding_draft_keeps_compiler_verdict() -> None:
+    """计划 Finding → FindingDraft：blocking / 类型 / 严重度 / 原因码由**编译器**裁决。"""
+
+    from app.services import rule_compiler as rc
+    from app.services.rule_execution_compiler import FINDING_REASON_CODES
+
+    blocking_plan = _plan_for("le", object={"role": "beta_party"})
+    assert blocking_plan.status == "non_executable"
+    drafts = [
+        rc._plan_finding_draft(item, candidate_no=3, target_ref="fp" * 4)
+        for item in blocking_plan.findings
+    ]
+    assert drafts
+    draft = drafts[0]
+    assert draft.reason_code in FINDING_REASON_CODES
+    assert draft.blocking is True and draft.severity == "error"
+    assert draft.target_kind == "candidate" and draft.target_ref == "fp" * 4
+    assert draft.discriminator == draft.reason_code
+    assert draft.candidate_no == 3 and draft.stage == "finding"
+    assert draft.recommended_action == "recompile" and draft.cluster_key == "plan.semantic"
+
+    semantic_plan = _plan_for("le", execution_hint="semantic")
+    assert semantic_plan.status == "downgraded_semantic"
+    non_blocking = [
+        rc._plan_finding_draft(item, candidate_no=1, target_ref="fp")
+        for item in semantic_plan.findings
+        if not item.blocking
+    ]
+    assert non_blocking and all(item.blocking is False for item in non_blocking)
+
+
+def test_run_side_compiler_does_zero_external_io() -> None:
+    """C4 的接线纪律：run 侧编译**不碰 Neo4j**（影子投影是 C6 的 post-commit 入口）。"""
+
+    source = _COMPILER_MODULE.read_text(encoding="utf-8")
+    assert "neo4j" not in source.lower()
+    assert "write_rule_graph" not in source
+    # 计划编译只在 finding 阶段发生：不新增 stage 名
+    assert '"plan"' not in {f'"{name}"' for name in stages.COMPILER_STAGES}
+    assert stages.COMPILER_STAGES.count("finding") == 1
+
+
+# ============================================================================
 # 独立脚本入口
 # ============================================================================
 

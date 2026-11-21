@@ -830,13 +830,28 @@ def test_invariant_version_snapshot_created_and_hash_matches() -> None:
             db, tenant_id=env.tenant_id, version_id=outcome.version_id
         )
         assert report.passed, report.as_json()
-        assert report.checked == ("version_snapshot", "compat_projection", "execution_route")
+        assert report.checked == (
+            "version_snapshot",
+            "compat_projection",
+            "execution_route",
+            "execution_plan",
+        )
         version = db.get(RuleSetVersion, outcome.version_id)
         recomputed = lcs.recompute_version_stats(
             db, version.id, tenant_id=env.tenant_id, persist=False
         )
         assert recomputed.content_hash_computed == version.content_hash == outcome.content_hash
-        assert dict(version.stats) == dict(recomputed.counts)
+        # stats = 成员行计数（E1.2 口径，逐键相等）+ E3.1 的版本级计划事实（发布前定稿）
+        stored_stats = dict(version.stats)
+        assert {key: stored_stats[key] for key in pub.PLAN_STATS_KEYS} != {
+            key: None for key in pub.PLAN_STATS_KEYS
+        }
+        assert {
+            key: value
+            for key, value in stored_stats.items()
+            if key not in pub.PLAN_STATS_KEYS
+        } == dict(recomputed.counts)
+        assert stored_stats["plan_census"]["plan_set_hash"] == stored_stats["plan_set_hash"]
         items = list(
             db.execute(
                 select(RuleSetVersionItem).where(

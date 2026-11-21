@@ -271,6 +271,9 @@ class ShadowPublishResponse(BaseModel):
     violations: list[InvariantViolationOut] = []
     warnings: list[dict] = []
     checked: list[str] = []
+    #: 影子档没有版本 ⇒ 没有可投影的事实（恒 ``skipped`` 且零 Neo4j 调用）；
+    #: 字段与 :class:`PublishResponse` 同名同形，客户端只需一套分支。
+    shadow_projection: dict = {}
 
 
 class PublishResponse(BaseModel):
@@ -286,6 +289,11 @@ class PublishResponse(BaseModel):
     #: 以免 pydantic 把新增的取证字段静默丢掉（契约只保证 ``passed``）。
     invariants: dict = {}
     counts: dict = {}
+    #: E3.1 / C6 的 **post-commit 影子投影**结果（在 ``db.commit()`` **之后**做，
+    #: 外部 I/O 失败只 warning，绝不影响发布结果）：``{status, reason_code?, graph_id?,
+    #: node_count?, edge_count?, plan_count?, projection_hash?}``。默认空 dict =
+    #: "本次没有执行影子投影"（老客户端不感知）；``status ∈ {projected, skipped, failed}``。
+    shadow_projection: dict = {}
 
 
 class RuleSetVersionItemOut(BaseModel):
