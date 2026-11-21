@@ -213,16 +213,32 @@ Shadow 硬约束：不得修改 live Rule、`active_version_id`、正式 Neo4j g
 
 **实现步骤**：
 
-- [ ] 定义导入指标：源条款数、候选数、原子规则数、来源覆盖率、blocking Finding 数、自修复数、升级数、自动接受数。
-- [ ] 定义审查指标：evidence need 总数、找到/不存在/不可辨认/冲突/未处理数、定向重读次数、verified/retried/escalated。
-- [ ] 定义人工指标：每 100 条规则人工触达数、聚类压缩比、同类修正复发数。
-- [ ] 指标只存计数、ID 和原因码，不把完整规则/OCR 正文写日志。
-- [ ] 为现有导入/OCR/审查任务增加 `pipeline_version`、`correlation_id`、`feature_flags_snapshot`。
-- [ ] 增加单测，验证各类事件可聚合且租户隔离。
+- [x] 定义导入指标：源条款数、候选数、原子规则数、来源覆盖率、blocking Finding 数、自修复数、升级数、自动接受数。
+      （键名与原因码已定义；E0.1 已接现有数据源＝源条款 expected/covered/missing、规则总数/入库、解析错误、冲突、缺陷分级；
+      候选数/原子规则数/自修复数/升级数/自动接受数在 E1/E2 产出后发事件——**不填 0 伪造**。）
+- [x] 定义审查指标：evidence need 总数、找到/不存在/不可辨认/冲突/未处理数、定向重读次数、verified/retried/escalated。
+      （统一判定 `judge_*` 16 项已接；evidence need / 定向重读留待 E4/E5 发事件，键名与原因码已冻结。）
+- [x] 定义人工指标：每 100 条规则人工触达数、聚类压缩比、同类修正复发数。
+      （人工改判发 `human_decision`；账本侧只读聚合 `human_correction_count` / `human_cluster_count` /
+      `human_repeat_correction_count` / 每 100 条规则触达数，分母口径由调用方给定。）
+- [x] 指标只存计数、ID 和原因码，不把完整规则/OCR 正文写日志。
+      （事件表**无任何 Text 列**；counts 只收非 bool int、refs 只收白名单键 + 安全短 ID 正则；
+      已有"注入正文 → 落库扫描无正文/无中文"的探针与用例。）
+- [x] 为现有导入/OCR/审查任务增加 `pipeline_version`、`correlation_id`、`feature_flags_snapshot`。
+      （三张任务表各三列，均带 server_default，旧 raw SQL 写入路径零影响。）
+- [x] 增加单测，验证各类事件可聚合且租户隔离。
 
 **验收**：旧功能不变；任一任务可通过 correlation_id 串起导入、图谱、OCR、审查和人工修正。
 
 **回滚**：新增字段/表只增不删；关闭指标写入不影响主流程。
+
+> **完成记录（2026-11-21）**：commit `1a447e8`（观测基座与指标事件表）、`e74dc63`（任务链路 correlation 贯通）。
+> 新增 `backend/app/models/refactor_metric_event.py`、`backend/app/services/refactor_metrics.py`，
+> 修改 `observability.py` / `main.py` / `database.py` / 三张任务模型 / 四个服务。
+> 测试：`tests/test_refactor_metrics.py`（8）+ `tests/test_pipeline_correlation.py`（11）；
+> 全量 `pytest tests -q` → 354 passed（基线 335）。独立 Reviewer 复核：**未发现阻塞问题**。
+> Kill Switch：`REFACTOR_METRICS_ENABLED=0` 或 `set_metrics_write_enabled(False)`。
+> 观察入口：`refactor_metrics.correlation_trail(db, tenant_id, correlation_id)`（E0.1 不加对外读接口，保留服务函数）。
 
 ## Task E0.2：建立三类黄金集
 
@@ -249,14 +265,28 @@ Shadow 硬约束：不得修改 live Rule、`active_version_id`、正式 Neo4j g
 
 **实现步骤**：
 
-- [ ] manifest 记录样本 hash、来源、许可、预期规则、预期 Finding、预期事实与判定。
-- [ ] 敏感样本脱敏；禁止把客户机密直接提交仓库。
-- [ ] 为规则集定义 source coverage、atomic rule、subject/object、condition/exception 预期。
-- [ ] 为证据定义 page/span/raw/normalized/currency/unit/status 预期。
-- [ ] 为审查定义 pass/fail/unverifiable/escalated 与 citation 预期。
-- [ ] 测试 manifest 完整性、文件 hash、唯一 case id。
+- [x] manifest 记录样本 hash、来源、许可、预期规则、预期 Finding、预期事实与判定。
+- [x] 敏感样本脱敏；禁止把客户机密直接提交仓库。
+      （**样本全部合成**，`policy.contains_pii_allowed: false`；独立 PII 扫描零命中真实数据。）
+- [x] 为规则集定义 source coverage、atomic rule、subject/object、condition/exception 预期。
+- [x] 为证据定义 page/span/raw/normalized/currency/unit/status 预期。
+- [x] 为审查定义 pass/fail/unverifiable/escalated 与 citation 预期。
+- [x] 测试 manifest 完整性、文件 hash、唯一 case id。
 
 **验收**：黄金集可离线跑结构测试；真实 LLM/VLM 用例有显式 `--live` 开关。
+
+> **完成记录（2026-11-21）**：commit `8a68ad0`。
+> `tests/golden/manifest.yaml` 为唯一预期真相源（13 case / 27 来源 / 20 原子规则 / 18 fact / 15 判定 / 42 覆盖维度）——
+> 规则：`rule.trade.reconcile`（4 条勾稽）、`rule.expense.policy`（条件签字/审批层级/时限）、
+> `rule.dg_transport.policy`（**此前未内置的新场景**）、`rule.edge.cases`（歧义/冲突/重复/跨段引用/OR/AND/至少 N 项，含 `.md` + 合并单元格 `.xlsx`）；
+> 证据：`evidence.invoice.usd_note`（备注栏「共计美元」，DocumentType 未预设该字段）、`evidence.docs.media_matrix`
+> （文本 PDF / 扫描 PDF / 图片 / DOCX / 多页表格）、`evidence.quality.low_legibility`、`evidence.quality.conflicting`；
+> 审查：正确 / 缺材料 / 低清晰度 / 矛盾证据 / 备注缺失，四态 verdict 齐全，`metrics.unexpected_pass == 0`。
+> 三类离线门：结构校验（schema / 唯一 id / hash / PII / 词表 / 覆盖矩阵，必含维度已冻结）、
+> 内容门（span 文本、bbox 页内与容差、fact/citation 指向、表格行列）、环境门（`--check` 退出码 0/1/2）。
+> 测试：`tests/test_golden_manifest.py` → passed=32；`tests/test_golden_live.py` → 13 skipped（默认零模型调用）。
+> 独立 Reviewer 复核：**未发现阻塞问题**（其 N1「内容门是死代码」等 8 项已全部修复）。
+> 二进制不入库：`tests/golden/.generated/` 由确定性生成器运行时产出，已 gitignore。
 
 ## Task E0.3：增加 Feature Flag 与运行快照
 
@@ -271,13 +301,28 @@ Shadow 硬约束：不得修改 live Rule、`active_version_id`、正式 Neo4j g
 
 **实现步骤**：
 
-- [ ] 注册第 1.3 节的所有开关及说明。
-- [ ] 提供统一 `get_pipeline_flags(db, tenant_id)`，一次读取并生成不可变快照。
-- [ ] 后台线程启动前捕获快照，运行中不受设置变化影响。
-- [ ] UI 将实验性开关独立分组并显示风险提示。
-- [ ] 测试默认关闭、租户覆盖、运行中快照不变化。
+- [x] 注册第 1.3 节的所有开关及说明。
+      （10 个模式开关 + `pipeline.kill_switch` / `canary_percent` / `tenant_allowlist` / `allow_full_on`
+      + 10 个 `<flag>.rule_set_allowlist`，共 24 个 key，全部 `group="实验特性"`、默认 `off`。
+      **有意偏离**：`prompt_templates.py` 未改——E0.3 不新增 V2 提示词 key，预注册"未接入"的提示词会造出死配置。）
+- [x] 提供统一 `get_pipeline_flags(db, tenant_id)`，一次读取并生成不可变快照。
+      （frozen dataclass + `MappingProxyType`；含 `config_hash` / `snapshot_hash` / 每 key 的
+      `effective` / `reason` / `bucket`；优先级 P0–P8：kill_switch > 非法值 > off > 租户白名单 > 规则集白名单 >
+      白名单提权 > canary 分桶 > 声明态；稳定分桶只由 tenant_id 决定，加量不回退。）
+- [x] 后台线程启动前捕获快照，运行中不受设置变化影响。
+      （导入 / 审查 / OCR 单文档 / OCR 批量 / 图谱五个入口全部在 `Thread(...).start()` 之前捕获并写入运行记录；
+      守卫测试用 AST 扫描阻止绕过快照直读设置。）
+- [x] UI 将实验性开关独立分组并显示风险提示。
+- [x] 测试默认关闭、租户覆盖、运行中快照不变化。
 
 **退出标准**：E1–E7 的所有新入口都必须受明确开关控制，且开关状态进入运行记录。
+
+> **完成记录（2026-11-21）**：commit `e89686d`（后端）、`81c0ca0`（前端）。
+> 测试：`tests/test_refactor_feature_flags.py`（37）+ `frontend/.../RuntimeSettingsTab.test.tsx`（7）；
+> 全量 `pytest tests -q` → 423 passed / 13 skipped；`npm --prefix frontend test -- --run` → 108 passed；`npm --prefix frontend run build` 通过。
+> 独立 Reviewer 复核：**通过**（其 9 条非阻塞项已全部修复，含"canary 可绕过 shadow 首发布闸门"与"越界百分比 clamp 到全量"两处安全默认值）。
+> 一键回滚：`pipeline.kill_switch=true`（无需发版）；数据级回滚＝删除对应 `system_settings` 行。
+> `CANARY_SALT` 变更属破坏性运维动作（全体租户重排），已在代码注释中声明需评审留痕。
 
 ---
 
