@@ -3205,6 +3205,25 @@ def refresh_version_content_hash(
     return version.content_hash
 
 
+def _publishing_age(age: Any, *, updated_at: datetime | None) -> timedelta:
+    """``publishing`` 行的年龄（**与 ``updated_at`` 同口径**）。
+
+    ``updated_at`` 是 PG ``now()`` 写进 ``timestamp without time zone`` 列的值（**本地墙钟**），
+    而 ``_utcnow()`` 是 naive-UTC；两者相减会差一个时区（Asia/Shanghai 为 -8h ⇒
+    ``stale_minutes=30`` 实际要等约 8h30m 才生效）。因此年龄一律由 **DB 侧**
+    ``now() - updated_at`` 计算（timestamptz 语义，同一时钟），Python 只做防御性回退。
+    """
+
+    if isinstance(age, timedelta):
+        return age
+    if isinstance(age, datetime):  # pragma: no cover - 驱动若返回绝对时间
+        reference = age if age.tzinfo is not None else age.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - reference
+    if updated_at is None:  # pragma: no cover - 列 NOT NULL
+        return timedelta(0)
+    return _utcnow() - updated_at  # pragma: no cover - 最终回退（保持旧语义）
+
+
 def _recover_stale_publishing(
     db: Session,
     *,
@@ -3213,27 +3232,29 @@ def _recover_stale_publishing(
     exclude_version_id: uuid.UUID | None = None,
     stale_minutes: int = STALE_PUBLISHING_MINUTES,
 ) -> list[uuid.UUID]:
-    """清理同规则集里卡死的 ``publishing`` 版本（CAS 为 ``failed``）；新鲜的则拒绝并发发布。"""
+    """清理同规则集里卡死的 ``publishing`` 版本（CAS 为 ``failed``）；新鲜的则拒绝并发发布。
+
+    新鲜度用 **DB 侧** ``now() - updated_at`` 判定（与 ``reconcile_stale_publishing_versions``
+    同口径）：``updated_at`` 是本地墙钟的 ``timestamp``，与 naive-UTC 的 ``_utcnow()``
+    相减会差一个时区（见 :func:`_publishing_age`）。
+    """
 
     rows = list(
         db.execute(
-            select(RuleSetVersion)
+            select(RuleSetVersion, func.now() - RuleSetVersion.updated_at)
             .where(
                 RuleSetVersion.tenant_id == tenant_id,
                 RuleSetVersion.rule_set_id == rule_set_id,
                 RuleSetVersion.status == "publishing",
             )
             .execution_options(populate_existing=True)
-        )
-        .scalars()
-        .all()
+        ).all()
     )
     recovered: list[uuid.UUID] = []
-    now = _utcnow()
-    for row in rows:
+    for row, raw_age in rows:
         if exclude_version_id is not None and row.id == exclude_version_id:
             continue
-        age = now - (row.updated_at or now)
+        age = _publishing_age(raw_age, updated_at=row.updated_at)
         if age < timedelta(minutes=stale_minutes):
             raise ConcurrentStateChange(
                 "another_publish_in_progress",

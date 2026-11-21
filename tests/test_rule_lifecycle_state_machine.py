@@ -68,6 +68,7 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse 夹具由 pyt
     make_identity,
     make_revision,
     make_run,
+    make_version,
     new_rule_set,
     sample_ast,
     session_for,
@@ -2882,3 +2883,61 @@ def test_run_stats_claim_run_id_must_match(world: World) -> None:
         )
         assert ok.mismatches == {"candidate_total": (1, 9)}
         db.rollback()
+
+
+# ============================================================================
+# 16. 独立缺陷回归：`publishing` 新鲜度必须与 `updated_at` 同口径（时区）
+# ============================================================================
+
+
+def test_stale_publishing_age_uses_same_clock_as_updated_at(world: World) -> None:
+    """``updated_at`` 是 PG ``now()`` 写进 ``timestamp`` 的**本地墙钟**。
+
+    修复前 ``_recover_stale_publishing`` 用 naive-UTC 的 ``_utcnow()`` 相减 ⇒
+    Asia/Shanghai 下 age 偏 -8h，``stale_minutes=30`` 实际要等约 8h30m；
+    本用例把 ``updated_at`` 拨回 31 分钟前，必须**立刻**被判定为 stale 并回收。
+    """
+
+    tenant_id = world.tenant_a
+    with session_for(tenant_id) as db:
+        rule_set = new_rule_set(db, tenant_id, prefix="stale-clock")
+        identity = make_identity(db, rule_set)
+        revision = make_revision(db, rule_set, identity)
+        inflight = make_version(db, rule_set, version_no=1, status="publishing")
+        draft = lc.create_draft_version(db, tenant_id=tenant_id, rule_set_id=rule_set.id)
+        lc.add_version_item(
+            db, tenant_id=tenant_id, version_id=draft.id, rule_revision_id=revision.id
+        )
+        lc.refresh_version_content_hash(db, tenant_id=tenant_id, version_id=draft.id)
+        # 用 DB 自己的 now() 拨老 31 分钟（与写入 updated_at 的时钟同源）
+        db.execute(
+            text(
+                "UPDATE rule_set_versions SET updated_at = now() - interval '31 minutes' "
+                "WHERE id = :vid"
+            ),
+            {"vid": inflight.id},
+        )
+        db.commit()
+        inflight_id, draft_id = inflight.id, draft.id
+
+    with session_for(tenant_id) as db:
+        result = lc.publish_version(db, tenant_id=tenant_id, version_id=draft_id)
+        db.commit()
+
+    assert result.status == "published"
+    assert result.recovered_stale_version_ids == (inflight_id,)
+    with session_for(tenant_id) as db:
+        recovered = db.get(RuleSetVersion, inflight_id)
+        assert recovered.status == "failed"
+        assert "publish_stale_recovered" in (recovered.error or "")
+        # 审计留痕（status publishing → failed，按目标版本过滤，避免串到其它用例的审计）
+        actions = list(
+            db.execute(
+                select(AuditLog.action).where(
+                    AuditLog.tenant_id == tenant_id,
+                    AuditLog.target_id == inflight_id,
+                    AuditLog.action == lc.AUDIT_VERSION_STALE_RECOVERED,
+                )
+            ).scalars().all()
+        )
+        assert actions == [lc.AUDIT_VERSION_STALE_RECOVERED]
