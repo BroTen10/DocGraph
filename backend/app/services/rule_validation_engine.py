@@ -85,6 +85,7 @@ __all__ = [
     "UnmigratedEntry",
     "UnsupportedEntry",
     "ValidationPlan",
+    "ValidationPlanSkillInvalid",
     "audit_legacy_skill_content",
     "audit_skill_growth",
     "compile_validation_plan",
@@ -94,7 +95,36 @@ __all__ = [
     "evaluate_skill_retirement",
     "load_validation_plan",
     "merge_validation_report",
+    "resolve_skill_selection",
 ]
+
+#: ``strict_skill_ids=True`` 时的错误码：勾选的 Skill 不存在（**与旧导入链路同一语义**）。
+SKILL_INVALID_UNKNOWN: Final[str] = "unknown_skill_id"
+
+#: ``strict_skill_ids=True`` 时的错误码：勾选的 Skill 已停用。
+SKILL_INVALID_DISABLED: Final[str] = "skill_disabled"
+
+
+class ValidationPlanSkillInvalid(ValueError):
+    """勾选的 Skill 缺失 / 停用（E2.4 §登记 ⑧ 的错误语义统一）。
+
+    **多继承 ``ValueError``**：旧导入链路本来就 ``raise ValueError``（用例
+    ``test_rule_scenario_packs`` 用 ``pytest.raises(ValueError, match="指定的 Skill 不存在")``
+    锁定文案），统一语义不能改变这个可观察行为，只额外给出机器可读的 ``code``。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        missing: Sequence[Any] = (),
+        disabled: Sequence[str] = (),
+    ):
+        super().__init__(message)
+        self.code = code
+        self.missing = tuple(missing)
+        self.disabled = tuple(disabled)
 
 # ============================================================================
 # 词表与预算
@@ -1620,6 +1650,79 @@ def audit_skill_growth(previous: Any, incoming: Any) -> tuple[str, ...]:
 # ============================================================================
 
 
+def _skill_order_key(item: Any) -> tuple[bool, int, str]:
+    """勾选 Skill 的合并顺序键（与 ``_skill_select`` 的 ``ORDER BY`` 同口径）。
+
+    ``is_builtin`` / ``priority`` / ``name`` 在真实行上恒有值；替身缺属性时按该列默认值
+    处理（本模块源码守卫禁用 ``getattr``，故用 ``hasattr`` 显式判定）。
+    """
+
+    is_builtin = bool(item.is_builtin) if hasattr(item, "is_builtin") else False
+    priority = (
+        int(item.priority) if hasattr(item, "priority") and item.priority is not None else 0
+    )
+    name = str(item.name) if hasattr(item, "name") and item.name is not None else ""
+    return (not is_builtin, priority, name)
+
+
+def resolve_skill_selection(
+    db: Any,
+    tenant_id: uuid.UUID,
+    rule_set_id: Any,
+    skill_ids: Sequence[Any],
+    *,
+    strict: bool = False,
+) -> list[Any]:
+    """解析"自定义场景"通道勾选的 Skill（**导入链路与编译快照共用的唯一一处**）。
+
+    顺序与 :func:`app.services.rule_import_service.import_rules_with_skills` 完全一致：
+    系统预设（``is_builtin``）在前、勾选的叠加在后（后写覆盖先写），排序键
+    ``(is_builtin desc, priority, name)`` 固定 —— 同名键的覆盖关系不随查询计划漂移。
+
+    - ``strict=False``（默认）：缺失 / 停用的 Skill **静默跳过**（只读装配的既有行为，
+      逐字节不变）；
+    - ``strict=True``（**生产接线一律用这个**）：缺失 ⇒
+      :class:`ValidationPlanSkillInvalid` ``code="unknown_skill_id"``；
+      停用 ⇒ 同异常 ``code="skill_disabled"``。文案与旧导入链路逐字一致，因此
+      ``pytest.raises(ValueError, match="指定的 Skill 不存在")`` 一类既有断言继续成立。
+
+    错误语义必须**只有一处**：否则会出现"导入报错、编译快照静默少校验"（E2.4 登记）。
+    """
+
+    from ..models import RuleParseSkill
+
+    requested = list(dict.fromkeys(skill_ids or ()))
+    if not requested:
+        return []
+    rows = (
+        db.execute(_skill_select(RuleParseSkill, tenant_id, rule_set_id, requested))
+        .scalars()
+        .all()
+    )
+    # 排序键与 ``_skill_select`` 的 ``ORDER BY is_builtin DESC, priority, name`` **同口径**，
+    # 再在 Python 侧钉一次（同名键的覆盖关系不随查询计划漂移）。
+    # 属性缺失时按该列默认值处理：真实行上三列都是 NOT NULL / 有默认值，但两条链路都允许
+    # 传轻量替身；本模块的源码守卫禁用 ``getattr``，因此用 ``hasattr`` 显式判定。
+    ordered = sorted(rows, key=_skill_order_key)
+    missing = [sid for sid in requested if sid not in {row.id for row in ordered}]
+    disabled = [row.name for row in ordered if not row.enabled]
+    if strict and missing:
+        # 文案必须 ASCII（本模块有源码守卫：DSL 模块不得出现中文常量）；
+        # 面向用户的中文文案由导入链路在捕获本异常后按同一 code 重述。
+        raise ValidationPlanSkillInvalid(
+            f"skill not found: {missing}", code=SKILL_INVALID_UNKNOWN, missing=missing
+        )
+    if strict and disabled:
+        raise ValidationPlanSkillInvalid(
+            f"skill disabled: {'; '.join(disabled)}",
+            code=SKILL_INVALID_DISABLED,
+            disabled=disabled,
+        )
+    if strict:
+        return [row for row in ordered if row.enabled]
+    return list(ordered)
+
+
 def load_validation_plan(
     db: Any,
     tenant_id: uuid.UUID,
@@ -1628,16 +1731,20 @@ def load_validation_plan(
     scenario: str | None = None,
     skill_ids: Sequence[uuid.UUID] | None = None,
     shape: Any = PLAN_SHAPE_ANY,
+    strict_skill_ids: bool = False,
 ) -> ValidationPlan:
     """按导入链路**同一合并顺序**装配 Skill 并编译校验计划（只读，不写库）。
 
     合并顺序与 :func:`app.services.rule_import_service.import_rules_with_skills` 一致：
     系统预设（通用契约包）在前，勾选的 Skill 叠加在后（后写覆盖先写）。
 
-    **已登记的差异（本轮不改，E2.7 接线时必须统一）**：``skill_ids`` 里停用或不存在的
-    Skill，本函数**静默跳过**（只读装配不报错），而旧导入链路对同样输入 ``raise
-    ValueError``。E2.7 把本函数接到编译快照时，两处必须取同一错误语义，否则会出现
-    "导入报错、编译快照静默少校验"。
+    ``strict_skill_ids``（E2.7 / E2.4 §登记 ⑧）：
+
+    - **默认 ``False``** —— 缺失 / 停用的 Skill 静默跳过，**旧调用方逐字节不变**；
+    - ``True`` —— 与导入链路取**同一错误语义**（:class:`ValidationPlanSkillInvalid`，
+      ``code="unknown_skill_id"`` / ``"skill_disabled"``）。
+
+    **生产接线一律传 ``True``**（否则会出现"导入报错、编译快照静默少校验"）。
     """
 
     from .rule_parse_engine import (  # 延迟 import：模块级依赖保持纯 stdlib + rule_ir
@@ -1654,14 +1761,10 @@ def load_validation_plan(
             db, tenant_id, rule_set_id, scenario=scenario
         )
     if skill_ids:
-        from ..models import RuleParseSkill
-
         baseline_ids = {skill.id for skill in preset_skills}
-        requested = list(dict.fromkeys(skill_ids))
-        rows = db.execute(
-            _skill_select(RuleParseSkill, tenant_id, rule_set_id, requested)
-        ).scalars().all()
-        for row in sorted(rows, key=lambda item: (not item.is_builtin, item.priority, item.name)):
+        for row in resolve_skill_selection(
+            db, tenant_id, rule_set_id, skill_ids, strict=strict_skill_ids
+        ):
             if row.id in baseline_ids or not row.enabled:
                 continue
             _merge_content(directive, row.content or {})

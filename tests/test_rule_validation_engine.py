@@ -2381,6 +2381,92 @@ def test_load_validation_plan_follows_the_import_merge_order(world: Any) -> None
         assert overlay.unmigrated_entries == 0
 
 
+def test_load_validation_plan_strict_skill_ids_shares_import_error_semantics(world: Any) -> None:  # noqa: F811
+    """E2.7 / E2.4 §登记 ⑧：``strict_skill_ids`` 让编译快照与导入链路取**同一处**错误语义。
+
+    - 默认 ``False``：缺失/停用静默跳过（**旧调用方逐字节不变** —— 用同一输入对照）；
+    - ``True``：缺失 ⇒ ``unknown_skill_id``，停用 ⇒ ``skill_disabled``；两者都是
+      ``ValueError`` 子类（既有 ``pytest.raises(ValueError)`` 断言继续成立）。
+    """
+
+    from app.services import rule_parse_skill_service as skills
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="e27-strict")
+        db.commit()
+        created = skills.create_skill(
+            db,
+            world.tenant_a,
+            rule_set.id,
+            _skill_payload(
+                name="alpha 声明式校验（strict 用例）",
+                content={
+                    "validations": [
+                        {
+                            "field": "alpha_field",
+                            "rule": "alpha must be present",
+                            "severity": "error",
+                            "check": {"id": "alpha.present", "op": "present", "path": "$.alpha"},
+                        }
+                    ]
+                },
+            ),
+        )
+        ghost = uuid.uuid4()
+
+        # 默认档：缺失的 skill 静默跳过 —— 与"只传存在的那个"逐字节同结果
+        loose = rve.load_validation_plan(
+            db, world.tenant_a, rule_set.id, skill_ids=[created.id, ghost]
+        )
+        baseline = rve.load_validation_plan(
+            db, world.tenant_a, rule_set.id, skill_ids=[created.id]
+        )
+        assert loose.digest == baseline.digest
+        assert loose.check_ids == baseline.check_ids
+
+        # 严格档：与导入链路同一错误类型 + 机器可读 code
+        assert issubclass(rve.ValidationPlanSkillInvalid, ValueError)
+        with pytest.raises(rve.ValidationPlanSkillInvalid) as missing:
+            rve.load_validation_plan(
+                db, world.tenant_a, rule_set.id, skill_ids=[created.id, ghost], strict_skill_ids=True
+            )
+        assert missing.value.code == rve.SKILL_INVALID_UNKNOWN
+        assert list(missing.value.missing) == [ghost]
+
+        # 停用 ⇒ skill_disabled
+        from app.models import RuleParseSkill
+
+        skill_row = db.get(RuleParseSkill, created.id)
+        skill_row.enabled = False
+        db.flush()
+        with pytest.raises(rve.ValidationPlanSkillInvalid) as disabled:
+            rve.load_validation_plan(
+                db, world.tenant_a, rule_set.id, skill_ids=[created.id], strict_skill_ids=True
+            )
+        assert disabled.value.code == rve.SKILL_INVALID_DISABLED
+        assert "alpha 声明式校验（strict 用例）" in disabled.value.disabled
+        db.rollback()
+
+
+def test_validation_specs_from_plan_freezes_the_compile_snapshot(world: Any) -> None:  # noqa: F811
+    """E2.4 §登记 ⑦ 的桥：``ValidationPlan.specs`` → ``CompileRequest.validation_specs``。"""
+
+    from app.services import rule_compiler as compiler
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="e27-bridge")
+        db.commit()
+        plan = rve.load_validation_plan(db, world.tenant_a, rule_set.id)
+        specs = compiler.validation_specs_from_plan(plan)
+        assert len(specs) == len(plan.specs) > 0
+        assert all(isinstance(item, dict) for item in specs)
+        # 编译器按同一份 specs 重建出同 digest 的计划（冻结语义：不再读 DB）
+        assert rve.compile_validation_plan(specs, shape=rve.PLAN_SHAPE_ANY).digest == plan.digest
+        # 非计划输入零异常（接线期容错）
+        assert compiler.validation_specs_from_plan(None) == ()
+        assert compiler.validation_specs_from_plan(object()) == ()
+
+
 # ============================================================================
 # 独立脚本入口
 # ============================================================================

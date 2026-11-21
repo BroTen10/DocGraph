@@ -68,6 +68,7 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse 夹具由 pyt
     make_identity,
     make_revision,
     make_run,
+    make_stage,
     make_version,
     new_rule_set,
     sample_ast,
@@ -2941,3 +2942,106 @@ def test_stale_publishing_age_uses_same_clock_as_updated_at(world: World) -> Non
             ).scalars().all()
         )
         assert actions == [lc.AUDIT_VERSION_STALE_RECOVERED]
+
+
+# ============================================================================
+# 24. E2.7 / Q11-③：来源覆盖计数只从 parser 阶段 payload 读回
+# ============================================================================
+
+
+def test_run_stats_reads_source_coverage_from_parser_stage_payload(world: World) -> None:
+    """``RUN_STATS_KEYS`` 新增 2 键后，``recompute_run_stats`` 必须**真的读到值**。
+
+    ``recompute_run_stats`` 是整字典覆盖写入者：不显式读回，``source_blocks`` /
+    ``source_blocks_covered`` 在落库后恒为 0（"没观察到"冒充"覆盖 0"）。本用例钉住：
+
+    - 有 parser 阶段行 ⇒ 两个键等于 payload 值（并被持久化）；
+    - 取**最新 attempt**（新 run 结果自然 supersede 旧行）；
+    - 缺键 / 非整数（含 bool）/ 缺行 ⇒ 保持 0，且**绝不**用别的 stage 顶上。
+    """
+
+    from app.models import RuleCompilationRun
+    from app.services import rule_compiler_stages as stages
+
+    assert "source_blocks" in lc.RUN_STATS_KEYS
+    assert "source_blocks_covered" in lc.RUN_STATS_KEYS
+    assert stages.PARSER_STAGE in stages.COMPILER_STAGES
+
+    with session_for(world.tenant_a) as db:
+        tenant_id = world.tenant_a
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stats-coverage")
+        run = _new_run(db, rule_set)
+        # 空 run：没有 parser 行 ⇒ 两键为 0（不是"覆盖 0 条"，是"没观察到"）
+        empty = lc.recompute_run_stats(db, run.id, tenant_id=tenant_id, persist=False)
+        assert empty.counts["source_blocks"] == 0
+        assert empty.counts["source_blocks_covered"] == 0
+
+        make_stage(
+            db,
+            rule_set,
+            run,
+            stage=stages.PARSER_STAGE,
+            attempt=1,
+            status="ok",
+            payload={
+                "source_blocks": 12,
+                "source_blocks_covered": 9,
+                "coverage_gate_passed": False,
+                "run_failed": False,
+            },
+        )
+        first = lc.recompute_run_stats(db, run.id, tenant_id=tenant_id)
+        assert first.persisted is True
+        assert first.counts["source_blocks"] == 12
+        assert first.counts["source_blocks_covered"] == 9
+        assert set(first.counts) == set(lc.RUN_STATS_KEYS)
+        db.commit()
+
+        stored = db.execute(
+            select(RuleCompilationRun.stats).where(RuleCompilationRun.id == run.id)
+        ).scalar_one()
+        assert stored["source_blocks"] == 12
+        assert stored["source_blocks_covered"] == 9
+
+        # 新 attempt 覆盖旧行（口径与发布门的 semantic_dedup 独立查询一致）
+        make_stage(
+            db,
+            rule_set,
+            run,
+            stage=stages.PARSER_STAGE,
+            attempt=2,
+            status="ok",
+            payload={"source_blocks": 20, "source_blocks_covered": 20},
+        )
+        second = lc.recompute_run_stats(db, run.id, tenant_id=tenant_id, persist=False)
+        assert second.counts["source_blocks"] == 20
+        assert second.counts["source_blocks_covered"] == 20
+
+        # 其它阶段带同名键**不算数**（事实源只有 parser 行）
+        make_stage(
+            db,
+            rule_set,
+            run,
+            stage=stages.ONTOLOGY_STAGE,
+            attempt=3,
+            status="ok",
+            payload={"source_blocks": 777, "source_blocks_covered": 777},
+        )
+        third = lc.recompute_run_stats(db, run.id, tenant_id=tenant_id, persist=False)
+        assert third.counts["source_blocks"] == 20
+
+        # 非整数 / bool / 负数一律不采信（fail-closed：不编造覆盖数）
+        run2 = _new_run(db, rule_set)
+        make_stage(
+            db,
+            rule_set,
+            run2,
+            stage=stages.PARSER_STAGE,
+            attempt=1,
+            status="ok",
+            payload={"source_blocks": True, "source_blocks_covered": "9"},
+        )
+        fourth = lc.recompute_run_stats(db, run2.id, tenant_id=tenant_id, persist=False)
+        assert fourth.counts["source_blocks"] == 0
+        assert fourth.counts["source_blocks_covered"] == 0
+        db.rollback()

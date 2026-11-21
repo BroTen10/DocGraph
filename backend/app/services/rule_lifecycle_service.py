@@ -86,7 +86,7 @@ from ..schemas.rule_lifecycle import (
     WaiverRequest,
 )
 from . import audit_service, refactor_metrics, rule_service
-from .rule_compiler_stages import SEMANTIC_DEDUP_STAGE
+from .rule_compiler_stages import PARSER_STAGE, SEMANTIC_DEDUP_STAGE
 from .rule_lifecycle_hash import (
     ACTIVE_FINDING_STATUSES,
     REOPEN_FINDING_STATUSES,
@@ -1403,6 +1403,13 @@ class PublishGateResult:
     counts_by_status: dict[str, int] = field(default_factory=dict)
     counts_by_type: dict[str, int] = field(default_factory=dict)
     waiver_missing_resolution_ids: tuple[uuid.UUID, ...] = ()
+    #: E2.7（Q11-⑬）：本 run 观察到的本体 ref 里**不能**作为高风险执行依据的那些
+    #: （E2.6 :func:`~app.services.ontology_resolver.ontology_publish_blockers_for_run`）。
+    #: 每个元素是 ``{"code", "kind", "owner", "ref", "status", "candidate_id"}``；
+    #: 三个 ``code`` 同时**原样**进 :attr:`violations`（`ontology_ref_unresolved` /
+    #: `ontology_ref_provisional_deterministic` / `ontology_ref_escalated`）。
+    #: 只读、只报告：门禁绝不修改本体候选（别名写入器唯一在 E2.6）。
+    ontology_blockers: tuple[dict[str, Any], ...] = ()
     truncated: bool = False
 
     def as_details(self) -> dict[str, Any]:
@@ -1412,6 +1419,7 @@ class PublishGateResult:
             "scope": self.scope,
             "blocking_finding_ids": [str(item) for item in self.blocking_finding_ids],
             "counts_by_type": dict(self.counts_by_type),
+            "ontology_blockers": [dict(item) for item in self.ontology_blockers],
             "reasons": list(self.violations),
         }
 
@@ -1552,11 +1560,14 @@ def evaluate_publish_gate(
     rule_set_id: uuid.UUID | None = None,
     scope: str = "run_and_rule_set",
 ) -> PublishGateResult:
-    """发布门禁：未决 blocking Finding + ``waived`` 行的豁免核验。
+    """发布门禁：未决 blocking Finding + ``waived`` 行的豁免核验 + 本体阻塞事实。
 
     - 默认 ``run_and_rule_set``：先查 run，再追加一次同构的规则集查询（``ix_rule_findings_rule_set_id``）；
     - ``run_only``：显式降级，只看本 run；
-    - ``rule_set_only``：版本没有 ``publish_run_id`` 时的退化路径。
+    - ``rule_set_only``：版本没有 ``publish_run_id`` 时的退化路径（**不查本体**：
+      没有 run 就没有"本 run 观察到的 ref"这一事实）；
+    - 给出 ``run_id`` 时追加 E2.6 的本体阻塞事实（:attr:`PublishGateResult.ontology_blockers`），
+      其三个 code 原样进 ``violations``。
     """
 
     if scope not in GATE_SCOPES:
@@ -1631,6 +1642,32 @@ def evaluate_publish_gate(
             violations.append("semantic_dedup_incomplete")
             break
 
+    # E2.7（Q11-⑬）：E2.6 的 ``ontology_publish_blockers_for_run`` 接入发布门。
+    #
+    # 门禁在这里只做一件事：**原样搬运** E2.6 的阻塞事实，并让违例码可机械判定。三个 code
+    # （``ontology_ref_unresolved`` / ``ontology_ref_provisional_deterministic`` /
+    # ``ontology_ref_escalated``）是 E2.6 的常量，门禁不重新解释、不降级、不写别名。
+    #
+    # **作用域**：只有给出 ``run_id`` 才查询——本体候选按 ``last_run_id`` 归属某一次编译运行，
+    # 没有 run 就没有"本 run 观察到的 ref"这一事实（``rule_set_only`` 的退化路径不猜）。
+    ontology_blockers: tuple[dict[str, Any], ...] = ()
+    if run_id is not None:
+        from .ontology_resolver import (  # 延迟 import：避免服务层与本体层模块级互相引用
+            ontology_publish_blockers_for_run,
+        )
+
+        ontology_blockers = tuple(
+            dict(item)
+            for item in ontology_publish_blockers_for_run(
+                db, tenant_id=tenant_id, run_id=run_id
+            )
+        )
+        for code in dict.fromkeys(
+            str(item.get("code") or "") for item in ontology_blockers
+        ):
+            if code:
+                violations.append(code)
+
     # waived 行必须真的有生效豁免：防 raw SQL 直接把状态改成 waived 绕过门禁
     waived_stmt = select(RuleFinding).where(
         RuleFinding.tenant_id == tenant_id, RuleFinding.status == "waived"
@@ -1693,6 +1730,7 @@ def evaluate_publish_gate(
         counts_by_status=dict(sorted(counts_by_status.items())),
         counts_by_type=dict(sorted(counts_by_type.items())),
         waiver_missing_resolution_ids=tuple(missing_waiver_ids[:MAX_GATE_IDS]),
+        ontology_blockers=ontology_blockers,
         truncated=truncated,
     )
 
@@ -3682,6 +3720,11 @@ RUN_STATS_KEYS: tuple[str, ...] = (
     "reopen_total",
     "repair_rounds",
     "candidate_without_source_ref",
+    # E2.7（Q11-③）：来源覆盖**数值视图**（补充事实源 = open blocking ``source_uncovered``
+    # Finding）。只增不减：老客户端的对账词表仍然合法。取值**只能**来自最新 ``parser``
+    # 阶段行 payload（见 :func:`recompute_run_stats`），否则整字典覆盖后恒为 0。
+    "source_blocks",
+    "source_blocks_covered",
     "client_count_mismatch",
 )
 
@@ -3862,6 +3905,37 @@ def recompute_run_stats(
         key = f"resolution_{resolver_type}"
         if key in counts:
             counts[key] += int(count)
+
+    # E2.7（Q11-③）：来源覆盖计量。E2.2 把 ``source_blocks`` / ``source_blocks_covered``
+    # 写进 **parser 阶段行 payload**（``rule_compiler._coverage_payload``），它们**不是**
+    # 从本 run 的候选 / Finding 行推得出来的——不显式读回，整字典覆盖后这两个键恒为 0。
+    #
+    # 取值口径：
+    # - 只认 **最新一条** ``parser`` 批级行（``candidate_id IS NULL``）：口径与
+    #   ``evaluate_publish_gate`` 的 ``semantic_dedup`` 独立查询一致（新 run 自然 supersede 旧行）；
+    # - 缺行 / 缺键 / 非整数（bool 也算非法）一律**保持 0**（"没观察到" 绝不冒充 "覆盖 0"）；
+    # - 只读，不写阶段行（阶段表不可变）。
+    coverage_row = db.execute(
+        select(RuleCompilationStage.payload)
+        .where(
+            RuleCompilationStage.tenant_id == tenant_id,
+            RuleCompilationStage.run_id == run_id,
+            RuleCompilationStage.stage == PARSER_STAGE,
+            RuleCompilationStage.candidate_id.is_(None),
+        )
+        .order_by(
+            RuleCompilationStage.attempt.desc(), RuleCompilationStage.created_at.desc()
+        )
+        .limit(1)
+    ).first()
+    if coverage_row is not None:
+        payload = coverage_row[0]
+        if isinstance(payload, Mapping):
+            for key in ("source_blocks", "source_blocks_covered"):
+                value = payload.get(key)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    continue
+                counts[key] = max(0, int(value))
 
     mismatches = _compare_claimed(counts=counts, claimed=_claimed_dict(claimed))
     if mismatches:

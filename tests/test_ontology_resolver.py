@@ -1393,6 +1393,100 @@ def test_36_publish_blockers_cover_unresolved_and_provisional(world: World) -> N
     assert onto.PUBLISH_BLOCKER_ESCALATED in {item["code"] for item in after}
 
 
+def test_36b_publish_gate_surfaces_ontology_blockers(world: World) -> None:
+    """E2.7（Q11-⑬）：本体阻塞事实接进 ``evaluate_publish_gate``。
+
+    钉住三件事：① 三个违例码**逐条可达**（provisional+deterministic / escalated /
+    unresolved）；② ``ontology_blockers`` 是结构化字段（不只是字符串原因码）；
+    ③ ``scope="rule_set_only"``（没有 run）**不查本体** —— 本体候选按 ``last_run_id``
+    归属某一次运行，没有 run 就没有"本 run 观察到的 ref"这一事实，门禁不猜。
+    """
+
+    require_db()
+    from sqlalchemy import select
+
+    from app.services import rule_lifecycle_service as lifecycle
+
+    tenant = rcw.new_tenant("e27-gate-onto")
+    with session_for(tenant) as db:
+        run = _make_run(db, tenant)
+        db.commit()
+        db.add(
+            CandidateRuleRevision(
+                tenant_id=tenant,
+                rule_set_id=run.rule_set_id,
+                run_id=run.id,
+                candidate_no=1,
+                schema_version="rule-ast-v1",
+                canonical_ast={
+                    "statement": "alpha policy clause",
+                    "subject": {"object_type": "provisional_concept", "field": "alpha_days"},
+                },
+                source_refs=[],
+                fingerprint=uuid.uuid4().hex,
+                status="accepted",
+                origin="compiler",
+            )
+        )
+        db.flush()
+        onto.resolve_observations(
+            db,
+            tenant_id=tenant,
+            rule_set_id=run.rule_set_id,
+            run_id=run.id,
+            observations=[observe("provisional_concept"), observe("blocked_concept")],
+            mode="live",
+        )
+        db.flush()
+
+        def _gate():
+            return lifecycle.evaluate_publish_gate(
+                db, tenant_id=tenant, run_id=run.id, rule_set_id=run.rule_set_id
+            )
+
+        # ① provisional 且被**确定性候选**引用 ⇒ 阻塞（"高风险执行依据"）
+        gate = _gate()
+        codes = {item["code"] for item in gate.ontology_blockers}
+        assert onto.PUBLISH_BLOCKER_PROVISIONAL_DETERMINISTIC in codes
+        assert "ontology_ref_provisional_deterministic" in gate.violations
+        assert gate.passed is False
+        # 结构化字段：能定位到具体候选（人工/LLM 处置需要它）
+        assert all(item.get("candidate_id") for item in gate.ontology_blockers)
+        assert {item["ref"] for item in gate.ontology_blockers} >= {"provisional_concept"}
+
+        # ② escalated_collision **一律**阻塞
+        row = db.execute(
+            select(OntologyCandidate).where(
+                OntologyCandidate.tenant_id == tenant,
+                OntologyCandidate.observed_name == "provisional_concept",
+            )
+        ).scalars().one()
+        row.status = "escalated_collision"
+        db.flush()
+        gate2 = _gate()
+        assert onto.PUBLISH_BLOCKER_ESCALATED in {
+            item["code"] for item in gate2.ontology_blockers
+        }
+        assert "ontology_ref_escalated" in gate2.violations
+
+        # ③ 未解决状态 ⇒ unresolved
+        row.status = "observed"
+        db.flush()
+        gate3 = _gate()
+        assert onto.PUBLISH_BLOCKER_REF_UNRESOLVED in {
+            item["code"] for item in gate3.ontology_blockers
+        }
+        assert "ontology_ref_unresolved" in gate3.violations
+
+        # ④ 没有 run 的退化路径不查本体（不猜）
+        gate4 = lifecycle.evaluate_publish_gate(
+            db, tenant_id=tenant, rule_set_id=run.rule_set_id, scope="rule_set_only"
+        )
+        assert gate4.ontology_blockers == ()
+        assert not any(code.startswith("ontology_ref_") for code in gate4.violations)
+        db.rollback()
+
+
 def test_37_idempotency_version_and_ontology_knobs_enter_config_hash() -> None:
     assert stages.COMPILER_IDEMPOTENCY_VERSION == 4
     assert stages.ONTOLOGY_STAGE in stages.COMPILER_STAGES

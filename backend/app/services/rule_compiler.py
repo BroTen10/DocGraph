@@ -295,6 +295,28 @@ class CompileRequest:
         return None
 
 
+def validation_specs_from_plan(plan: Any) -> tuple[Mapping[str, Any], ...]:
+    """``ValidationPlan``（E2.4）→ ``CompileRequest.validation_specs`` 的**冻结产物**。
+
+    E2.4 §登记 ⑦ 的生产接线桥：调用方在**快照时刻**用
+    ``rule_validation_engine.load_validation_plan(db, tenant_id, rule_set_id,
+    scenario=..., skill_ids=..., strict_skill_ids=True)`` 装配计划（严格档 ⇒ 缺失/停用的
+    Skill 直接报 ``unknown_skill_id``，与导入链路同一错误语义），再把 ``plan.specs``
+    冻结进请求；编译器内**不再读 DB**（Q8：纯内存计划）。
+
+    非计划输入 / 非映射条目一律跳过（``compile_validation_plan`` 自己会把不可执行的条目
+    记进 ``unsupported``，这里不替它做判定）。
+    """
+
+    specs = getattr(plan, "specs", None)
+    if isinstance(plan, Mapping):
+        raw = plan.get("specs")
+        specs = raw if raw is not None else specs
+    if not isinstance(specs, (list, tuple)):
+        return ()
+    return tuple(dict(item) for item in specs if isinstance(item, Mapping))
+
+
 @dataclass(frozen=True)
 class CompilerOutcome:
     """一次编译的终局（``finalize`` / ``abort`` / ``load_run_outcome`` 的返回值）。"""
@@ -3705,6 +3727,7 @@ __all__ = [
     "COMPILER_EXTRACTOR_VERSION",
     "LLM_CALL_PARAMS",
     "CompileRequest",
+    "validation_specs_from_plan",
     "CompilerOutcome",
     "CompilerCapture",
     "begin_compilation",

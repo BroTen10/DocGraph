@@ -794,6 +794,24 @@ def test_publish_gate_semantic_dedup_check_is_run_scoped(world: World) -> None:
             db, tenant_id=tenant, run_id=run_a, rule_set_id=rule_set
         )
         assert "semantic_dedup_incomplete" in gate_a.violations
+        # E2.7（Q11-⑬）：本体门接线后，本用例的候选把 alpha_* 引成了 provisional
+        # （首次观察，未达晋升阈值）⇒ ``ontology_ref_provisional_deterministic``。
+        # 那是**另一条不变量**（E2.6 设计如此：provisional 不得作高风险执行依据），
+        # 与本用例要证的"stage 行按 run 作用域"无关 ⇒ 先把它清干净再断言 run B 可发布。
+        from app.models import OntologyCandidate
+
+        blockers = lifecycle.evaluate_publish_gate(
+            db, tenant_id=tenant, run_id=run_b, rule_set_id=rule_set
+        ).ontology_blockers
+        assert blockers, "本用例的前提：本体门确实挡住了 provisional 引用"
+        for item in blockers:
+            row = db.get(OntologyCandidate, uuid.UUID(str(item["candidate_id"])))
+            assert row is not None
+            row.status = "active"  # 人为清场：只为本用例隔离出 stage 行这条事实源
+        db.flush()
+        assert not lifecycle.evaluate_publish_gate(
+            db, tenant_id=tenant, run_id=run_b, rule_set_id=rule_set
+        ).ontology_blockers
         # run B 可发布（新的完整 run supersede 旧的 incomplete 行）
         assert lifecycle.mark_ready_to_publish(
             db, tenant_id=tenant, run_id=run_b, rule_set_id=rule_set

@@ -168,6 +168,11 @@ class DetectionResult:
     incomplete_reasons: tuple[str, ...] = ()
     truncated_layers: tuple[str, ...] = ()
     bucket_overflow: tuple[dict, ...] = ()
+    #: E2.7 / E2.5 §登记 ⑩：次级键切分记录、收集触顶、丢层计数 —— 服务层已有事实，
+    #: 之前没进返回值 ⇒ API 侧读不到。默认值 = 旧路径（不产这些事实）的诚实取值。
+    bucket_split: tuple[dict, ...] = ()
+    collection_capped: bool = False
+    dropped_layers: Mapping[str, int] = field(default_factory=dict)
     pairs_total: int = 0
     pairs_unadjudicated: int = 0
     deterministic_conflicts: int = 0
@@ -693,6 +698,24 @@ def detect_conflicts_via_index(
         }
         for item in index.bucket_overflow
     )
+    # E2.7 / E2.5 §登记 ⑩：把索引层已有的完成度事实**原样**带出（不重算、不解释）。
+    result.bucket_split = tuple(
+        {
+            "key": item.key,
+            "degree": item.degree,
+            "groups": item.groups,
+            "singleton_groups": item.singleton_groups,
+            "emitted_pairs": item.emitted_pairs,
+            "dropped_pairs": item.dropped_pairs,
+        }
+        for item in index.bucket_split
+    )
+    result.collection_capped = bool(index.collection_capped)
+    dropped: dict[str, int] = {}
+    for indexed in index.rules:
+        for layer in indexed.dropped_layers:
+            dropped[layer] = dropped.get(layer, 0) + 1
+    result.dropped_layers = dropped
     if not adjudicate:
         result.shadow_pairs = tuple(
             {
@@ -1162,6 +1185,9 @@ def run_conflict_detection(
         "incomplete_reasons": list(detection.incomplete_reasons),
         "truncated_layers": list(detection.truncated_layers),
         "bucket_overflow": list(detection.bucket_overflow),
+        "bucket_split": list(detection.bucket_split),
+        "collection_capped": bool(detection.collection_capped),
+        "dropped_layers": dict(detection.dropped_layers),
         "pairs_total": detection.pairs_total,
         "pairs_unadjudicated": detection.pairs_unadjudicated,
         "deterministic_conflicts": detection.deterministic_conflicts,

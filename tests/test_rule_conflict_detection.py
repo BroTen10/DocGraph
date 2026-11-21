@@ -404,3 +404,93 @@ def test_lone_rule_with_stale_conflict_is_recycled(
     assert not any(rule_defects.is_conflict_defect(d) for d in rule.defects)
     assert rule.status == "confirmed" and rule.enabled is True
     assert llm.user_prompt == "", "单成员分组不应调用 LLM"
+
+
+# ============================================================================
+# E2.7 / C2（E2.5 §登记 ⑩）：结构化完成度事实在 **API 层可读**
+# ============================================================================
+
+
+def test_conflict_detection_response_exposes_completion_facts() -> None:
+    """服务层返回的完成度键不再被 pydantic 静默丢弃；老客户端零破坏。"""
+
+    from app.schemas.rule import ConflictDetectionResponse
+
+    service_result = {
+        "total_conflicts": 1,
+        "affected_rules": 2,
+        "conflicts": [],
+        "total_groups": 3,
+        "failed_groups": 0,
+        "detection_incomplete": True,
+        "cleared_rules": 0,
+        "warnings": ["alpha warning"],
+        "mode": "live",
+        "incomplete_reasons": ["dedup_bucket_overflow"],
+        "truncated_layers": ["literal_set"],
+        "bucket_overflow": [{"key": "signature|abc", "degree": 201, "kept": 200,
+                             "dropped_layer": "signature"}],
+        "bucket_split": [{"key": "object_type|alpha", "degree": 300, "groups": 2,
+                          "singleton_groups": 1, "emitted_pairs": 120, "dropped_pairs": 3}],
+        "collection_capped": True,
+        "dropped_layers": {"clause": 2},
+        "pairs_total": 120,
+        "pairs_unadjudicated": 5,
+        "deterministic_conflicts": 7,
+        "shadow_pairs": [{"left": "r1", "right": "r2", "layers": ["signature"]}],
+    }
+    response = ConflictDetectionResponse(**service_result)
+    dumped = response.model_dump()
+    for key, value in service_result.items():
+        assert dumped[key] == value, key
+
+    # 老客户端 / 老调用方：只给旧键也能构造（新字段全带默认值）
+    legacy_only = ConflictDetectionResponse(
+        total_conflicts=0, affected_rules=0, conflicts=[], total_groups=0,
+        failed_groups=0, detection_incomplete=False, cleared_rules=0, warnings=[],
+    )
+    assert legacy_only.mode == "off"
+    assert legacy_only.incomplete_reasons == []
+    assert legacy_only.truncated_layers == []
+    assert legacy_only.bucket_overflow == []
+    assert legacy_only.bucket_split == []
+    assert legacy_only.collection_capped is False
+    assert legacy_only.dropped_layers == {}
+    assert legacy_only.pairs_total == 0
+    assert legacy_only.pairs_unadjudicated == 0
+    assert legacy_only.deterministic_conflicts == 0
+    assert legacy_only.shadow_pairs == []
+    # 默认构造（最小客户端）也成立
+    assert ConflictDetectionResponse().model_dump()["mode"] == "off"
+
+
+def test_run_conflict_detection_returns_the_new_completion_keys(
+    migrated_db, admin_auth, conflicting_rules
+) -> None:
+    """``off`` 档（旧路径）也要把新键**如实**给出（默认值 = 不产这些事实的诚实取值）。"""
+
+    from app.schemas.rule import ConflictDetectionResponse
+
+    rule_set, _rules = conflicting_rules
+    llm = _CapturingLLM(response={"conflicts": []})
+    with patch.object(rule_conflict_detector, "get_llm_client", return_value=llm):
+        result = run_conflict_detection(migrated_db, admin_auth.tenant_id, str(rule_set.id))
+
+    for key in (
+        "mode",
+        "incomplete_reasons",
+        "truncated_layers",
+        "bucket_overflow",
+        "bucket_split",
+        "collection_capped",
+        "dropped_layers",
+        "pairs_total",
+        "pairs_unadjudicated",
+        "deterministic_conflicts",
+        "shadow_pairs",
+    ):
+        assert key in result, key
+    response = ConflictDetectionResponse(**result)
+    assert response.mode == result["mode"]
+    assert response.dropped_layers == result["dropped_layers"]
+    assert response.collection_capped == result["collection_capped"]

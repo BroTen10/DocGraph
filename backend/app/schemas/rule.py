@@ -157,7 +157,14 @@ class ConflictItem(BaseModel):
 
 
 class ConflictDetectionResponse(BaseModel):
-    """冲突检测响应。"""
+    """冲突检测响应。
+
+    E2.7 / E2.5 §登记 ⑩：服务层（``run_conflict_detection``）本来就返回结构化完成度事实
+    （``mode`` / ``incomplete_reasons`` / ``truncated_layers`` / …），但 pydantic 默认忽略
+    多余键 ⇒ **API 侧读不到**。这里补齐这些字段，**全部带默认值** ⇒ 老客户端零破坏
+    （响应体只增键，既有字段名与语义一字不改；``extra`` 语义仍是默认的 ignore）。
+    """
+
     total_conflicts: int = 0
     affected_rules: int = 0
     conflicts: list[ConflictItem] = Field(default_factory=list)
@@ -167,6 +174,29 @@ class ConflictDetectionResponse(BaseModel):
     detection_incomplete: bool = False
     cleared_rules: int = 0
     warnings: list[str] = Field(default_factory=list)
+    # ----- E2.7：结构化完成度事实（全部带默认值）-----
+    #: 候选生成路径：``off`` / ``shadow`` / ``live``。
+    mode: str = "off"
+    #: 结构化 incomplete 原因码（``dedup_bucket_overflow`` / ``dedup_pair_budget_exhausted`` …）。
+    incomplete_reasons: list[str] = Field(default_factory=list)
+    #: 因键槽位不足而**整层**没有参与建索引的结构层。
+    truncated_layers: list[str] = Field(default_factory=list)
+    #: 桶度超限的结构化记录（``key`` / ``degree`` / ``kept`` / ``dropped_layer``）。
+    bucket_overflow: list[dict] = Field(default_factory=list)
+    #: 次级键切分记录（``dropped_pairs`` > 0 即真的丢了候选对）。
+    bucket_split: list[dict] = Field(default_factory=list)
+    #: 候选**收集**阶段触顶（``dedup_collection_capped``）。
+    collection_capped: bool = False
+    #: 每条规则"有键但没装下"的层 → 规则数。
+    dropped_layers: dict[str, int] = Field(default_factory=dict)
+    #: 结构索引生成的候选对数（预算封顶**之后**）。
+    pairs_total: int = 0
+    #: 没有被裁决的候选对数（0 才是"看完了"）。
+    pairs_unadjudicated: int = 0
+    #: 由确定性层直接判定的冲突数（不花 LLM 的那部分）。
+    deterministic_conflicts: int = 0
+    #: shadow 档的观测载荷（新路径候选对；``off`` / ``live`` 档为空）。
+    shadow_pairs: list[dict] = Field(default_factory=list)
 
 
 class RuleImportRunError(BaseModel):

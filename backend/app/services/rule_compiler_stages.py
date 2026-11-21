@@ -71,6 +71,10 @@ COMPILER_STAGES: tuple[str, ...] = (
     "finding",
 )
 
+#: ① parser 阶段名（E2.7 / Q11-③：``RUN_STATS_KEYS`` 的 ``source_blocks`` /
+#: ``source_blocks_covered`` 两个覆盖计数**只**从该阶段 payload 读取，避免整字典覆盖后恒为 0）。
+PARSER_STAGE: Final[str] = "parser"
+
 #: 语义去重阶段名（发布门 / 测试 / 服务层共用这一常量）。
 SEMANTIC_DEDUP_STAGE: Final[str] = "semantic_dedup"
 
@@ -2145,6 +2149,7 @@ __all__ = [
     "GROUP_THRESHOLD_CODE",
     "COMPILER_PROMPT_KEYS",
     "COMPILER_SOURCE_REF_KEYS",
+    "PARSER_STAGE",
     "SEMANTIC_DEDUP_STAGE",
     "MAX_DEDUP_PAGES",
     "DEDUP_VERDICTS",
