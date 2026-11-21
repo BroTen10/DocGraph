@@ -488,6 +488,64 @@ KNOBS: dict[str, dict] = {
         "max": 40,
         "step": 1,
     },
+    # ===== Task E2.6：本体自动解析（四个 KNOB **参与编译配置哈希**，改动即换幂等键）=====
+    "ontology.auto_match_threshold": {
+        "label": "本体自动匹配阈值",
+        "group": "规则编译",
+        "description": (
+            "召回得分 ≥ 该值、依据非 partial（或别名短路）、与第二名差距达标、目标为 active "
+            "且无冲突时，才把观察到的叫法**自动**映射到既有概念并沉淀别名（写入既有注册表）。"
+            "低于该值的歧义带交 LLM 裁决，判不了一律生成阻塞 Finding，绝不自作主张。"
+            "改该值会改变编译配置哈希，因此不会命中旧阈值解析出的缓存运行。"
+        ),
+        "kind": "number",
+        "default": 0.86,
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+    },
+    "ontology.recall_floor": {
+        "label": "本体召回下限",
+        "group": "规则编译",
+        "description": (
+            "低于该得分的候选概念不进入候选清单（视为「不像」）。介于下限与自动匹配阈值之间"
+            "属**歧义带**：整批一次 LLM 调用裁决；零歧义时零 LLM 调用。"
+            "改该值会改变编译配置哈希。"
+        ),
+        "kind": "number",
+        "default": 0.55,
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+    },
+    "ontology.recall_top_k": {
+        "label": "本体召回候选数上限",
+        "group": "规则编译",
+        "description": (
+            "每个观察项最多保留多少个候选概念（按得分降序、同分按规范名稳定排序）。"
+            "候选清单进 stage 载荷与 Finding 影响域，供人工/LLM 看「为什么不是别的」。"
+            "改该值会改变编译配置哈希。"
+        ),
+        "kind": "number",
+        "default": 5,
+        "min": 1,
+        "max": 20,
+        "step": 1,
+    },
+    "ontology.promote_after_observations": {
+        "label": "本体 provisional 晋升观测数",
+        "group": "规则编译",
+        "description": (
+            "新概念先记 provisional（不阻塞编译）；同一 ref 被观察到该次数，且来自至少两个"
+            "独立来源后晋升为 active。高风险执行前仍由发布门按 provisional 状态拦截（E2.7 接线）。"
+            "改该值会改变编译配置哈希。"
+        ),
+        "kind": "number",
+        "default": 3,
+        "min": 1,
+        "max": 100,
+        "step": 1,
+    },
     # ===== Task E0.3：实验特性（十个四态开关 + 横切配置 + 规则集名单） =====
     **MODE_KNOBS,
     **PIPELINE_KNOBS,

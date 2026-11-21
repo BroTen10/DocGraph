@@ -54,6 +54,7 @@ from .routers import (
     settings as settings_router,
     tenant_audit,
     tenant_members,
+    ontology_candidates,
 )
 from .version import app_version, collect_build_info
 
@@ -264,6 +265,7 @@ app.include_router(ocr.router)
 app.include_router(rule_parse_skills.router)
 app.include_router(doc_types.router)
 app.include_router(check_intents.router)
+app.include_router(ontology_candidates.router)
 app.include_router(settings_router.router)
 
 

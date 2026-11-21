@@ -67,11 +67,17 @@ COMPILER_STAGES: tuple[str, ...] = (
     "validator",
     "self_repair",
     "semantic_dedup",
+    "ontology_resolution",
     "finding",
 )
 
 #: 语义去重阶段名（发布门 / 测试 / 服务层共用这一常量）。
 SEMANTIC_DEDUP_STAGE: Final[str] = "semantic_dedup"
+
+#: 本体解析阶段名（E2.6，Q9：在 ``semantic_dedup`` **之后**、``finding`` 之前）。
+#: 结论是批级 + 逐 ref（与逐对语义不同源）；发布门要按 ``(run, stage)`` 机械查询；
+#: 需要自己的 attempt 语义。**零 refs 也必须写 ``skipped`` 行**（阶段可观测不缺环）。
+ONTOLOGY_STAGE: Final[str] = "ontology_resolution"
 
 #: 阶段行状态（单次写入即终态，R2）。
 STAGE_STATUSES: tuple[str, ...] = ("ok", "degraded", "failed", "skipped")
@@ -114,12 +120,36 @@ REPAIR_MAX_ROUNDS_KNOB = "rules.compiler_repair_max_rounds"
 #: E2.5：候选对预算与单批裁决对数（语义去重的两条**显式**超限边界）。
 DEDUP_MAX_CANDIDATE_PAIRS_KNOB = "rules.dedup_max_candidate_pairs"
 DEDUP_PAIRS_PER_CALL_KNOB = "rules.dedup_pairs_per_call"
+#: E2.6：本体解析的**四个 KNOB**（全部参与编译配置哈希 ⇒ 改阈值/预算换幂等键）。
+#: 权重 / 边际 / 上限刻意留常量（R5：有评测数据后再考虑迁 KNOB）。
+ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB = "ontology.auto_match_threshold"
+ONTOLOGY_RECALL_FLOOR_KNOB = "ontology.recall_floor"
+ONTOLOGY_RECALL_TOP_K_KNOB = "ontology.recall_top_k"
+ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB = "ontology.promote_after_observations"
 COMPILER_SETTING_KEYS: tuple[str, ...] = (
     MIN_CONFIDENCE_KNOB,
     REPAIR_MAX_ROUNDS_KNOB,
     DEDUP_MAX_CANDIDATE_PAIRS_KNOB,
     DEDUP_PAIRS_PER_CALL_KNOB,
+    ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB,
+    ONTOLOGY_RECALL_FLOOR_KNOB,
+    ONTOLOGY_RECALL_TOP_K_KNOB,
+    ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB,
 )
+
+#: 本体解析 KNOB 的默认值与边界（真源默认值；越界一律夹到区间内，fail-closed）。
+DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD = 0.86
+ONTOLOGY_AUTO_MATCH_THRESHOLD_MIN = 0.0
+ONTOLOGY_AUTO_MATCH_THRESHOLD_MAX = 1.0
+DEFAULT_ONTOLOGY_RECALL_FLOOR = 0.55
+ONTOLOGY_RECALL_FLOOR_MIN = 0.0
+ONTOLOGY_RECALL_FLOOR_MAX = 1.0
+DEFAULT_ONTOLOGY_RECALL_TOP_K = 5
+ONTOLOGY_RECALL_TOP_K_MIN = 1
+ONTOLOGY_RECALL_TOP_K_MAX = 20
+DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS = 3
+ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_MIN = 1
+ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_MAX = 100
 
 #: 语义去重的**页数硬上限**（安全阀）：超出部分的候选对一律 undecided + incomplete
 #: （``dedup_page_budget_exhausted``）——绝不静默丢弃。页数 ≈ 候选对 / 单批对数，
@@ -137,16 +167,17 @@ DEDUP_PAIRS_PER_CALL_MAX = 40
 #: 编译流水线版本（进 run.pipeline_version 与配置哈希）。
 COMPILER_PIPELINE_VERSION = "compiler-v2"
 
-#: v3（E2.5）：语义去重阶段新增两个 KNOB（候选对预算 / 单批对数）与两把提示词模板，
-#: 二者都是配置哈希的输入 ⇒ 必须与哈希载荷改动**同批**升版，否则"同一材料同一配置"
-#: 会命中用旧预算编译出的 run（预算不同、结论不可对账）。
+#: v4（E2.6）：新增 ``ontology_resolution`` 阶段 —— 四个本体 KNOB（自动匹配阈值 /
+#: 召回下限 / 召回 top_k / provisional 晋升观测数）与两把本体提示词模板都是配置哈希的
+#: 输入 ⇒ 必须与哈希载荷改动**同批**升版，否则"同一材料同一配置"会命中用旧阈值解析出的
+#: run（阈值不同、本体结论不可对账）。
 #:
-#: 幂等键 / 编译配置哈希的算法版本（算法一变就升版）。
+#: v3（E2.5）：语义去重阶段新增两个 KNOB（候选对预算 / 单批对数）与两把提示词模板。
 #: v2（E2.4）：validator 阶段新增声明式字段校验，校验计划摘要进配置哈希——
 #: 同一材料在同一 Skill 快照下必须命中同一 run，Skill 校验声明一变就必须换幂等键。
 #: **升版契约**：``rule_validation_engine.PLAN_DIGEST_VERSION`` 与它必须**同批**升版
 #: （plan digest 是配置哈希的输入，两者算法同时变才谈得上"键的含义可对账"）。
-COMPILER_IDEMPOTENCY_VERSION = 3
+COMPILER_IDEMPOTENCY_VERSION = 4
 
 #: 幂等键载荷的域分隔标识（Q4：与 E1.3 影子键**不碰撞**）。
 COMPILER_IDEMPOTENCY_DOMAIN = "rule_compiler_v2"
@@ -258,7 +289,7 @@ CANDIDATE_OMITTED_CODE = "candidate_omitted_by_splitter"
 GROUP_SINGLE_MEMBER_CODE = "group_single_member"
 GROUP_THRESHOLD_CODE = "group_threshold_exceeds_members"
 
-#: 十个提示词 key（顺序固定，便于快照与配置哈希；E2.5 追加两把语义去重模板）。
+#: 十二个提示词 key（顺序固定，便于快照与配置哈希；E2.5 追加语义去重、E2.6 追加本体解析）。
 COMPILER_PROMPT_KEYS: tuple[str, ...] = (
     "rule_compiler.parser.system",
     "rule_compiler.parser.user",
@@ -270,6 +301,9 @@ COMPILER_PROMPT_KEYS: tuple[str, ...] = (
     "rule_compiler.repair.user",
     "rule_compiler.dedup.system",
     "rule_compiler.dedup.user",
+    # E2.6：本体歧义带裁决（四值闭集；零歧义 ⇒ 零 LLM 调用）
+    "rule_compiler.ontology.system",
+    "rule_compiler.ontology.user",
 )
 
 #: ``source_refs`` 进 AST 的键顺序（硬契约；``source_key`` 永不入内）。
@@ -1849,8 +1883,21 @@ def _clamp_int(value: Any, *, default: int, low: int, high: int) -> int:
     return max(low, min(high, number))
 
 
+def _clamp_float(value: Any, *, default: float, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = default
+    if number != number:  # NaN 一律回落默认值（绝不把 NaN 写进配置哈希）
+        number = default
+    return max(low, min(high, number))
+
+
 def normalize_settings(values: Mapping[str, Any] | None) -> dict[str, Any]:
-    """把设置读值归一为"只含四个 KNOB"的映射（缺失回落默认值，绝不带自由文本）。"""
+    """把设置读值归一为"只含 :data:`COMPILER_SETTING_KEYS` 各 KNOB"的映射。
+
+    缺失回落默认值、越界夹回区间；**绝不带自由文本**（提示词正文由模板快照单独哈希）。
+    """
 
     raw = values if isinstance(values, Mapping) else {}
     min_confidence = raw.get(MIN_CONFIDENCE_KNOB, DEFAULT_MIN_CONFIDENCE)
@@ -1880,7 +1927,53 @@ def normalize_settings(values: Mapping[str, Any] | None) -> dict[str, Any]:
             low=DEDUP_PAIRS_PER_CALL_MIN,
             high=DEDUP_PAIRS_PER_CALL_MAX,
         ),
+        ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB: _clamp_float(
+            raw.get(
+                ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB,
+                DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD,
+            ),
+            default=DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD,
+            low=ONTOLOGY_AUTO_MATCH_THRESHOLD_MIN,
+            high=ONTOLOGY_AUTO_MATCH_THRESHOLD_MAX,
+        ),
+        ONTOLOGY_RECALL_FLOOR_KNOB: _clamp_float(
+            raw.get(ONTOLOGY_RECALL_FLOOR_KNOB, DEFAULT_ONTOLOGY_RECALL_FLOOR),
+            default=DEFAULT_ONTOLOGY_RECALL_FLOOR,
+            low=ONTOLOGY_RECALL_FLOOR_MIN,
+            high=ONTOLOGY_RECALL_FLOOR_MAX,
+        ),
+        ONTOLOGY_RECALL_TOP_K_KNOB: _clamp_int(
+            raw.get(ONTOLOGY_RECALL_TOP_K_KNOB, DEFAULT_ONTOLOGY_RECALL_TOP_K),
+            default=DEFAULT_ONTOLOGY_RECALL_TOP_K,
+            low=ONTOLOGY_RECALL_TOP_K_MIN,
+            high=ONTOLOGY_RECALL_TOP_K_MAX,
+        ),
+        ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB: _clamp_int(
+            raw.get(
+                ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB,
+                DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS,
+            ),
+            default=DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS,
+            low=ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_MIN,
+            high=ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_MAX,
+        ),
     }
+
+
+def ontology_auto_match_threshold_from(settings: Mapping[str, Any] | None) -> float:
+    return float(normalize_settings(settings)[ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB])
+
+
+def ontology_recall_floor_from(settings: Mapping[str, Any] | None) -> float:
+    return float(normalize_settings(settings)[ONTOLOGY_RECALL_FLOOR_KNOB])
+
+
+def ontology_recall_top_k_from(settings: Mapping[str, Any] | None) -> int:
+    return int(normalize_settings(settings)[ONTOLOGY_RECALL_TOP_K_KNOB])
+
+
+def ontology_promote_after_from(settings: Mapping[str, Any] | None) -> int:
+    return int(normalize_settings(settings)[ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB])
 
 
 def dedup_max_candidate_pairs_from(settings: Mapping[str, Any] | None) -> int:
@@ -1995,6 +2088,7 @@ __all__ = [
     "AST_SCHEMA_VERSION",
     "COMPILER_TASK_ID",
     "COMPILER_STAGES",
+    "ONTOLOGY_STAGE",
     "STAGE_STATUSES",
     "CRITIC_DIMENSIONS",
     "CRITIC_VERDICTS",
@@ -2007,6 +2101,15 @@ __all__ = [
     "MIN_CONFIDENCE_KNOB",
     "REPAIR_MAX_ROUNDS_KNOB",
     "COMPILER_SETTING_KEYS",
+    "DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD",
+    "DEFAULT_ONTOLOGY_RECALL_FLOOR",
+    "DEFAULT_ONTOLOGY_RECALL_TOP_K",
+    "DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS",
+    "ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB",
+    "ONTOLOGY_RECALL_FLOOR_KNOB",
+    "ONTOLOGY_RECALL_TOP_K_KNOB",
+    "ONTOLOGY_RECALL_TOP_K_MAX",
+    "ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB",
     "COMPILER_PIPELINE_VERSION",
     "COMPILER_IDEMPOTENCY_VERSION",
     "COMPILER_IDEMPOTENCY_DOMAIN",
@@ -2105,6 +2208,10 @@ __all__ = [
     "compute_compiler_idempotency_key",
     "normalize_settings",
     "min_confidence_from",
+    "ontology_auto_match_threshold_from",
+    "ontology_recall_floor_from",
+    "ontology_recall_top_k_from",
+    "ontology_promote_after_from",
     "repair_max_rounds_from",
     "stage_status",
     "source_refs_from_clause_refs",

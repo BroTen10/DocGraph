@@ -1889,7 +1889,8 @@ def test_i_off_mode_keeps_zero_field_validation(world: Any) -> None:  # noqa: F8
 
 def test_i_config_hash_and_idempotency_follow_the_plan_digest(world: Any) -> None:  # noqa: F811
     # E2.5：新增两个去重 KNOB + 两把提示词模板进配置哈希 ⇒ 算法版本 2 → 3
-    assert stages.COMPILER_IDEMPOTENCY_VERSION == 3
+    # E2.6：新增 ontology_resolution 阶段 + 四个本体 KNOB ⇒ v3 → v4
+    assert stages.COMPILER_IDEMPOTENCY_VERSION == 4
     plan_a = rcw.rc.build_validation_plan([entry("alpha", check("present", path="$.alpha"))])
     plan_b = rcw.rc.build_validation_plan([entry("beta", check("present", path="$.beta"))])
     base = {

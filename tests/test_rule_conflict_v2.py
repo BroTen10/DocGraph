@@ -831,7 +831,8 @@ def test_pair_findings_are_tenant_scoped(world: World) -> None:
 
 
 def test_idempotency_version_and_knobs_enter_config_hash() -> None:
-    assert stages.COMPILER_IDEMPOTENCY_VERSION == 3
+    # E2.6：新增 ontology_resolution 阶段 + 四个本体 KNOB ⇒ v3 → v4
+    assert stages.COMPILER_IDEMPOTENCY_VERSION == 4
     base = {
         "pipeline_version": stages.COMPILER_PIPELINE_VERSION,
         "model_snapshot": {"client": "FakeLLM", "model": "m"},
@@ -869,7 +870,7 @@ def test_dedup_prompt_keys_are_registered_everywhere() -> None:
         assert key in PROMPT_TEMPLATES and key in PROMPT_META
     snapshot = CompilerPrompts.resolve().snapshot()
     assert set(snapshot["templates"]) == set(stages.COMPILER_PROMPT_KEYS)
-    assert len(stages.COMPILER_PROMPT_KEYS) == 10
+    assert len(stages.COMPILER_PROMPT_KEYS) == 12
     # 提示词正文不入快照
     body = CompilerPrompts.resolve().dedup_system
     assert body[:20] not in str(snapshot)

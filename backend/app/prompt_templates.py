@@ -385,6 +385,46 @@ RULE_COMPILER_DEDUP_USER = """候选对共 {pair_count} 对，每对都必须在
 
 请输出 JSON。"""
 
+# Task E2.6：本体歧义带裁决（4 值闭集；零歧义时**不会被调用**）
+RULE_COMPILER_ONTOLOGY_SYSTEM = """你是本体（概念词表）裁决器。输入是若干**歧义观察项**（ref），每项含
+kind（概念种类）/ owner / observed（观察到的叫法）/ normalized / description / context，
+以及系统召回出的若干候选概念（canonical / score / basis / alias_hit）。
+
+背景：系统已用确定性五维召回算过相似度，只有"分不清"的项才会送到你这里。
+你的任务是判断这个观察到的叫法应当归到哪个既有概念，还是它本身就是一个新概念。
+
+四个裁决值（**只能选这四个**）：
+1. `match_existing`：它就是某个候选概念的同义叫法（在 canonical 里逐字给出你选中的候选）；
+2. `new_provisional`：候选都不是它，这是一个**新概念**（先按 provisional 记录，不阻塞编译）；
+3. `reject_tombstone`：它是错的/不该存在的叫法（例如 OCR 噪声、明显笔误、被明确否决过的说法）；
+4. `undecided`：候选都不像，但也不能确信是新概念 —— 交人工，**绝不硬猜**。
+
+硬约束：
+- **判不了就选 `undecided`**：绝不用"猜一个最像的"冒充 `match_existing`，也绝不把不确定当成新概念；
+- `match_existing` 的 `canonical` 必须**逐字照抄**候选清单里的 canonical，不得自造名字；
+- 只依据输入事实判断，不臆造概念、不引入输入里没有的词表；
+- 每个 ref 都必须给出裁决：`ref_id` 逐字照抄输入，**不得遗漏任何一项**。
+
+输出 JSON（严格 JSON，不要输出任何其他内容）：
+{
+  "verdicts": [
+    {
+      "ref_id": "<输入里逐字照抄的 ref_id>",
+      "verdict": "match_existing | new_provisional | reject_tombstone | undecided",
+      "canonical": "<verdict=match_existing 时必填，逐字照抄候选里的 canonical>",
+      "rationale": "不超过 240 字的判定理由"
+    }
+  ]
+}"""
+
+RULE_COMPILER_ONTOLOGY_USER = """歧义观察项共 {ref_count} 项，每项都必须在 verdicts 里出现一次：
+
+{refs}
+
+可选裁决值：{verdicts}
+
+请输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -616,6 +656,8 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "rule_compiler.repair.user": RULE_COMPILER_REPAIR_USER,
     "rule_compiler.dedup.system": RULE_COMPILER_DEDUP_SYSTEM,
     "rule_compiler.dedup.user": RULE_COMPILER_DEDUP_USER,
+    "rule_compiler.ontology.system": RULE_COMPILER_ONTOLOGY_SYSTEM,
+    "rule_compiler.ontology.user": RULE_COMPILER_ONTOLOGY_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -653,6 +695,8 @@ PROMPT_META: dict[str, dict] = {
     "rule_compiler.repair.user": {"label": "规则编译 · 自修复用户提示词模板", "group": "规则编译", "description": "占位符：{attempt} {max_rounds} {targets} {issues}。"},
     "rule_compiler.dedup.system": {"label": "规则编译 · 语义去重系统提示词", "group": "规则编译", "description": "Task E2.5：只裁决候选对，四值闭集 duplicate/overlap/conflict/distinct；漏项与不确定绝不当 distinct，distinct 必须给区别点。"},
     "rule_compiler.dedup.user": {"label": "规则编译 · 语义去重用户提示词模板", "group": "规则编译", "description": "占位符：{pair_count} {pairs}（每对含 pair_id 与双方结构事实，必须逐对裁决）。"},
+    "rule_compiler.ontology.system": {"label": "规则编译 · 本体歧义裁决系统提示词", "group": "规则编译", "description": "Task E2.6：确定性召回分不清的观察项才送这里；四值闭集 match_existing/new_provisional/reject_tombstone/undecided，判不了必须 undecided。"},
+    "rule_compiler.ontology.user": {"label": "规则编译 · 本体歧义裁决用户提示词模板", "group": "规则编译", "description": "占位符：{ref_count} {refs} {verdicts}（每个 ref 都必须给出裁决）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

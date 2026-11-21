@@ -958,9 +958,9 @@ def test_stages_and_prompts_modules_stay_pure() -> None:
         if module.startswith("app."):
             assert module.startswith("app.rule_ir"), module
     # 常量与词表自检
-    # E2.5 追加两把语义去重模板（dedup.system / dedup.user）⇒ 8 → 10
-    assert len(stages.COMPILER_PROMPT_KEYS) == 10
-    assert len(set(stages.COMPILER_PROMPT_KEYS)) == 10
+    # E2.6 追加两把本体歧义裁决模板（ontology.system / ontology.user）⇒ 10 → 12
+    assert len(stages.COMPILER_PROMPT_KEYS) == 12
+    assert len(set(stages.COMPILER_PROMPT_KEYS)) == 12
     assert set(stages.STAGE_STATUSES) == {"ok", "degraded", "failed", "skipped"}
     assert len(stages.CRITIC_DIMENSIONS) == 6
     assert "e21_" not in _PROMPTS_MODULE.read_text(encoding="utf-8")

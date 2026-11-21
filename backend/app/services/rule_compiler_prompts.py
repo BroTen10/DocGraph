@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """Task E2.3 / C2（E2.5 加厚）：编译阶段的**提示词装配**（不读设置、不落库、不调模型）。
 
-十个模板键（租户可覆盖，默认值来自 :mod:`app.prompt_templates`）::
+十二个模板键（租户可覆盖，默认值来自 :mod:`app.prompt_templates`）::
 
     rule_compiler.parser.{system,user}
     rule_compiler.splitter.{system,user}
     rule_compiler.critic.{system,user}
     rule_compiler.repair.{system,user}
     rule_compiler.dedup.{system,user}      # E2.5 语义去重（成对裁决）
+    rule_compiler.ontology.{system,user}   # E2.6 本体歧义带裁决（四值闭集）
 
 三条约束：
 
@@ -34,6 +35,7 @@ from .rule_compiler_stages import (
     CRITIC_DIMENSIONS,
     CRITIC_VERDICTS,
 )
+from .ontology_resolver import ONTOLOGY_VERDICTS
 
 #: 十个模板键（顺序固定；真源在 ``rule_compiler_stages``）。
 PARSER_SYSTEM_KEY, PARSER_USER_KEY, SPLITTER_SYSTEM_KEY, SPLITTER_USER_KEY = (
@@ -49,6 +51,7 @@ CRITIC_SYSTEM_KEY, CRITIC_USER_KEY, REPAIR_SYSTEM_KEY, REPAIR_USER_KEY = (
     COMPILER_PROMPT_KEYS[7],
 )
 DEDUP_SYSTEM_KEY, DEDUP_USER_KEY = COMPILER_PROMPT_KEYS[8], COMPILER_PROMPT_KEYS[9]
+ONTOLOGY_SYSTEM_KEY, ONTOLOGY_USER_KEY = COMPILER_PROMPT_KEYS[10], COMPILER_PROMPT_KEYS[11]
 
 #: 注入提示词的算子清单（数据驱动：新增算子只改 ``rule_ir``）。
 OPERATOR_HINTS: str = ", ".join(OPERATORS)
@@ -56,6 +59,9 @@ OPERATOR_HINTS: str = ", ".join(OPERATORS)
 #: 注入提示词的 critic 维度 / 判定（数据驱动）。
 DIMENSION_HINTS: str = ", ".join(CRITIC_DIMENSIONS)
 VERDICT_HINTS: str = ", ".join(CRITIC_VERDICTS)
+
+#: 注入提示词的本体裁决闭集（数据驱动：新增取值只改 ``ontology_resolver``）。
+ONTOLOGY_VERDICT_HINTS: str = ", ".join(ONTOLOGY_VERDICTS)
 
 #: 单条候选渲染进提示词时的 AST 截断长度（防超长提示词；只影响展示，不影响落库）。
 MAX_RENDER_CHARS = 4000
@@ -95,6 +101,8 @@ class CompilerPrompts:
     repair_user: str = get_prompt_default(REPAIR_USER_KEY)
     dedup_system: str = get_prompt_default(DEDUP_SYSTEM_KEY)
     dedup_user: str = get_prompt_default(DEDUP_USER_KEY)
+    ontology_system: str = get_prompt_default(ONTOLOGY_SYSTEM_KEY)
+    ontology_user: str = get_prompt_default(ONTOLOGY_USER_KEY)
 
     @classmethod
     def resolve(cls, overrides: Mapping[str, str] | None = None) -> "CompilerPrompts":
@@ -115,6 +123,8 @@ class CompilerPrompts:
             repair_user=values[REPAIR_USER_KEY],
             dedup_system=values[DEDUP_SYSTEM_KEY],
             dedup_user=values[DEDUP_USER_KEY],
+            ontology_system=values[ONTOLOGY_SYSTEM_KEY],
+            ontology_user=values[ONTOLOGY_USER_KEY],
         )
 
     def body(self, key: str) -> str:
@@ -129,6 +139,8 @@ class CompilerPrompts:
             REPAIR_USER_KEY: self.repair_user,
             DEDUP_SYSTEM_KEY: self.dedup_system,
             DEDUP_USER_KEY: self.dedup_user,
+            ONTOLOGY_SYSTEM_KEY: self.ontology_system,
+            ONTOLOGY_USER_KEY: self.ontology_user,
         }[key]
 
     def snapshot(self) -> dict[str, Any]:
@@ -380,6 +392,66 @@ def render_repair_user(
     )
 
 
+def render_ontology_refs(entries: Sequence[Any]) -> str:
+    """歧义带逐 ref 渲染（只放结构化事实，不放提示词正文/思维链）。
+
+    ``entries`` 形如 ``(ref_id, ObservedRef, RecallOutcome)``——候选清单来自召回结果，
+    本函数只做排版，**不写任何业务字面量**。
+    """
+
+    lines: list[str] = []
+    for item in entries or ():
+        ref_id = str(getattr(item[0], "strip", lambda: item[0])() or "") if len(item) >= 1 else ""
+        observed = item[1] if len(item) >= 2 else None
+        outcome = item[2] if len(item) >= 3 else None
+        lines.append(f"[{ref_id}]")
+        lines.append(
+            "kind={kind} owner={owner} observed={observed} normalized={normalized}".format(
+                kind=_field(observed, "kind"),
+                owner=_field(observed, "owner_name"),
+                observed=_field(observed, "observed_name"),
+                normalized=_field(observed, "normalized"),
+            )
+        )
+        if _field(observed, "description"):
+            lines.append(f"description={_clamp(_field(observed, 'description'), limit=600)}")
+        if _field(observed, "context"):
+            lines.append(f"context={_clamp(_field(observed, 'context'), limit=300)}")
+        hits = list(getattr(outcome, "hits", ()) or ())
+        lines.append("candidates:")
+        for hit in hits:
+            lines.append(
+                "  - canonical={canonical} score={score} basis={basis} alias_hit={alias}".format(
+                    canonical=getattr(hit, "canonical", ""),
+                    score=round(float(getattr(hit, "score", 0.0)), 4),
+                    basis=getattr(hit, "basis", ""),
+                    alias=bool(getattr(hit, "alias_hit", False)),
+                )
+            )
+        if not hits:
+            lines.append("  - (none)")
+        lines.append("")
+    return _clamp("\n".join(lines).strip())
+
+
+def render_ontology_user(
+    prompts: CompilerPrompts,
+    *,
+    refs_text: str,
+    ref_count: int,
+) -> str:
+    """本体歧义带的用户提示词（``{refs}`` 由 :func:`render_ontology_refs` 有界渲染）。"""
+
+    return render_template(
+        prompts.ontology_user,
+        {
+            "refs": refs_text,
+            "ref_count": int(ref_count),
+            "verdicts": ONTOLOGY_VERDICT_HINTS,
+        },
+    )
+
+
 __all__ = [
     "PARSER_SYSTEM_KEY",
     "PARSER_USER_KEY",
@@ -391,6 +463,9 @@ __all__ = [
     "REPAIR_USER_KEY",
     "DEDUP_SYSTEM_KEY",
     "DEDUP_USER_KEY",
+    "ONTOLOGY_SYSTEM_KEY",
+    "ONTOLOGY_USER_KEY",
+    "ONTOLOGY_VERDICT_HINTS",
     "OPERATOR_HINTS",
     "DIMENSION_HINTS",
     "VERDICT_HINTS",
@@ -405,4 +480,6 @@ __all__ = [
     "render_critic_user",
     "render_repair_user",
     "render_dedup_user",
+    "render_ontology_refs",
+    "render_ontology_user",
 ]

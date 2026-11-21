@@ -84,11 +84,21 @@ from .rule_semantic_index import (
     build_index,
     plan_pages,
 )
+from . import ontology_resolver as onto
 from .rule_compiler_stages import (
     CANDIDATE_ESCALATION_REASONS,
     CANDIDATE_OMITTED_CODE,
     DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS,
+    DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD,
+    DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS,
+    DEFAULT_ONTOLOGY_RECALL_FLOOR,
+    DEFAULT_ONTOLOGY_RECALL_TOP_K,
     MAX_DEDUP_PAGES,
+    ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB,
+    ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB,
+    ONTOLOGY_RECALL_FLOOR_KNOB,
+    ONTOLOGY_RECALL_TOP_K_KNOB,
+    ONTOLOGY_STAGE,
     DEFAULT_DEDUP_PAIRS_PER_CALL,
     DEDUP_MAX_CANDIDATE_PAIRS_KNOB,
     DEDUP_PAIRS_PER_CALL_KNOB,
@@ -2418,6 +2428,9 @@ def run_compilation(capture: CompilerCapture, *, llm: Any = None) -> CompilerOut
     # ⑥ semantic_dedup：**成对**裁决，只跑一次，作用于自修复收敛后的**叶子候选**
     # （E2.3 的三阶段循环已结束 ⇒ 判的不是会被修掉的候选）
     _run_semantic_dedup_stage(capture, client)
+    # ⑦ ontology_resolution（E2.6，Q9）：批级 + 逐 ref 的本体结论，在语义去重之后、
+    # finding 之前；零 refs 也写 skipped 行（阶段可观测不缺环）
+    _run_ontology_resolution_stage(capture, client)
     return CompilerOutcome(state="resolving", run_id=capture.run_id, artifact_id=capture.artifact_id)
 
 
@@ -2718,6 +2731,264 @@ def _run_semantic_dedup_stage(capture: CompilerCapture, llm: Any) -> None:
                 duration_ms=int((time.monotonic() - started) * 1000),
             ),
         )
+
+
+# ============================================================================
+# C3-⑨c ⑦ ontology_resolution：批级 + 逐 ref 的本体结论（E2.6）
+# ============================================================================
+
+
+def _leaf_refs(capture: CompilerCapture) -> list[tuple[str, str]]:
+    """叶子候选 AST 里的 ``(object_type, field)`` 对（保序去重）。"""
+
+    out: list[tuple[str, str]] = []
+    for candidate_no in capture.current_nos:
+        draft = capture.draft_for(int(candidate_no))
+        if draft is None:
+            continue
+        for pair in onto.ast_object_refs(draft.canonical_ast):
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+def _ontology_observations(capture: CompilerCapture) -> list[Any]:
+    """叶子候选 → 逐 ref 观察项（同一 ref 每次 run 只算一次观察）。
+
+    - ``doc_type`` ref：``(object_type, '')``；``field`` ref：``(object_type, field)``；
+    - ``check_intent`` ref：AST ``intents[]``（E2.1 契约内字段，LLM 产出）；**绝不逐条
+      ``pending_review``**：能自动匹配就沉淀别名，匹配不上就 provisional/交裁决；
+    - 邻域 = 该 run 里同一 object_type 下共现的字段集合（E2.5 ``ontology_gap`` 由
+      调用方经 ``extra_neighborhood`` 并入，见 ``_run_ontology_resolution_stage``）；
+    - 上下文 = 候选来源标识；谱系 = ``compiler_ast``（数据驱动，无业务字面量）。
+    """
+
+    pairs = _leaf_refs(capture)
+    fields_by_owner: dict[str, set[str]] = {}
+    for object_type, field_name in pairs:
+        if field_name:
+            fields_by_owner.setdefault(object_type, set()).add(field_name)
+    contexts: dict[str, list[str]] = {}
+    statements: dict[str, list[str]] = {}
+    intent_statements: dict[str, list[str]] = {}
+    intent_sources: dict[str, list[str]] = {}
+    for candidate_no in capture.current_nos:
+        draft = capture.draft_for(int(candidate_no))
+        if draft is None:
+            continue
+        statement = str((draft.canonical_ast or {}).get("statement") or "")
+        for intent in (draft.canonical_ast or {}).get("intents") or ():
+            name = str(intent or "").strip()
+            if not name:
+                continue
+            intent_statements.setdefault(name, [])
+            if statement and statement not in intent_statements[name]:
+                intent_statements[name].append(statement)
+        sources = [
+            str(ref.get("source") or "")
+            for ref in (draft.source_refs or ())
+            if isinstance(ref, Mapping)
+        ]
+        for object_type, _field in onto.ast_object_refs(draft.canonical_ast):
+            contexts.setdefault(object_type, [])
+            for source in sources:
+                if source and source not in contexts[object_type]:
+                    contexts[object_type].append(source)
+            statements.setdefault(object_type, [])
+            if statement and statement not in statements[object_type]:
+                statements[object_type].append(statement)
+        for intent in (draft.canonical_ast or {}).get("intents") or ():
+            name = str(intent or "").strip()
+            if not name:
+                continue
+            intent_sources.setdefault(name, [])
+            for source in sources:
+                if source and source not in intent_sources[name]:
+                    intent_sources[name].append(source)
+
+    observations: list[Any] = []
+    seen: set[tuple[str, str, str]] = set()
+    source_kind = "compiler_ast"
+    for object_type, field_name in pairs:
+        for kind, owner, name in (
+            ("doc_type", "", object_type),
+            ("field", object_type, field_name),
+        ):
+            if not name:
+                continue
+            key = (kind, onto.fold_name(owner), onto.fold_name(name))
+            if key in seen:
+                continue
+            seen.add(key)
+            observations.append(
+                onto.ObservedRef(
+                    kind=kind,
+                    observed_name=name,
+                    owner_name=owner,
+                    description=" ".join(statements.get(object_type, ()))[:400],
+                    context=tuple(contexts.get(object_type, ())),
+                    neighborhood=tuple(sorted(fields_by_owner.get(object_type, ()))),
+                    pedigree=(source_kind,),
+                    source_kind=source_kind,
+                    source_ref=capture.run_ref,
+                    ref_id=f"r{len(observations) + 1}",
+                )
+            )
+    for intent in sorted(intent_statements):
+        key = ("check_intent", "", onto.fold_name(intent))
+        if key in seen:
+            continue
+        seen.add(key)
+        observations.append(
+            onto.ObservedRef(
+                kind="check_intent",
+                observed_name=intent,
+                description=" ".join(intent_statements[intent])[:400],
+                context=tuple(intent_sources.get(intent, ())),
+                pedigree=(source_kind,),
+                source_kind=source_kind,
+                source_ref=capture.run_ref,
+                ref_id=f"r{len(observations) + 1}",
+            )
+        )
+    return observations
+
+
+def _run_ontology_resolution_stage(capture: CompilerCapture, llm: Any) -> None:
+    """⑦ ontology_resolution：**绝不抛**；零 refs 也写 ``skipped`` 行。
+
+    ``live`` 写注册行与别名（唯一写入器）；``shadow`` 只写候选行与阶段载荷
+    （``payload.shadow_findings``），**零知识资产写入**（§1.3 硬约束）；
+    歧义带**单次** LLM 调用，失败/漏答一律 blocking。
+    """
+
+    started = time.monotonic()
+    observations = _ontology_observations(capture)
+    input_digest = digest_payload(
+        {"stage": ONTOLOGY_STAGE, "refs": len(observations)}
+    )
+    if not observations:
+        _write_stage(
+            capture,
+            StageRecord(
+                stage=ONTOLOGY_STAGE,
+                attempt=1,
+                status="skipped",
+                reason_code="ontology_no_refs",
+                input_digest=input_digest,
+                output_digest=digest_payload({"refs": 0}),
+                payload={
+                    "mode": capture.mode,
+                    "refs_total": 0,
+                    "auto_matched": 0,
+                    "provisional": 0,
+                    "escalated": 0,
+                    "tombstoned": 0,
+                    "llm_calls": 0,
+                    "incomplete": False,
+                    "incomplete_reasons": [],
+                    "usage_risk_refs": 0,
+                    "shadow": capture.mode != "live",
+                    "no_registry_writes": capture.mode != "live",
+                    "shadow_findings": [],
+                    "refs": [],
+                    "refs_truncated": False,
+                },
+                model_snapshot=capture.model_snapshot,
+                prompt_snapshot=capture.prompt_snapshot,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            ),
+        )
+        return
+
+    mode = "live" if capture.mode == "live" else "shadow"
+    outcome = None
+    session = None
+    try:
+        session = _compiler_session(capture.tenant_id)
+        # E2.5 ``ontology_gap`` 的**只读**消费：共现字段作邻域输入（绝不改其 Finding）
+        try:
+            gap_pairs = onto.ontology_gap_neighborhood(
+                session, tenant_id=capture.tenant_id, run_id=capture.run_id
+            )
+        except Exception:  # pragma: no cover - 读不到就按无缺口继续
+            logger.debug("读取 ontology_gap 邻域失败（按无邻域继续）", exc_info=True)
+            gap_pairs = ()
+        outcome = onto.resolve_observations(
+            session,
+            tenant_id=capture.tenant_id,
+            rule_set_id=capture.rule_set_id,
+            run_id=capture.run_id,
+            observations=observations,
+            mode=mode,
+            llm=llm,
+            prompts=capture.prompts,
+            knobs=capture.settings,
+            call_params=LLM_CALL_PARAMS,
+            extra_neighborhood=gap_pairs,
+        )
+        session.commit()
+    except Exception:
+        logger.warning(
+            "本体解析阶段失败（降级为 failed 阶段行）: run=%s", capture.run_id, exc_info=True
+        )
+        if session is not None:
+            try:
+                session.rollback()
+            except Exception:  # pragma: no cover
+                pass
+    finally:
+        _close(session)
+
+    if outcome is None:
+        _write_stage(
+            capture,
+            StageRecord(
+                stage=ONTOLOGY_STAGE,
+                attempt=1,
+                status="failed",
+                reason_code="ontology_resolution_failed",
+                input_digest=input_digest,
+                payload={"refs_total": len(observations), "mode": mode},
+                model_snapshot=capture.model_snapshot,
+                prompt_snapshot=capture.prompt_snapshot,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            ),
+        )
+        return
+
+    capture.llm_calls += int(outcome.llm_calls or 0)
+    if mode == "live" and outcome.findings:
+        capture.findings.extend(
+            FindingDraft(**dict(item)) for item in outcome.findings
+        )
+    payload = outcome.to_payload()
+    _write_stage(
+        capture,
+        StageRecord(
+            stage=ONTOLOGY_STAGE,
+            attempt=1,
+            status=stage_status(error_code=None, degraded=outcome.incomplete),
+            reason_code=(
+                outcome.incomplete_reasons[0] if outcome.incomplete_reasons else None
+            ),
+            input_digest=input_digest,
+            output_digest=digest_payload(
+                {
+                    "refs": outcome.refs_total,
+                    "auto_matched": outcome.auto_matched,
+                    "provisional": outcome.provisional,
+                    "escalated": outcome.escalated,
+                    "tombstoned": outcome.tombstoned,
+                }
+            ),
+            payload=payload,
+            model_snapshot=capture.model_snapshot,
+            prompt_snapshot=capture.prompt_snapshot,
+            llm_calls=int(outcome.llm_calls or 0),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        ),
+    )
 
 
 def _candidate_escalation_reason(capture: CompilerCapture, candidate_no: int, *, stop: str) -> str:
@@ -3143,6 +3414,13 @@ def _read_settings(session: Any, tenant_id: uuid.UUID) -> dict[str, Any]:
         (REPAIR_MAX_ROUNDS_KNOB, DEFAULT_REPAIR_MAX_ROUNDS),
         (DEDUP_MAX_CANDIDATE_PAIRS_KNOB, DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS),
         (DEDUP_PAIRS_PER_CALL_KNOB, DEFAULT_DEDUP_PAIRS_PER_CALL),
+        (ONTOLOGY_AUTO_MATCH_THRESHOLD_KNOB, DEFAULT_ONTOLOGY_AUTO_MATCH_THRESHOLD),
+        (ONTOLOGY_RECALL_FLOOR_KNOB, DEFAULT_ONTOLOGY_RECALL_FLOOR),
+        (ONTOLOGY_RECALL_TOP_K_KNOB, DEFAULT_ONTOLOGY_RECALL_TOP_K),
+        (
+            ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS_KNOB,
+            DEFAULT_ONTOLOGY_PROMOTE_AFTER_OBSERVATIONS,
+        ),
     ):
         try:
             values[key] = settings_service.get_setting(session, tenant_id, key, default)
