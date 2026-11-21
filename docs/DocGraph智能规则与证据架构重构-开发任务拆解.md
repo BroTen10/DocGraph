@@ -622,17 +622,53 @@ execution_hint: deterministic | semantic | hybrid
 
 **领域中立验证**：
 
-- [ ] subject 必须存在。
-- [ ] 单个原子规则只能有一个主 obligation。
-- [ ] compare 必须有可比较的两侧，禁止金额与签字等类型不相容比较。
-- [ ] condition/exception 不得丢失原文来源。
-- [ ] any/all/at_least 的组合必须由 RuleGroup 表达，不复制为多条无条件强制规则。
-- [ ] operator 属于通用 registry 或显式 semantic。
-- [ ] tolerance/currency/unit 类型合法。
-- [ ] evidence requirement 可映射到 subject/object/condition。
-- [ ] 所有字段保留 provenance。
+- [x] subject 必须存在。
+- [x] 单个原子规则只能有一个主 obligation。
+- [x] compare 必须有可比较的两侧，禁止金额与签字等类型不相容比较。
+- [x] condition/exception 不得丢失原文来源。
+- [x] any/all/at_least 的组合必须由 RuleGroup 表达，不复制为多条无条件强制规则。
+- [x] operator 属于通用 registry 或显式 semantic。
+- [x] tolerance/currency/unit 类型合法。
+- [x] evidence requirement 可映射到 subject/object/condition。
+- [x] 所有字段保留 provenance。
 
 **验收**：校验器不包含贸易、报销、客户、单据名称等业务字面量。
+
+> **完成记录（2026-11-21）**：commit `b91965f`。新增纯库 `backend/app/rule_ir/`（5 个文件，**只 import stdlib**）：
+> `schema.py`（27 个顶层键契约与词表）、`canonicalize.py`（规范化 + `structural_signature`）、
+> `operators.py`（**49 个算子** = 18 基元 + 30 聚合比较 + 1 语义；**13 个抽象值域**与相容矩阵；义务→算子白名单）、
+> `validators.py`（**68 个 error 码 + 8 个 warning 码**，`rule_id == 错误码` 可直接当 `Finding.reason_code`）。
+> 改 `services/rule_lifecycle_hash.py`：`canonical_json` 与 AST 白名单**搬定义**到 `rule_ir` 后**再导出同一对象**
+> （单一规范化实现；搬迁前后既有 AST 的 sha256 逐字节不变，旧实现对照 + 冻结指纹表双重锁定）。
+> 测试：`tests/rule_ir/test_schema.py`（25）+ `tests/rule_ir/test_validators.py`（37），两者都有**零 DB 独立脚本入口**；
+> 全量 `pytest tests -q` → 677 passed / 13 skipped（基线 615/13）。
+> **黄金集硬验收**：20 条 atomic rule 在 compiler 模式 **errors==0**，warning 码恰为
+> `{e21_warn_value_type_unknown, e21_warn_evidence_requirement_unmapped}`。
+> 独立 Reviewer 结论：**有条件通过**，阻塞项（`evidence_requirements=[]` 静默通过）与 3 项要求已修复并补用例。
+>
+> **对计划的修订与有意偏离**：
+> 1. **`predicate` 不作为并列键**：唯一键是 `operator`，`predicate` 只在 `canonicalize` 里作输入别名折叠、永不落库。
+> 2. **`evidence_requirements` 未映射 → warning（不是 error）**（计划第 8 条字面为"必须映射"）。
+>    黄金集有 15 处未映射，均为跨对象派生值（如 `invoice.issue_date` + `expense_form.submit_date` → 派生的时长字段）、
+>    "字面量选项 ↔ 布尔字段"、以及只出现在 condition 文本里的阈值字段——**确定性代码判不了归属**，属本体层（E2.6）职责。
+>    计划书第 8 条因此由"形状/重复为 error + 映射为 warning"承担。
+> 3. `quantifier=all` 视为**逐实例全称量词**，不强制 `group_id`（黄金集 `atomic.dg.net_weight_limit` 就是 `all` 且无 group）；
+>    `any|at_least` 必须有 group。`or` 允许 `at_least`。
+> 4. `subject.doc_type` 作为 `object_type` 的 legacy 别名保留（compiler 模式告警），待 legacy_v0 退场（E8.4）后收紧。
+> 5. `provenance` 标为**可选**（计划书"AST 最低字段"未把它列为必填）：可追溯性由**必填、非空、每条可定位**的 `source_refs` + `origin` 合法性承担；
+>    字段级 provenance 目前无载体，登记给 E3.1（证据计划需带 `need_id → source_ref` 绑定）。
+> 6. legacy 模式用**机械降级**（`e21_x → e21_warn_x`）而非逐条清单，**19 个硬契约码除外**（白名单/版本/subject/侧键/来源可定位/出处/元数据/执行路径/atomic_id）。
+>
+> **登记给后续 Task 的契约**：
+> - **E2.3**：① `validate_batch` 只接受同一 CompilationRun 的**完整批次**（无分页参数，分页会出假冲突）；
+>   ② 必须消费 `e21_warn_possible_split_group` 与 `e21_warn_batch_duplicate_structure`（确定性拆分检测对"operator 不同"的情形无效）；
+>   ③ **硬契约：compiler 只写 `source_refs[].source|block|text_sha256|artifact_id|run_id|chunk_index`，不得写 `source_key`**；
+>   ④ `mode` 一律显式传 `"compiler"`。
+> - **E2.5**：可直接复用 `structural_signature`（不含 statement/atomic_id/source_refs/provenance，已由黄金集 duplicate/conflict 对锁定）。
+> - **E2.7**：`legacy_uncompiled=True` 或 `mode=="legacy"` ⇒ `requires_recompile=True` 应作为**发布门**；
+>   RuleGroup 成员/逻辑一致性核对仍需 E2.7 自己做（`validate_batch` 只查同 `group_id` 不同 `group_kind` 的冲突）。
+> - **E3.1**：必须把 `e21_warn_evidence_requirement_unmapped` 落成 `evidence_plan_unresolved` Finding（第 8 条的登记义务）。
+> - `rule_lifecycle_hash.py` 对 5 个私有名的再导出保留到 E2.3 之后清理。
 
 ## Task E2.2：实现文档级 Clause Map 与来源覆盖门
 
