@@ -66,6 +66,7 @@ from .doc_normalizer import normalize_document_fields, normalize_party_name
 from .settings_service import get_setting
 from .suggestion_service import build_suggestion_llm
 from . import correction_ledger, result_meta
+from .refactor_metrics import capture_task_context
 from ..tenant_scope import tenant_get
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,9 @@ def start_review(
         or current_correlation_id()
         or new_correlation_id()
     )
+    # E0.3：线程启动前用请求会话取一次开关快照与流水线版本，与任务行同一次 commit
+    # 落库；线程内不再读设置，保证运行中不漂移（失败回退 {} + legacy-v1，不阻断创建）。
+    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "review")
     # 创建任务
     task = ReviewTask(
         tenant_id=tenant_id,
@@ -230,6 +234,8 @@ def start_review(
         start_time=datetime.now(),
         summary={},
         correlation_id=effective_correlation,
+        pipeline_version=pipeline_version,
+        feature_flags_snapshot=flags_snapshot,
     )
     db.add(task)
     db.commit()

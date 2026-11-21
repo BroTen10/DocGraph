@@ -105,12 +105,14 @@ def create_task(
     file_name: str,
     *,
     correlation_id: str | None = None,
-    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    pipeline_version: str | None = None,
     feature_flags_snapshot: dict | None = None,
 ) -> ImportProgress:
     """创建导入任务：捕获本次请求的相关 ID、流水线版本与开关快照。
 
     correlation_id 未显式给出时读当前上下文（HTTP 中间件已按请求绑定）。
+    pipeline_version 未显式给出时取 ``resolve_pipeline_version("import")``
+    （无 provider 时恒为 legacy-v1，与历史行为一致）。
     """
     now = datetime.now(timezone.utc).isoformat()
     task = ImportProgress(
@@ -122,7 +124,7 @@ def create_task(
         created_at=now,
         updated_at=now,
         correlation_id=current_correlation_id() if correlation_id is None else correlation_id,
-        pipeline_version=pipeline_version,
+        pipeline_version=pipeline_version or _resolve_pipeline_version(),
         feature_flags_snapshot=(
             _capture_feature_flags_snapshot(tenant_id)
             if feature_flags_snapshot is None
@@ -133,6 +135,17 @@ def create_task(
         _TASKS[task.task_id] = task
     _persist(task)
     return task
+
+
+def _resolve_pipeline_version() -> str:
+    """best-effort 解析当前流水线版本：失败回退 legacy-v1，绝不影响导入任务创建。"""
+    try:
+        from .refactor_metrics import resolve_pipeline_version
+
+        return resolve_pipeline_version("import")
+    except Exception:  # pragma: no cover - 版本解析不影响导入
+        logger.warning("解析流水线版本失败（不影响导入），回退默认版本", exc_info=True)
+        return DEFAULT_PIPELINE_VERSION
 
 
 def _capture_feature_flags_snapshot(tenant_id: uuid.UUID | str) -> dict:

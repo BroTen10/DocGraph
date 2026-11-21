@@ -38,6 +38,7 @@ from .ocr_service import (
     resolve_ocr_profile,
     resolve_field_template,
 )
+from .refactor_metrics import capture_task_context
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +189,9 @@ def start_ocr_for_doc(
 
     effective_correlation = _resolve_correlation(correlation_id)
     profile_data = _prepare_profile(db, tenant_id, doc.doc_type, profile)
+    # E0.3：线程启动前用请求会话取一次开关快照与流水线版本，与任务行同一次 commit
+    # 落库；线程内不再读设置（失败回退 {} + legacy-v1，不阻断创建）。
+    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "ocr")
     task = OcrTask(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -198,6 +202,8 @@ def start_ocr_for_doc(
         stage="准备中",
         applied_config=build_applied_config(profile, {doc.doc_type: profile_data}),
         correlation_id=effective_correlation,
+        pipeline_version=pipeline_version,
+        feature_flags_snapshot=flags_snapshot,
     )
     db.add(task)
     db.commit()
@@ -264,6 +270,8 @@ def start_ocr_for_contract(
         profiles_by_doc[str(d.id)] = profiles_by_type[d.doc_type]
 
     effective_correlation = _resolve_correlation(correlation_id)
+    # E0.3：线程启动前取一次开关快照与流水线版本（与任务行同一次 commit 落库）
+    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "ocr")
     task = OcrTask(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -273,6 +281,8 @@ def start_ocr_for_contract(
         stage="准备中",
         applied_config=build_applied_config(profile, profiles_by_type),
         correlation_id=effective_correlation,
+        pipeline_version=pipeline_version,
+        feature_flags_snapshot=flags_snapshot,
     )
     db.add(task)
     db.commit()

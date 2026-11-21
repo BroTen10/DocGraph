@@ -265,6 +265,29 @@ def register_feature_flags_provider(provider: Callable[..., Any] | None) -> None
         _feature_flag_providers.append(provider)
 
 
+def _flatten_flag_payload(payload: dict) -> dict | None:
+    """把开关快照归一为扁平 ``{key: mode}``，认不出来返回 None（按全 off 处理）。
+
+    兼容两种形态：
+
+    1. ``{"flags": {key: {"effective": "shadow"}}}``——E0.3 ``to_json()`` 的嵌套结构；
+    2. ``{key: "shadow"}``——旧 provider / 测试注入的扁平 dict（非字符串值忽略）。
+
+    两者都认不出来（含**嵌套/扁平空 dict**）一律返回 None：调用方按 ``defaults``
+    记录，不能让"空快照"在不同形态下打出不同的 source 标签。
+    """
+    nested = payload.get("flags")
+    if isinstance(nested, dict):
+        flat: dict[str, str] = {}
+        for key, entry in nested.items():
+            value = entry.get("effective") if isinstance(entry, dict) else entry
+            if isinstance(value, str):
+                flat[str(key)] = value
+        return flat or None
+    flat = {str(key): value for key, value in payload.items() if isinstance(value, str)}
+    return flat or None
+
+
 def capture_feature_flags_snapshot(db: Session | None, tenant_id: uuid.UUID | None) -> dict:
     """捕获任务启动时的开关快照（10 个 key + 来源 + 捕获时刻），永不抛异常。
 
@@ -302,7 +325,19 @@ def capture_feature_flags_snapshot(db: Session | None, tenant_id: uuid.UUID | No
                 source = "unavailable"
                 payload = None
 
-    if hasattr(payload, "to_json"):
+    # ★ E0.3：PipelineFlagsSnapshot 的快照是**嵌套**结构（flags[key].effective），
+    #   而 E0.1 的 provider 契约是扁平 {key: mode}。所以必须先试 effective_map()，
+    #   再试 to_json() 的嵌套结构，最后才按扁平 dict 处理——顺序颠倒会让快照
+    #   静默变成全 off（最危险的一种"看起来正常"）。
+    if hasattr(payload, "effective_map"):
+        try:
+            flat = payload.effective_map()
+            payload = flat if isinstance(flat, dict) else None
+        except Exception:
+            logger.warning("开关快照 effective_map 失败，按全 off 记录", exc_info=True)
+            source = "unavailable"
+            payload = None
+    elif hasattr(payload, "to_json"):
         try:
             payload = payload.to_json()
         except Exception:
@@ -311,10 +346,15 @@ def capture_feature_flags_snapshot(db: Session | None, tenant_id: uuid.UUID | No
             payload = None
 
     if isinstance(payload, dict):
-        for key in flags:
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip().lower() in _FLAG_MODES:
-                flags[key] = value.strip().lower()
+        flat = _flatten_flag_payload(payload)
+        if flat is None:
+            if source == "provider":
+                source = "defaults"
+        else:
+            for key in flags:
+                value = flat.get(key)
+                if isinstance(value, str) and value.strip().lower() in _FLAG_MODES:
+                    flags[key] = value.strip().lower()
     elif source == "provider":
         source = "defaults"
 
@@ -324,6 +364,36 @@ def capture_feature_flags_snapshot(db: Session | None, tenant_id: uuid.UUID | No
         "captured_at": _utc_iso(),
         "flags": flags,
     }
+
+
+def capture_task_context(
+    db: Session | None,
+    tenant_id: uuid.UUID | None,
+    stage: str,
+) -> tuple[dict, str]:
+    """任务创建时的统一启动上下文：``(开关快照, 流水线版本)``。
+
+    后台任务必须在**线程启动前**取一次快照，运行中不得再读设置（否则会出现
+    "跑一半换配置"的漂移）。本函数只做两件事，且**永不抛**：
+
+    - ``capture_feature_flags_snapshot``：E0.3 起由 settings_service 提供，
+      一次读取并返回嵌套快照（见该函数 docstring）；
+    - ``resolve_pipeline_version(stage)``：当前生效的流水线版本。
+
+    捕获失败一律回退 ``({}, "legacy-v1")`` 并只 warning：任务创建绝不能被
+    观测设施拖垮（与导入链路 ``rule_import_task._capture_feature_flags_snapshot`` 同一约定）。
+    """
+    try:
+        snapshot = capture_feature_flags_snapshot(db, tenant_id)
+    except Exception:  # pragma: no cover - 快照 provider 已内部兜底
+        logger.warning("捕获开关快照失败，回退空快照（不影响任务创建）", exc_info=True)
+        snapshot = {}
+    try:
+        version = resolve_pipeline_version(stage)
+    except Exception:  # pragma: no cover - 版本 provider 已内部兜底
+        logger.warning("解析流水线版本失败，回退默认版本", exc_info=True)
+        version = DEFAULT_PIPELINE_VERSION
+    return (snapshot if isinstance(snapshot, dict) else {}), version
 
 
 # ============ 写入 ============
@@ -849,6 +919,7 @@ __all__ = [
     "resolve_pipeline_version",
     "register_feature_flags_provider",
     "capture_feature_flags_snapshot",
+    "capture_task_context",
     "record_event",
     "record_event_safely",
     "record_import_summary",

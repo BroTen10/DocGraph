@@ -50,17 +50,30 @@ def update_settings(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("settings.update")),
 ) -> dict:
-    """批量更新；value 为 null 表示重置回默认。"""
+    """批量更新；value 为 null 表示重置回默认。
+
+    新增 kind（mode/list）走写入端闸门：被拒收的项不落库，随 ``rejected`` 返回
+    （旧客户端可以忽略该键，``settings`` 的语义不变）。
+    """
     if ctx.tenant is None:
         raise HTTPException(status_code=403, detail="租户上下文不存在")
     items = [{"key": it.key, "value": it.value} for it in payload.items]
+    result = settings_service.update_settings_with_report(
+        db,
+        ctx.tenant.id,
+        items,
+        actor_user_id=ctx.user.id,
+    )
     return {
-        "settings": settings_service.update_settings(
-            db,
-            ctx.tenant.id,
-            items,
-            actor_user_id=ctx.user.id,
-        )
+        "settings": result.settings,
+        "rejected": [
+            {
+                "key": item.key,
+                "reason": item.reason,
+                "value_preview": item.value_preview,
+            }
+            for item in result.rejected
+        ],
     }
 
 

@@ -81,6 +81,8 @@ def build_graph_async(
         rule_set_id=str(rule_set_id),
         operator=operator,
         auto_confirm_all=auto_confirm_all,
+        # E0.3：用请求会话在线程启动前取一次开关快照（图谱链路没有 DB 行，快照随状态留档）
+        db=db,
     )
     return AsyncBuildResponse(task_id=task_id, message="图谱构建已启动，请通过 task_id 轮询进度")
 

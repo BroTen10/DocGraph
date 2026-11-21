@@ -26,6 +26,7 @@ from ..observability import (
 )
 from ..tenant_scope import bind_tenant
 from . import graph_builder_service
+from .refactor_metrics import capture_task_context
 
 logger = logging.getLogger(__name__)
 
@@ -154,20 +155,31 @@ def start_async_build(
     auto_confirm_all: bool = False,
     *,
     correlation_id: str | None = None,
-    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    pipeline_version: str | None = None,
     feature_flags_snapshot: dict | None = None,
+    db: Session | None = None,
 ) -> str:
     """启动异步图谱构建，返回 task_id。
 
     在后台线程中执行 build_graph，通过状态对象追踪进度。
     rule_set_id 用于按规则集隔离规则与快照。
     correlation_id 未给出时读当前请求上下文；线程内显式重新绑定（裸线程不继承）。
+
+    E0.3：图谱链路没有 DB 行，启动上下文（开关快照 + 流水线版本）放进内存状态
+    供指标留档。未显式传入时在这里于**线程启动前**取一次（优先用调用方给的请求
+    会话 ``db``）；捕获失败回退 ``{}`` + ``legacy-v1``，绝不影响任务创建。
     """
     effective_correlation = (
         normalize_correlation_id(correlation_id)
         or current_correlation_id()
         or new_correlation_id()
     )
+    if feature_flags_snapshot is None or pipeline_version is None:
+        captured_snapshot, captured_version = capture_task_context(db, tenant_id, "graph")
+        if feature_flags_snapshot is None:
+            feature_flags_snapshot = captured_snapshot
+        if pipeline_version is None:
+            pipeline_version = captured_version
     task_id = str(uuid.uuid4())
     state = GraphBuildTaskState(
         task_id,
@@ -195,6 +207,8 @@ def start_async_build(
             operator,
             auto_confirm_all,
             effective_correlation,
+            pipeline_version,
+            dict(feature_flags_snapshot or {}),
         ),
         name=f"graph-build-{task_id}",
         daemon=True,
@@ -230,10 +244,23 @@ def _run_async_build(
     operator: str,
     auto_confirm_all: bool,
     correlation_id: str | None = None,
+    pipeline_version: str | None = None,
+    feature_flags_snapshot: dict | None = None,
 ) -> None:
-    """线程入口：绑定相关 ID 后执行图谱构建。"""
+    """线程入口：绑定相关 ID 后执行图谱构建。
+
+    E0.3：启动上下文作为参数传入，线程内不再读设置（运行中不漂移）。
+    """
     with correlation_context(correlation_id):
-        _process_async_build(task_id, tenant_id, rule_set_id, operator, auto_confirm_all)
+        _process_async_build(
+            task_id,
+            tenant_id,
+            rule_set_id,
+            operator,
+            auto_confirm_all,
+            pipeline_version=pipeline_version,
+            feature_flags_snapshot=feature_flags_snapshot,
+        )
 
 
 def _process_async_build(
@@ -242,12 +269,21 @@ def _process_async_build(
     rule_set_id: str,
     operator: str,
     auto_confirm_all: bool,
+    *,
+    pipeline_version: str | None = None,
+    feature_flags_snapshot: dict | None = None,
 ) -> None:
     """后台线程执行图谱构建。"""
     state = get_build_task(task_id, tenant_id)
     if state is None:
         logger.error("构建任务 %s 不存在", task_id)
         return
+
+    # 以线程入口传入的启动上下文为准（内存状态可能被其他路径改写）
+    if pipeline_version is not None:
+        state.pipeline_version = pipeline_version
+    if feature_flags_snapshot is not None:
+        state.feature_flags_snapshot = dict(feature_flags_snapshot)
 
     db: Session = SessionLocal()
     try:
