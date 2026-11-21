@@ -169,6 +169,63 @@ def test_projection_is_deterministic_and_sensitive() -> None:
     assert changed.fingerprint != first.fingerprint
 
 
+def test_projection_legacy_defaults_are_byte_identical() -> None:
+    """C1 回归（E1.4）：不传新参数 == 显式传 E1.3 的旧值，逐字节不变。"""
+
+    omitted = project_legacy_rule(_tier_a_view(), artifact_id=ARTIFACT_ID, run_id=RUN_ID)
+    explicit = project_legacy_rule(
+        _tier_a_view(),
+        artifact_id=ARTIFACT_ID,
+        run_id=RUN_ID,
+        atomic_id="legacy.1",
+        provenance_origin="legacy_shadow_import",
+    )
+
+    assert omitted == explicit
+    assert omitted.canonical_ast["atomic_id"] == "legacy.1"
+    assert omitted.canonical_ast["source_refs"][0]["run_id"] == str(RUN_ID)
+    assert omitted.canonical_ast["provenance"]["origin"] == "legacy_shadow_import"
+    assert omitted.canonical_ast["provenance"]["task"] == SHADOW_TASK_ID
+
+
+def test_projection_without_run_reference_keeps_fingerprint() -> None:
+    """C1 回归（E1.4）：``run_id=None`` 只影响 UNHASHED 键（无编译运行的存量回填）。"""
+
+    with_run = project_legacy_rule(_tier_a_view(), artifact_id=ARTIFACT_ID, run_id=RUN_ID)
+    without_run = project_legacy_rule(_tier_a_view(), artifact_id=ARTIFACT_ID, run_id=None)
+
+    assert without_run.canonical_ast["source_refs"][0]["run_id"] is None
+    assert without_run.canonical_ast["source_refs"][0]["artifact_id"] == str(ARTIFACT_ID)
+    # 出处不进哈希：同一份规则在"影子导入"与"存量回填"两条通道里指纹一致
+    assert without_run.fingerprint == with_run.fingerprint
+    assert hash_canonical_ast(without_run.canonical_ast) == without_run.fingerprint
+
+
+def test_projection_atomic_id_and_origin_are_unhashed() -> None:
+    """C1 回归（E1.4）：``atomic_id`` / ``provenance_origin`` 不改变指纹。"""
+
+    baseline = project_legacy_rule(_tier_a_view(), artifact_id=ARTIFACT_ID, run_id=None)
+    overridden = project_legacy_rule(
+        _tier_a_view(),
+        artifact_id=ARTIFACT_ID,
+        run_id=None,
+        atomic_id="legacy.rule.3f1c1c26-7d1b-5b1a-9e0e-2a37b0d1b7e4",
+        provenance_origin="legacy_backfill",
+    )
+
+    assert overridden.canonical_ast["atomic_id"] == (
+        "legacy.rule.3f1c1c26-7d1b-5b1a-9e0e-2a37b0d1b7e4"
+    )
+    assert overridden.canonical_ast["provenance"]["origin"] == "legacy_backfill"
+    assert overridden.fingerprint == baseline.fingerprint
+    # 空串 / 纯空白等同"未提供"，不得写出空的 atomic_id
+    blank = project_legacy_rule(
+        _tier_a_view(), artifact_id=ARTIFACT_ID, run_id=None, atomic_id="  ", provenance_origin=""
+    )
+    assert blank.canonical_ast["atomic_id"] == "legacy.1"
+    assert blank.canonical_ast["provenance"]["origin"] == "legacy_shadow_import"
+
+
 def test_tier_a_projection_shape() -> None:
     ast = project_legacy_rule(_tier_a_view(), artifact_id=ARTIFACT_ID, run_id=RUN_ID).canonical_ast
 

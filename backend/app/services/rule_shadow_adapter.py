@@ -775,9 +775,24 @@ def project_legacy_rule(
     view: LegacyRuleView,
     *,
     artifact_id: uuid.UUID | str,
-    run_id: uuid.UUID | str,
+    run_id: uuid.UUID | str | None = None,
+    atomic_id: str | None = None,
+    provenance_origin: str | None = None,
 ) -> LegacyRuleProjection:
     """把旧链路的规则视图投影成 V2 规范化 AST（**只写 AST 白名单内的顶层键**）。
+
+    ``run_id`` / ``atomic_id`` / ``provenance_origin`` 三个关键字参数是 E1.4
+    （存量规则回填）加入的**向后兼容**入口，默认值 == E1.3 的既有行为（逐字节不变）：
+
+    - ``run_id=None``：不引用任何 ``RuleCompilationRun``（E1.4 为存量回填，没有编译运行），
+      ``source_refs[0].run_id`` 落 ``None``（该键不参与哈希）；
+    - ``atomic_id=None``：沿用 ``f"legacy.{rule_index}"``；E1.4 传
+      ``f"legacy.rule.{rule.id}"`` 以便从修订反查 live 规则；
+    - ``provenance_origin=None``：沿用 ``"legacy_shadow_import"``；E1.4 传
+      ``"legacy_backfill"``。
+
+    三个参数都只影响 **UNHASHED** 键（``source_refs`` / ``atomic_id`` / ``provenance``），
+    因此 ``fingerprint`` 与调用方是否传它们无关。
 
     - ``schema_version`` 固定为 :data:`AST_SCHEMA_VERSION`；
     - ``statement`` = 规则原文（空则省略）；
@@ -864,11 +879,11 @@ def project_legacy_rule(
         ast["legacy_uncompiled"] = True
         legacy_reason = LEGACY_REASON_UNSTRUCTURED
 
-    ast["atomic_id"] = f"legacy.{int(view.rule_index)}"
+    ast["atomic_id"] = _text_of(atomic_id) or f"legacy.{int(view.rule_index)}"
     source_refs = [
         {
             "artifact_id": str(artifact_id),
-            "run_id": str(run_id),
+            "run_id": str(run_id) if run_id is not None else None,
             "source_key": _text_of(view.source_ref) or f"rule.{int(view.rule_index)}",
             "chunk_index": view.chunk_index,
             "text_sha256": view.chunk_text_sha256,
@@ -892,7 +907,7 @@ def project_legacy_rule(
         "confidence": view.confidence,
     }
     ast["provenance"] = {
-        "origin": "legacy_shadow_import",
+        "origin": _text_of(provenance_origin) or "legacy_shadow_import",
         "task": SHADOW_TASK_ID,
         "legacy": {
             "rule_index": int(view.rule_index),
