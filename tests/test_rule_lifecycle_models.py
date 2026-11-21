@@ -20,7 +20,9 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import (
+    CheckConstraint,
     ForeignKeyConstraint,
+    Index,
     UniqueConstraint,
     event,
     select,
@@ -31,6 +33,8 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from app.database import SessionLocal, engine
 from app.models import (
     CandidateRuleRevision,
+    RuleCompilationRun,
+    RuleCompilationStage,
     RuleFinding,
     RuleGroupRevision,
     RuleGroupRevisionItem,
@@ -87,6 +91,7 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse fixture 由 p
     make_resolution,
     make_revision,
     make_run,
+    make_stage,
     make_version,
     make_version_item,
     new_rule_set,
@@ -102,7 +107,7 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse fixture 由 p
 
 
 def test_lifecycle_models_are_tenant_owned(world: World) -> None:
-    assert len(RULE_LIFECYCLE_MODELS) == 11
+    assert len(RULE_LIFECYCLE_MODELS) == 12
     assert tuple(model.__tablename__ for model in RULE_LIFECYCLE_MODELS) == RULE_LIFECYCLE_TABLES
 
     for model in RULE_LIFECYCLE_MODELS:
@@ -145,6 +150,7 @@ def test_lifecycle_tables_have_tenant_unique_and_audit_columns(world: World) -> 
         "rule_revisions",
         "rule_group_revisions",
         "rule_group_revision_items",
+        "rule_compilation_stages",
     }
 
     for model in RULE_LIFECYCLE_MODELS:
@@ -991,7 +997,7 @@ def test_rule_set_delete_cascades_all_lifecycle_rows(world: World) -> None:
         db.commit()
         rule_set_id = rule_set.id
     assert set(row_ids) == set(RULE_LIFECYCLE_TABLES)
-    assert len(set(row_ids.values())) == 11
+    assert len(set(row_ids.values())) == 12
 
     # 邻居规则集（另一租户）不受影响
     with session_for(world.tenant_b) as db:
@@ -1021,3 +1027,239 @@ def test_rule_set_delete_cascades_all_lifecycle_rows(world: World) -> None:
             text("SELECT count(*) FROM rule_revisions WHERE id = :id"),
             {"id": neighbor_ids["rule_revisions"]},
         ).scalar_one() == 1
+
+
+# ============================================================================
+# E2.3 第 12 张表：rule_compilation_stages（阶段记录，追加型 / 永不 UPDATE）
+# ============================================================================
+
+
+def test_compilation_stages_table_structure(world: World) -> None:
+    """列 / 复合外键 / CHECK / 两个部分唯一索引（结构单一来源在 ORM）。"""
+
+    table = RuleCompilationStage.__table__
+    assert table.name == "rule_compilation_stages"
+    assert set(table.c.keys()) == {
+        "id",
+        "tenant_id",
+        "rule_set_id",
+        "run_id",
+        "candidate_id",
+        "stage",
+        "attempt",
+        "status",
+        "reason_code",
+        "input_digest",
+        "output_digest",
+        "payload",
+        "model_snapshot",
+        "prompt_snapshot",
+        "llm_calls",
+        "duration_ms",
+        "created_at",
+    }
+    assert "updated_at" not in table.c  # 追加型：单次写入即终态（Q1 / R2）
+
+    # 复合外键：rule_sets / run / candidate 全部 CASCADE + DEFERRED
+    fks = {
+        constraint.name: constraint
+        for constraint in table.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    }
+    for name, target in (
+        ("fk_rule_compilation_stages_rule_set_tenant", "rule_sets"),
+        ("fk_rule_compilation_stages_run_tenant", "rule_compilation_runs"),
+        ("fk_rule_compilation_stages_candidate_tenant", "candidate_rule_revisions"),
+    ):
+        constraint = fks[name]
+        assert constraint.ondelete == "CASCADE", name
+        assert constraint.deferrable is True, name
+        assert constraint.initially == "DEFERRED", name
+        assert target in next(iter(constraint.elements)).target_fullname, name
+
+    checks = {
+        constraint.name
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
+    }
+    assert checks == {
+        "ck_rule_compilation_stages_attempt",
+        "ck_rule_compilation_stages_llm_calls",
+        "ck_rule_compilation_stages_duration_ms",
+    }
+    # 不给 stage / status 加 CHECK：E2.4–E2.6 会继续新增阶段与状态
+    check_texts = " ".join(
+        str(constraint.sqltext)
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
+    )
+    assert "stage" not in check_texts
+    assert "status" not in check_texts
+
+    indexes = {index.name: index for index in table.indexes if isinstance(index, Index)}
+    assert {
+        "uq_rule_compilation_stages_batch",
+        "uq_rule_compilation_stages_candidate",
+        "ix_rule_compilation_stages_run_id",
+        "ix_rule_compilation_stages_stage",
+        "ix_rule_compilation_stages_reason_code",
+    } <= set(indexes)
+    batch = indexes["uq_rule_compilation_stages_batch"]
+    assert batch.unique is True
+    assert "candidate_id IS NULL" in str(batch.dialect_options["postgresql"]["where"])
+    candidate = indexes["uq_rule_compilation_stages_candidate"]
+    assert candidate.unique is True
+    assert "candidate_id IS NOT NULL" in str(
+        candidate.dialect_options["postgresql"]["where"]
+    )
+
+    # 列宽 / 可空性
+    assert table.c.stage.type.length == 32
+    assert table.c.status.type.length == 16
+    assert table.c.reason_code.type.length == 48
+    assert table.c.input_digest.type.length == 64
+    assert table.c.output_digest.nullable is True
+    assert table.c.candidate_id.nullable is True
+    assert table.c.payload.server_default is not None
+    assert table.c.attempt.server_default is not None
+
+
+def test_compilation_stage_partial_unique_indexes_enforced(world: World) -> None:
+    """阶段级幂等的 DB 兜底：批级与候选级各一条部分唯一索引。"""
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stages-unique")
+        run = make_run(db, rule_set)
+        first = make_candidate(db, rule_set, run, candidate_no=1)
+        second = make_candidate(db, rule_set, run, candidate_no=2)
+        make_stage(db, rule_set, run, stage="parser", attempt=1)
+        # ① 批级重复 (run, stage, attempt) + candidate_id IS NULL
+        db.add(
+            RuleCompilationStage(
+                tenant_id=world.tenant_a,
+                rule_set_id=rule_set.id,
+                run_id=run.id,
+                stage="parser",
+                attempt=1,
+                status="ok",
+                input_digest=digest("dup-batch"),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stages-unique-2")
+        run = make_run(db, rule_set)
+        first = make_candidate(db, rule_set, run, candidate_no=1)
+        second = make_candidate(db, rule_set, run, candidate_no=2)
+        make_stage(
+            db, rule_set, run, stage="validator", attempt=1, candidate_id=first.id
+        )
+        # ② 候选级重复 (run, stage, attempt, candidate_id)
+        db.add(
+            RuleCompilationStage(
+                tenant_id=world.tenant_a,
+                rule_set_id=rule_set.id,
+                run_id=run.id,
+                candidate_id=first.id,
+                stage="validator",
+                attempt=1,
+                status="ok",
+                input_digest=digest("dup-candidate"),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stages-unique-3")
+        run = make_run(db, rule_set)
+        first = make_candidate(db, rule_set, run, candidate_no=1)
+        second = make_candidate(db, rule_set, run, candidate_no=2)
+        make_stage(db, rule_set, run, stage="critic", attempt=1, candidate_id=first.id)
+        # 不同候选 + 不同 attempt + 批级行可以并存
+        make_stage(db, rule_set, run, stage="critic", attempt=1, candidate_id=second.id)
+        make_stage(db, rule_set, run, stage="critic", attempt=1)
+        make_stage(db, rule_set, run, stage="critic", attempt=2, candidate_id=first.id)
+        db.commit()
+        rows = db.execute(
+            select(RuleCompilationStage).where(RuleCompilationStage.run_id == run.id)
+        ).scalars().all()
+        assert len(rows) == 4
+
+
+def test_compilation_stage_orm_guard_rejects_update(world: World) -> None:
+    """阶段行永不 UPDATE（ORM 守卫给出可读错误）。"""
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stages-immutable")
+        run = make_run(db, rule_set)
+        stage = make_stage(db, rule_set, run, stage="validator", status="ok")
+        db.commit()
+        stage_id = stage.id
+
+    with session_for(world.tenant_a) as db:
+        row = db.get(RuleCompilationStage, stage_id)
+        row.reason_code = "late_write"
+        with pytest.raises(guards.ImmutableLifecycleError):
+            db.flush()
+        db.rollback()
+
+    with session_for(world.tenant_a) as db:
+        row = db.get(RuleCompilationStage, stage_id)
+        assert row is not None and row.reason_code is None
+
+
+def test_compilation_stage_rejects_chain_of_thought_payload(world: World) -> None:
+    """阶段载荷同样受"不保存隐藏思维链"约束（D8）。"""
+
+    from app.models.rule_lifecycle_guards import ChainOfThoughtPayloadError
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stages-cot")
+        run = make_run(db, rule_set)
+        db.add(
+            RuleCompilationStage(
+                tenant_id=world.tenant_a,
+                rule_set_id=rule_set.id,
+                run_id=run.id,
+                stage="parser",
+                attempt=1,
+                status="ok",
+                input_digest=digest("cot"),
+                payload={"nested": [{"chain_of_thought": "隐藏推理"}]},
+            )
+        )
+        with pytest.raises(ChainOfThoughtPayloadError):
+            db.flush()
+        db.rollback()
+
+
+def test_compilation_stage_cross_tenant_reference_is_rejected(world: World) -> None:
+    """跨租户挂阶段行必须被复合外键拒绝（与其它 11 张表同一口径）。"""
+
+    with session_for(world.tenant_b) as db:
+        rule_set_b = new_rule_set(db, world.tenant_b, prefix="stages-tenant-b")
+        run_b = make_run(db, rule_set_b)
+        db.commit()
+        rule_set_b_id = rule_set_b.id
+        run_b_id = run_b.id
+
+    with session_for(world.tenant_a) as db:
+        db.add(
+            RuleCompilationStage(
+                tenant_id=world.tenant_a,
+                rule_set_id=rule_set_b_id,
+                run_id=run_b_id,
+                stage="parser",
+                attempt=1,
+                status="ok",
+                input_digest=digest("cross-tenant-stage"),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()

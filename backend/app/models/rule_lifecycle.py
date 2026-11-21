@@ -2,11 +2,11 @@
 """不可变规则生命周期数据底座（Task E1.1）。
 
 把"原始材料 → 编译运行 → 候选 → Finding → Resolution → 不可变规则修订 → 发布版本"
-从可变的 ``Rule`` 中拆开，共 **11 张表**（docs/DocGraph智能规则与证据架构重构-开发任务拆解.md E1.1）。
+从可变的 ``Rule`` 中拆开，共 **12 张表**（docs/DocGraph智能规则与证据架构重构-开发任务拆解.md E1.1）。
 
 设计约束（本模块是这些约束的**单一结构来源**，迁移模块只做 ``create_all`` + 触发器）：
 
-1. **租户隔离**：11 张表全部继承 :class:`TenantOwnedMixin`（``tenant_id`` NOT NULL，
+1. **租户隔离**：12 张表全部继承 :class:`TenantOwnedMixin`（``tenant_id`` NOT NULL，
    FK ``tenants(id) ON DELETE RESTRICT``），并各自声明 ``UniqueConstraint("id", "tenant_id")``
    —— 后者是复合外键的目标唯一键（PG 要求）。
 2. **不可变**：``rule_revisions`` / ``rule_group_revisions`` / ``rule_group_revision_items``
@@ -16,7 +16,7 @@
 3. **SET NULL 语义的可空复合引用**：复合外键只能写 ``NO ACTION DEFERRED``，
    另加**同一列**的单列外键 ``ON DELETE SET NULL``（先例 ``review_tasks.snapshot_id``）。
    直接给复合外键写 SET NULL 会把 ``tenant_id`` 一并置空，撞 NOT NULL。
-4. **不保存隐藏思维链**：11 张表没有任何 ``reasoning*/thinking*/cot/...`` 列，
+4. **不保存隐藏思维链**：12 张表没有任何 ``reasoning*/thinking*/cot/...`` 列，
    模型输出只进白名单 JSONB 列，且 ORM 守卫递归拒绝思维链键（见 guards 模块）。
 5. ``metadata`` 是 SQLAlchemy 保留名：列名 ``"metadata"``，映射属性 ``source_metadata``。
 
@@ -223,6 +223,7 @@ APPEND_ONLY_TABLES: tuple[str, ...] = (
     "rule_revisions",
     "rule_group_revisions",
     "rule_group_revision_items",
+    "rule_compilation_stages",
 )
 
 #: 不可 UPDATE 的表（触发器永不放行）。
@@ -230,6 +231,7 @@ IMMUTABLE_TABLES: tuple[str, ...] = (
     "rule_revisions",
     "rule_group_revisions",
     "rule_group_revision_items",
+    "rule_compilation_stages",
 )
 
 JSONB_DEFAULT_OBJECT = text("'{}'::jsonb")
@@ -237,13 +239,13 @@ JSONB_DEFAULT_ARRAY = text("'[]'::jsonb")
 
 
 class RuleLifecycleModel:
-    """11 张生命周期表的公共标记（供守卫快速筛选，避免散落的 isinstance 列表）。"""
+    """12 张生命周期表的公共标记（供守卫快速筛选，避免散落的 isinstance 列表）。"""
 
     __rule_lifecycle__ = True
 
 
 def _rule_set_fk(table: str) -> ForeignKeyConstraint:
-    """所有 11 张表共用的 ``rule_set_id`` 复合外键（租户内一致性 + 级联清理）。"""
+    """12 张表共用的 ``rule_set_id`` 复合外键（租户内一致性 + 级联清理）。"""
 
     return ForeignKeyConstraint(
         ["rule_set_id", "tenant_id"],
@@ -1170,7 +1172,120 @@ class RuleSetVersionItem(RuleLifecycleModel, TenantOwnedMixin, Base):
         return f"<RuleSetVersionItem {self.rule_set_version_id}#{self.ordinal}>"
 
 
-#: 11 张生命周期表（迁移、守卫、测试共同引用这一个元组）。
+# ============================================================================
+# ⑫ rule_compilation_stages：编译阶段记录（Task E2.3；追加型 / 永不 UPDATE）
+# ============================================================================
+
+
+class RuleCompilationStage(RuleLifecycleModel, TenantOwnedMixin, Base):
+    """一次编译运行里**一个阶段的一次尝试**（Task E2.3，Q1 裁决）。
+
+    - **追加型 + 不可变**：阶段返回后单次 INSERT 即终态（``ok|degraded|failed|skipped``，
+    词表在 ``services/rule_compiler_stages.py``），没有 ``updated_at``，UPDATE / DELETE
+    由 ORM 守卫与 DB 触发器（复用 E1.1 现成的 ``rule_lifecycle_immutable_guard``）双重拒绝。
+    理由：逐阶段独立成行才能按 ``(run, stage, attempt)`` 查询与幂等，JSONB 列做不到"部分写入"；
+    R2 裁决接受"崩在中途时靠 run.status/error 可见"，不引入状态类 UPDATE。
+    - ``candidate_id`` 为空 = **批级**行（parser / 覆盖门这类不针对单个候选的结论）。
+    - 两个**部分唯一索引**是阶段级幂等的 DB 兜底：同 ``(run, stage, attempt)`` 的批级行、
+      同 ``(run, stage, attempt, candidate)`` 的候选行各只允许一条；重复执行用
+      ``ON CONFLICT DO NOTHING`` 跳过。
+    - **不给 ``stage`` / ``status`` 加 CHECK**：E2.4–E2.6 会继续新增阶段与状态。
+    - ``payload`` / ``model_snapshot`` / ``prompt_snapshot`` 只放结构化事实与哈希
+      （不存提示词正文、不存思维链；思维链键黑名单同样适用于本表）。
+    """
+
+    __tablename__ = "rule_compilation_stages"
+    __table_args__ = (
+        _tenant_unique("rule_compilation_stages"),
+        _rule_set_fk("rule_compilation_stages"),
+        ForeignKeyConstraint(
+            ["run_id", "tenant_id"],
+            ["rule_compilation_runs.id", "rule_compilation_runs.tenant_id"],
+            name="fk_rule_compilation_stages_run_tenant",
+            ondelete="CASCADE",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        ForeignKeyConstraint(
+            ["candidate_id", "tenant_id"],
+            ["candidate_rule_revisions.id", "candidate_rule_revisions.tenant_id"],
+            name="fk_rule_compilation_stages_candidate_tenant",
+            ondelete="CASCADE",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        Index(
+            "uq_rule_compilation_stages_batch",
+            "run_id",
+            "stage",
+            "attempt",
+            unique=True,
+            postgresql_where=text("candidate_id IS NULL"),
+        ),
+        Index(
+            "uq_rule_compilation_stages_candidate",
+            "run_id",
+            "stage",
+            "attempt",
+            "candidate_id",
+            unique=True,
+            postgresql_where=text("candidate_id IS NOT NULL"),
+        ),
+        Index("ix_rule_compilation_stages_run_id", "run_id"),
+        Index("ix_rule_compilation_stages_stage", "stage"),
+        Index("ix_rule_compilation_stages_reason_code", "reason_code"),
+        CheckConstraint("attempt >= 1", name="ck_rule_compilation_stages_attempt"),
+        CheckConstraint("llm_calls >= 0", name="ck_rule_compilation_stages_llm_calls"),
+        CheckConstraint("duration_ms >= 0", name="ck_rule_compilation_stages_duration_ms"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    rule_set_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    # NULL = 批级阶段行（parser / 覆盖门等）
+    candidate_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    # parser / atomic_splitter / critic / validator / self_repair / finding（词表在服务层）
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1"), default=1
+    )
+    # ok / degraded / failed / skipped
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    # 阶段输入 / 输出的规范化摘要（sha256），供复现与漂移观测
+    input_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    output_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=JSONB_DEFAULT_OBJECT, default=dict
+    )
+    model_snapshot: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=JSONB_DEFAULT_OBJECT, default=dict
+    )
+    prompt_snapshot: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=JSONB_DEFAULT_OBJECT, default=dict
+    )
+    llm_calls: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    duration_ms: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return (
+            f"<RuleCompilationStage {self.run_id} {self.stage}#{self.attempt}"
+            f" [{self.status}]>"
+        )
+
+
+#: 12 张生命周期表（迁移、守卫、测试共同引用这一个元组）。
 RULE_LIFECYCLE_TABLES: tuple[str, ...] = (
     "rule_source_artifacts",
     "rule_compilation_runs",
@@ -1183,9 +1298,10 @@ RULE_LIFECYCLE_TABLES: tuple[str, ...] = (
     "rule_group_revision_items",
     "rule_set_versions",
     "rule_set_version_items",
+    "rule_compilation_stages",
 )
 
-#: 11 个模型类（顺序与依赖一致，便于按序建行）。
+#: 12 个模型类（顺序与依赖一致，便于按序建行）。
 RULE_LIFECYCLE_MODELS: tuple[type[Base], ...] = (
     RuleSourceArtifact,
     RuleCompilationRun,
@@ -1198,4 +1314,5 @@ RULE_LIFECYCLE_MODELS: tuple[type[Base], ...] = (
     RuleGroupRevisionItem,
     RuleSetVersion,
     RuleSetVersionItem,
+    RuleCompilationStage,
 )

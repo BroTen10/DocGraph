@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """规则生命周期 v2 迁移：11 张表的幂等建表 + 不可变性触发器（Task E1.1）。
 
-D1 裁决：**不在 ``_run_migrations()`` 手写 11 张表的 DDL**。表结构的单一来源是
+D1 裁决：**不在 ``_run_migrations()`` 手写 12 张表的 DDL**。表结构的单一来源是
 ``models/rule_lifecycle.py`` 的 ``__table_args__``；本模块只做两件事：
 
-1. ``Base.metadata.create_all(tables=[...11 张...])``（幂等，只建缺失的表）；
-2. 安装 3 个 plpgsql 函数 + **7 个触发器**，作为 ORM 守卫之外的 **DB 层兜底**
+1. ``Base.metadata.create_all(tables=[...12 张...])``（幂等，只建缺失的表）；
+2. 安装 3 个 plpgsql 函数 + **8 个触发器**，作为 ORM 守卫之外的 **DB 层兜底**
    （绕过 ORM 的 raw SQL 也拦得住）。
 
 触发器语义（计划 §4；INSERT 部分见下方"发布两步法"）：
 
-- ``rule_revisions`` / ``rule_group_revisions`` / ``rule_group_revision_items``：
-  UPDATE 永不放行；DELETE 仅当①维护上下文 ``app.rule_lifecycle_maintenance = 'on'``
+- ``rule_revisions`` / ``rule_group_revisions`` / ``rule_group_revision_items`` /
+  ``rule_compilation_stages``：UPDATE 永不放行；DELETE 仅当①维护上下文 ``app.rule_lifecycle_maintenance = 'on'``
   ②父 ``rule_sets`` 行已不存在（级联清理中）。
 - ``rule_set_versions``：**INSERT 只允许 ``status='draft'``**（其余状态只能由 UPDATE
   到达）；``draft/publishing`` 可改；``published/superseded`` 只允许
@@ -51,7 +51,7 @@ from ..models.rule_lifecycle import (
 
 logger = logging.getLogger(__name__)
 
-#: 11 张生命周期表（结构单一来源在 models.rule_lifecycle）。
+#: 12 张生命周期表（结构单一来源在 models.rule_lifecycle）。
 RULE_LIFECYCLE_TABLES: tuple[str, ...] = _RULE_LIFECYCLE_TABLES
 
 MAINTENANCE_SETTING = "app.rule_lifecycle_maintenance"
@@ -61,7 +61,7 @@ IMMUTABLE_GUARD_FUNCTION = "rule_lifecycle_immutable_guard"
 VERSION_GUARD_FUNCTION = "rule_lifecycle_version_guard"
 VERSION_ITEM_GUARD_FUNCTION = "rule_lifecycle_version_item_guard"
 
-#: 7 个触发器：``(表名, 触发器名, 函数名, 事件)``（安装顺序无关）。
+#: 8 个触发器：``(表名, 触发器名, 函数名, 事件)``（安装顺序无关）。
 TRIGGER_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("rule_revisions", "trg_rule_revisions_immutable", IMMUTABLE_GUARD_FUNCTION, "UPDATE OR DELETE"),
     (
@@ -89,6 +89,13 @@ TRIGGER_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "rule_set_version_items",
         "trg_rule_set_version_items_guard",
         VERSION_ITEM_GUARD_FUNCTION,
+        "UPDATE OR DELETE",
+    ),
+    # E2.3（Q1）：阶段记录复用同一个不可变触发器函数（**不新增函数**，触发器 7 → 8）
+    (
+        "rule_compilation_stages",
+        "trg_rule_compilation_stages_immutable",
+        IMMUTABLE_GUARD_FUNCTION,
         "UPDATE OR DELETE",
     ),
 )
@@ -266,14 +273,14 @@ TRIGGER_FUNCTION_SQL: tuple[tuple[str, str], ...] = (
 
 
 def ensure_rule_lifecycle_tables(engine: Engine | Connection) -> None:
-    """幂等创建 11 张生命周期表（只建缺失的表，不触碰既有数据）。
+    """幂等创建 12 张生命周期表（只建缺失的表，不触碰既有数据）。
 
     ``engine`` 也可以是 :class:`~sqlalchemy.engine.Connection`：结构快照测试需要在
     单个可回滚事务里对比"纯 create_all"与"迁移重建"两条路径。
     """
 
     from ..database import Base
-    from ..models import rule_lifecycle  # noqa: F401  确保 11 张表已注册到 metadata
+    from ..models import rule_lifecycle  # noqa: F401  确保 12 张表已注册到 metadata
 
     tables = [Base.metadata.tables[name] for name in RULE_LIFECYCLE_TABLES]
     Base.metadata.create_all(bind=engine, tables=tables)
@@ -362,7 +369,7 @@ def rule_lifecycle_maintenance(conn: Connection) -> Iterator[Connection]:
 
 
 def apply_rule_lifecycle_v2_migration(engine: Engine) -> None:
-    """入口：确保 11 张表存在 + 安装不可变性触发器（可重复执行）。"""
+    """入口：确保 12 张表存在 + 安装不可变性触发器（可重复执行）。"""
 
     ensure_rule_lifecycle_tables(engine)
     with engine.begin() as conn:

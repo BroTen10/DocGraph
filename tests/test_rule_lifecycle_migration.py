@@ -8,7 +8,7 @@
 
 **结构等价（S1 == S2）的取证方式**：两条路径都在**同一个可回滚事务**里执行
 （PG 的 DDL 是事务化的）。这样既能真实地"逆依赖序 drop 后只跑迁移"，又不会污染
-module 级夹具的数据与结构；回滚后 11 张表连同数据原样恢复。
+module 级夹具的数据与结构；回滚后 12 张表连同数据原样恢复。
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from app.migrations.rule_lifecycle_v2 import (
     rule_lifecycle_trigger_installed,
 )
 from app.models import (
+    RuleCompilationStage,
     RuleRevision,
     RuleSet,
     RuleSetVersion,
@@ -41,6 +42,7 @@ from app.models import rule_lifecycle_guards as guards
 from app.models.rule_lifecycle import RULE_LIFECYCLE_MODELS, RULE_LIFECYCLE_TABLES
 from rule_lifecycle_world import (  # noqa: F401  (world / autouse fixture 由 pytest 发现)
     World,
+    make_stage,
     digest,
     make_artifact,
     make_candidate,
@@ -228,7 +230,7 @@ def test_init_db_twice_schema_contract(world: World) -> None:
 
 
 def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
-    """S1（纯 create_all）== S2（迁移重建），且只有 S2 带 7 个触发器。"""
+    """S1（纯 create_all）== S2（迁移重建），且只有 S2 带 8 个触发器。"""
 
     tables = [Base.metadata.tables[name] for name in RULE_LIFECYCLE_TABLES]
 
@@ -1078,3 +1080,82 @@ def test_partial_unique_and_check_constraints_enforced(world: World) -> None:
                 db, rule_set, version, ordinal=4, rule_revision=other_revision
             ),
         )
+
+
+# ============================================================================
+# E2.3：第 12 张表 rule_compilation_stages 的迁移冒烟
+# ============================================================================
+
+
+def test_migration_installs_stage_trigger_and_partial_indexes(world: World) -> None:
+    """TRIGGER_SPECS 7 → 8；阶段表带不可变触发器与两个部分唯一索引。"""
+
+    assert len(RULE_LIFECYCLE_TABLES) == 12
+    assert len(TRIGGER_SPECS) == 8
+    assert (
+        "rule_compilation_stages",
+        "trg_rule_compilation_stages_immutable",
+        "rule_lifecycle_immutable_guard",
+        "UPDATE OR DELETE",
+    ) in TRIGGER_SPECS
+
+    with engine.connect() as conn:
+        for table, trigger, _, _ in TRIGGER_SPECS:
+            assert rule_lifecycle_trigger_installed(conn, table, trigger), trigger
+        index_names = {
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT indexname FROM pg_indexes WHERE tablename = :table"
+                ),
+                {"table": "rule_compilation_stages"},
+            )
+        }
+        assert {
+            "uq_rule_compilation_stages_batch",
+            "uq_rule_compilation_stages_candidate",
+            "ix_rule_compilation_stages_run_id",
+            "ix_rule_compilation_stages_stage",
+            "ix_rule_compilation_stages_reason_code",
+        } <= index_names
+
+
+def test_trigger_blocks_stage_row_mutation(world: World) -> None:
+    """摘掉 ORM 守卫后，raw SQL 的 UPDATE / DELETE 仍被 DB 触发器拦下。"""
+
+    with session_for(world.tenant_a) as db:
+        rule_set = new_rule_set(db, world.tenant_a, prefix="stage-trigger")
+        run = make_run(db, rule_set)
+        stage = make_stage(db, rule_set, run, stage="validator", status="ok")
+        db.commit()
+        stage_id = stage.id
+
+    event.remove(Session, "before_flush", guards.IMMUTABILITY_HANDLER)
+    try:
+        with engine.connect() as conn:
+            trans = conn.begin()
+            with pytest.raises(DBAPIError) as excinfo:
+                conn.execute(
+                    text(
+                        "UPDATE rule_compilation_stages SET status = 'failed' WHERE id = :id"
+                    ),
+                    {"id": stage_id},
+                )
+            assert "rule_lifecycle_immutable" in str(excinfo.value)
+            trans.rollback()
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            with pytest.raises(DBAPIError) as excinfo:
+                conn.execute(
+                    text("DELETE FROM rule_compilation_stages WHERE id = :id"),
+                    {"id": stage_id},
+                )
+            assert "rule_lifecycle_immutable" in str(excinfo.value)
+            trans.rollback()
+    finally:
+        guards.register_rule_lifecycle_guards()
+    assert guards.is_registered() is True
+
+    with session_for(world.tenant_a) as db:
+        assert db.get(RuleCompilationStage, stage_id) is not None
