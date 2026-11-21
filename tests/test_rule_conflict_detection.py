@@ -324,14 +324,32 @@ def test_partial_failure_does_not_touch_failed_group(
     assert result["total_groups"] == 2
     assert result["failed_groups"] == 1
     assert result["detection_incomplete"] is True
+    # E2.5 / Q8b：**只在完整检测时才清理**。一组失败 ⇒ 本轮一条都不清（成功组同样保留），
+    # 否则"部分检测 + 清理"会让规则在另一组还没看的情况下被恢复成"正常规则"。
+    assert result["cleared_rules"] == 0
 
     invoice_rules, dispatch_rules = rules[:2], rules[2:]
-    for rule in invoice_rules:  # 成功分组：冲突清除并恢复启用
-        assert rule.status == "confirmed" and rule.enabled is True
-        assert not any(rule_defects.is_conflict_defect(d) for d in rule.defects)
-    for rule in dispatch_rules:  # 失败分组：原样保留
+    for rule in rules:
         assert rule.status == "pending" and rule.enabled is False
         assert any(rule_defects.is_conflict_defect(d) for d in rule.defects)
+
+    # 随后一次完整检测：两组都检完 ⇒ 旧冲突被回收、规则恢复启用
+    calls.clear()
+
+    class _AllOkLLM:
+        def chat_json(self, messages, **_kwargs):
+            calls.append("ok")
+            return {"conflicts": []}
+
+    with patch.object(rule_conflict_detector, "get_llm_client", return_value=_AllOkLLM()):
+        second = run_conflict_detection(migrated_db, admin_auth.tenant_id, str(rule_set.id))
+
+    _reload(migrated_db, rules)
+    assert second["detection_incomplete"] is False
+    assert second["cleared_rules"] == 4
+    for rule in rules:
+        assert rule.status == "confirmed" and rule.enabled is True
+        assert not any(rule_defects.is_conflict_defect(d) for d in rule.defects)
 
 
 def test_detect_all_conflicts_reports_grouping(

@@ -58,13 +58,44 @@ from .rule_compiler_prompts import (
     render_candidate_block,
     render_clause_block,
     render_critic_user,
+    render_dedup_user,
     render_parser_user,
     render_repair_user,
     render_splitter_user,
 )
+from .rule_dedup_v2 import (
+    MAX_PAIR_CHARS,
+    PAYLOAD_PAIRS_PER_CANDIDATE,
+    REASON_JSON_INVALID,
+    REASON_LLM_FAILED,
+    VERDICT_UNDECIDED,
+    deterministic_outcome,
+    finding_drafts_from_outcomes,
+    incomplete_findings,
+    is_incomplete_reason,
+    normalize_adjudication,
+    page_char_budget,
+    render_pair,
+    render_pairs,
+    undecided_outcomes,
+)
+from .rule_semantic_index import (
+    MAX_BUCKET_RULES,
+    build_index,
+    plan_pages,
+)
 from .rule_compiler_stages import (
     CANDIDATE_ESCALATION_REASONS,
     CANDIDATE_OMITTED_CODE,
+    DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS,
+    MAX_DEDUP_PAGES,
+    DEFAULT_DEDUP_PAIRS_PER_CALL,
+    DEDUP_MAX_CANDIDATE_PAIRS_KNOB,
+    DEDUP_PAIRS_PER_CALL_KNOB,
+    DedupResponse,
+    SEMANTIC_DEDUP_STAGE,
+    dedup_max_candidate_pairs_from,
+    dedup_pairs_per_call_from,
     COMPILER_PIPELINE_VERSION,
     COMPILER_PROMPT_KEYS,
     COMPILER_STAGES,
@@ -353,6 +384,14 @@ class CompilerCapture:
     @property
     def max_rounds(self) -> int:
         return repair_max_rounds_from(self.settings)
+
+    @property
+    def dedup_max_candidate_pairs(self) -> int:
+        return dedup_max_candidate_pairs_from(self.settings)
+
+    @property
+    def pairs_per_call(self) -> int:
+        return dedup_pairs_per_call_from(self.settings)
 
     def candidate_refs(self, candidate_nos: Iterable[int] | None = None) -> FindingRefs:
         if candidate_nos is None:
@@ -1957,7 +1996,7 @@ def _finding_input(capture: CompilerCapture, draft: FindingDraft, *, candidate_i
         recommended_action=draft.recommended_action,
         impact=dict(draft.impact),
         evidence=[dict(item) for item in draft.evidence],
-        cluster_key=None,
+        cluster_key=draft.cluster_key,
         confidence_gap=draft.confidence_gap,
     )
 
@@ -2244,7 +2283,7 @@ def _issues_for_candidates(capture: CompilerCapture, candidate_nos: Sequence[int
 
 
 def run_compilation(capture: CompilerCapture, *, llm: Any = None) -> CompilerOutcome:
-    """执行六阶段（TX2/TX4 落库；Finding 在 validator 阶段即时落库，其余在 finalize）。"""
+    """执行阶段流水线（TX2/TX4 落库；Finding 在 validator 阶段即时落库，其余在 finalize）。"""
 
     client = _resolve_llm(llm)
     if not capture.model_snapshot:
@@ -2376,7 +2415,309 @@ def run_compilation(capture: CompilerCapture, *, llm: Any = None) -> CompilerOut
         break
 
     capture.stop_decision = stop
+    # ⑥ semantic_dedup：**成对**裁决，只跑一次，作用于自修复收敛后的**叶子候选**
+    # （E2.3 的三阶段循环已结束 ⇒ 判的不是会被修掉的候选）
+    _run_semantic_dedup_stage(capture, client)
     return CompilerOutcome(state="resolving", run_id=capture.run_id, artifact_id=capture.artifact_id)
+
+
+# ============================================================================
+# C3-⑨b ⑥ semantic_dedup：成对裁决 + Finding + proposal/impact（**绝不物理合并**）
+# ============================================================================
+
+
+def _dedup_inputs(
+    capture: CompilerCapture, candidate_nos: Sequence[int]
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
+    """叶子候选 → ``(asts, targets, fingerprints)``（索引 ref 用 ``c{candidate_no}``）。
+
+    只取**叶子候选**（``current_nos``）：自修复中间轮次的父候选不参与，否则会对
+    "马上会被子候选替代"的中间态做裁决。
+    """
+
+    asts: dict[str, dict[str, Any]] = {}
+    targets: dict[str, dict[str, Any]] = {}
+    fingerprints: dict[str, str] = {}
+    for candidate_no in candidate_nos:
+        draft = capture.draft_for(int(candidate_no))
+        ref = capture.ref_for(int(candidate_no))
+        if draft is None or ref is None:  # pragma: no cover - 落库后 refs 必然齐备
+            continue
+        key = f"c{int(candidate_no)}"
+        asts[key] = copy.deepcopy(dict(draft.canonical_ast))
+        fingerprints[key] = str(ref.fingerprint)
+        targets[key] = {
+            "fingerprint": str(ref.fingerprint),
+            "candidate_no": int(candidate_no),
+            "candidate_id": ref.candidate_id,
+            "status": ref.status,
+        }
+    return asts, targets, fingerprints
+
+
+def _dedup_candidate_hits(
+    outcomes: Sequence[Any], targets: Mapping[str, Mapping[str, Any]]
+) -> dict[int, list[Mapping[str, Any]]]:
+    """命中**非 distinct** 判决的候选 → 其 pair 明细（漏项也命中：它是 blocking 的）。"""
+
+    hits: dict[int, list[Mapping[str, Any]]] = {}
+    for outcome in outcomes:
+        if outcome.finding_type is None:
+            continue
+        for ref in (outcome.left, outcome.right):
+            target = targets.get(ref)
+            if target is None:
+                continue
+            hits.setdefault(int(target["candidate_no"]), []).append(
+                {
+                    "pair_id": outcome.pair_id,
+                    "verdict": outcome.verdict,
+                    "reason_code": outcome.reason_code,
+                    "severity": outcome.severity,
+                    "blocking": bool(outcome.blocking),
+                    "decided_by": outcome.decided_by,
+                    "target_ref": outcome.target_ref,
+                }
+            )
+    return hits
+
+
+def _run_semantic_dedup_stage(capture: CompilerCapture, llm: Any) -> None:
+    """⑥ semantic_dedup：结构索引 → 确定性判定 → LLM 精排 → Finding + proposal/impact。
+
+    只做判定与留痕：**不合并、不改候选、不写状态**（Q10）；只为**实际裁决过**的对产
+    Finding（``upsert_finding`` 幂等 ⇒ "没写"在结构上不可能关闭旧 Finding，Q8）。
+    """
+
+    started = time.monotonic()
+    leaf_nos = [int(no) for no in capture.current_nos if capture.draft_for(int(no)) is not None]
+    asts, targets, fingerprints = _dedup_inputs(capture, leaf_nos)
+    input_digest = digest_payload(
+        {"stage": SEMANTIC_DEDUP_STAGE, "candidates": leaf_nos}
+    )
+    if not targets:
+        _write_stage(
+            capture,
+            StageRecord(
+                stage=SEMANTIC_DEDUP_STAGE,
+                attempt=1,
+                status="skipped",
+                reason_code="dedup_no_candidates",
+                input_digest=input_digest,
+                output_digest=digest_payload({"candidates": 0}),
+                payload={
+                    "reason": "no_leaf_candidates",
+                    "pairs_total": 0,
+                    "incomplete": False,
+                    "incomplete_reasons": [],
+                },
+                model_snapshot=capture.model_snapshot,
+                prompt_snapshot=capture.prompt_snapshot,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            ),
+        )
+        return
+
+    index = build_index(
+        asts,
+        max_pairs=capture.dedup_max_candidate_pairs,
+        max_bucket_rules=MAX_BUCKET_RULES,
+    )
+    outcomes: list[Any] = []
+    pending: list[Any] = []
+    for pair in index.pairs:
+        decided = deterministic_outcome(
+            pair, asts[pair.left], asts[pair.right], fingerprints=fingerprints
+        )
+        if decided is not None:
+            outcomes.append(decided)
+        else:
+            pending.append(pair)
+
+    reasons: list[str] = list(index.incomplete_reasons)
+    diagnostics: list[str] = []
+    # 分页同时受"单批对数"与"渲染预算"约束：页面里出现的每一对都真的送进了提示词。
+    # 页预算 = 单对上限 × 单批对数（计划 §5），否则每页只装 1–2 对，调用次数被放大数倍。
+    page_budget = page_char_budget(capture.pairs_per_call)
+    pages = plan_pages(
+        pending,
+        capture.pairs_per_call,
+        max_chars=page_budget,
+        render=lambda pair: render_pair(
+            pair, asts=asts, fingerprints=fingerprints, max_chars=MAX_PAIR_CHARS
+        ),
+    )
+    # 页数安全阀：超出部分的候选对**显式降级**为 undecided + incomplete（绝不静默丢弃）
+    overflow_pages = pages[MAX_DEDUP_PAGES:]
+    if overflow_pages:
+        pages = pages[:MAX_DEDUP_PAGES]
+        reasons.append("dedup_page_budget_exhausted")
+        for leftover in overflow_pages:
+            outcomes.extend(
+                undecided_outcomes(
+                    list(leftover),
+                    "dedup_page_budget_exhausted",
+                    asts=asts,
+                    fingerprints=fingerprints,
+                )
+            )
+    page_summaries: list[dict[str, Any]] = []
+    llm_calls = 0
+    for page_no, page in enumerate(pages, start=1):
+        pairs_text = render_pairs(list(page), asts=asts, fingerprints=fingerprints)
+        call = _call_model(
+            llm,
+            _messages(
+                capture.prompts.dedup_system,
+                render_dedup_user(capture.prompts, pairs_text=pairs_text, pair_count=len(page)),
+            ),
+            DedupResponse,
+            stage=SEMANTIC_DEDUP_STAGE,
+        )
+        llm_calls += call.calls
+        capture.llm_calls += call.calls
+        summary: dict[str, Any] = {
+            "page": page_no,
+            "pairs": len(page),
+            "llm_calls": call.calls,
+            "error_code": call.error_code,
+        }
+        if call.error_code is not None:
+            # LLM 失败：该页每一对都是 undecided（**绝不是 distinct**）+ incomplete
+            reason = (
+                REASON_LLM_FAILED
+                if call.error_code == "llm_unavailable"
+                else REASON_JSON_INVALID
+            )
+            reasons.append(reason)
+            summary["reason_code"] = reason
+            outcomes.extend(
+                undecided_outcomes(
+                    list(page), reason, asts=asts, fingerprints=fingerprints
+                )
+            )
+        else:
+            page_outcomes, page_reasons = normalize_adjudication(
+                call.value.model_dump(),
+                list(page),
+                asts=asts,
+                fingerprints=fingerprints,
+            )
+            for reason in page_reasons:
+                (reasons if is_incomplete_reason(reason) else diagnostics).append(reason)
+            summary["undecided"] = sum(
+                1 for item in page_outcomes if not item.determined
+            )
+            outcomes.extend(page_outcomes)
+        # 注意：**不在这里 break**。``_MAX_PAYLOAD_ITEMS`` 只管载荷列表长度；
+        # 用它中断裁决循环会让后面的候选对既没送进提示词、也不计入 incomplete
+        # （正是审查抓到的"整页候选对被静默丢弃"）。
+        page_summaries.append(summary)
+
+    unique_reasons = list(dict.fromkeys(reasons))
+    incomplete = bool(unique_reasons)
+    drafts = finding_drafts_from_outcomes(outcomes, targets=targets, run_ref=capture.run_ref)
+    if incomplete:
+        drafts = drafts + incomplete_findings(unique_reasons, run_ref=capture.run_ref)
+    capture.findings.extend(drafts)
+
+    verdict_counts: dict[str, int] = {}
+    for outcome in outcomes:
+        verdict_counts[outcome.verdict] = verdict_counts.get(outcome.verdict, 0) + 1
+    distinct_pairs = [outcome.pair_id for outcome in outcomes if outcome.verdict == "distinct"]
+    llm_decided = sum(1 for outcome in outcomes if outcome.decided_by == "llm")
+    deterministic_decided = sum(
+        1 for outcome in outcomes if outcome.decided_by == "deterministic"
+    )
+    batch_payload = {
+        **index.to_payload(),
+        "incomplete": incomplete,
+        "incomplete_reasons": unique_reasons,
+        "adjudication_warnings": list(dict.fromkeys(diagnostics)),
+        "pairs_adjudicated": len(outcomes),
+        "pairs_unadjudicated": max(0, index.pairs_total - len(outcomes)),
+        "deterministic_decided": deterministic_decided,
+        "llm_decided": llm_decided,
+        "llm_pages": len(pages),
+        "llm_calls": llm_calls,
+        "verdict_counts": verdict_counts,
+        "distinct_pairs": distinct_pairs[:PAYLOAD_PAIRS_PER_CANDIDATE],
+        "distinct_pairs_truncated": len(distinct_pairs) > PAYLOAD_PAIRS_PER_CANDIDATE,
+        "findings": len(drafts),
+        # pages 只是**载荷明细**：截断必须显式标注（裁决本身已完成，见 pairs_adjudicated）
+        "pages": page_summaries[:_MAX_PAYLOAD_ITEMS],
+        "pages_total": len(page_summaries),
+        "pages_truncated": len(page_summaries) > _MAX_PAYLOAD_ITEMS,
+        "page_char_budget": page_budget,
+        "max_dedup_pages": MAX_DEDUP_PAGES,
+        "max_candidate_pairs": capture.dedup_max_candidate_pairs,
+        "pairs_per_call": capture.pairs_per_call,
+    }
+    _write_stage(
+        capture,
+        StageRecord(
+            stage=SEMANTIC_DEDUP_STAGE,
+            attempt=1,
+            status=stage_status(error_code=None, degraded=incomplete),
+            reason_code=(unique_reasons[0] if unique_reasons else None),
+            input_digest=input_digest,
+            output_digest=digest_payload(
+                {
+                    "pairs": len(outcomes),
+                    "verdict_counts": verdict_counts,
+                    "incomplete_reasons": unique_reasons,
+                }
+            ),
+            payload=batch_payload,
+            model_snapshot=capture.model_snapshot,
+            prompt_snapshot=capture.prompt_snapshot,
+            llm_calls=llm_calls,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        ),
+    )
+
+    hits = _dedup_candidate_hits(outcomes, targets)
+    for candidate_no in leaf_nos:
+        rows = hits.get(int(candidate_no))
+        if not rows:
+            continue
+        bounded = rows[:PAYLOAD_PAIRS_PER_CANDIDATE]
+        candidate_reasons = list(
+            dict.fromkeys(
+                str(row["reason_code"])
+                for row in rows
+                if row["reason_code"] is not None
+            )
+        )
+        _write_stage(
+            capture,
+            StageRecord(
+                stage=SEMANTIC_DEDUP_STAGE,
+                attempt=1,
+                status=stage_status(
+                    error_code=None,
+                    degraded=any(row["verdict"] == VERDICT_UNDECIDED for row in rows),
+                ),
+                reason_code=(candidate_reasons[0] if candidate_reasons else None),
+                input_digest=digest_payload(
+                    {"stage": SEMANTIC_DEDUP_STAGE, "candidate": int(candidate_no)}
+                ),
+                output_digest=digest_payload(
+                    {"pairs": len(rows), "bounded": len(bounded)}
+                ),
+                payload={
+                    "pairs": bounded,
+                    "pair_count": len(rows),
+                    "truncated": len(rows) > len(bounded),
+                    "incomplete": incomplete,
+                    "verdicts": sorted({str(row["verdict"]) for row in rows}),
+                },
+                model_snapshot=capture.model_snapshot,
+                prompt_snapshot=capture.prompt_snapshot,
+                candidate_no=int(candidate_no),
+                duration_ms=int((time.monotonic() - started) * 1000),
+            ),
+        )
 
 
 def _candidate_escalation_reason(capture: CompilerCapture, candidate_no: int, *, stop: str) -> str:
@@ -2800,6 +3141,8 @@ def _read_settings(session: Any, tenant_id: uuid.UUID) -> dict[str, Any]:
     for key, default in (
         (MIN_CONFIDENCE_KNOB, DEFAULT_MIN_CONFIDENCE),
         (REPAIR_MAX_ROUNDS_KNOB, DEFAULT_REPAIR_MAX_ROUNDS),
+        (DEDUP_MAX_CANDIDATE_PAIRS_KNOB, DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS),
+        (DEDUP_PAIRS_PER_CALL_KNOB, DEFAULT_DEDUP_PAIRS_PER_CALL),
     ):
         try:
             values[key] = settings_service.get_setting(session, tenant_id, key, default)
@@ -3080,6 +3423,7 @@ def load_run_outcome(
 __all__ = [
     "COMPILER_MODE_KEY",
     "COMPILER_STAGES",
+    "SEMANTIC_DEDUP_STAGE",
     "COMPILER_EXTRACTOR_VERSION",
     "LLM_CALL_PARAMS",
     "CompileRequest",

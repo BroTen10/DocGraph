@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import uuid
 from dataclasses import dataclass
@@ -120,19 +121,57 @@ PUBLISH_TABLES: tuple[str, ...] = (
 
 
 class FakeLLM:
-    """按脚本依次返回 dict（或抛异常），并记录每次调用的消息与参数。"""
+    """按脚本依次返回 dict（或抛异常），并记录每次调用的消息与参数。
+
+    **脚本用尽后的兜底**（E2.5 起）：若用户提示词是「候选对裁决」形状
+    （含 ``"pair_id":"..."``）且显式给了 ``dedup_default``，才逐对作答；否则返回 ``{}``
+    （"漏项 ⇒ undecided + incomplete"，这是唯一安全的默认——**绝不能用 distinct 冒充**，
+    那既违反 Q4，也会掩盖"页面根本没送出去"这类缺陷）。
+    需要"全部 distinct"的用例请**显式**传 ``dedup_default="distinct"`` 或直接脚本化响应。
+    """
 
     model = "fake-compiler-model"
     base_url = "https://llm.invalid/v1"
 
-    def __init__(self, responses: Sequence[Any], *, api_key: str = "sk-should-never-be-snapshotted") -> None:
+    def __init__(
+        self,
+        responses: Sequence[Any],
+        *,
+        api_key: str = "sk-should-never-be-snapshotted",
+        dedup_default: str | None = None,
+    ) -> None:
         self.responses = list(responses)
         self.calls: list[dict[str, Any]] = []
         self.api_key = api_key
+        self.dedup_default = dedup_default
+
+    def _dedup_fallback(self, messages: list[dict]) -> dict[str, Any] | None:
+        if self.dedup_default is None or not messages:
+            return None
+        user = str(messages[-1].get("content") or "")
+        pair_ids = list(dict.fromkeys(re.findall(r'"pair_id":"([^"]+)"', user)))
+        if not pair_ids:
+            return None
+        return {
+            "verdicts": [
+                {
+                    "pair_id": pair_id,
+                    "verdict": self.dedup_default,
+                    "confidence": 0.5,
+                    "rationale": "测试替身默认裁决",
+                }
+                for pair_id in pair_ids
+            ]
+        }
 
     def chat_json(self, messages: list[dict], **kwargs: Any) -> Any:
         self.calls.append({"messages": [dict(item) for item in messages], "kwargs": dict(kwargs)})
-        item = self.responses.pop(0) if self.responses else {}
+        if not self.responses:
+            fallback = self._dedup_fallback(messages)
+            if fallback is not None:
+                return fallback
+            return {}
+        item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
         return item
@@ -175,6 +214,32 @@ def critic_verdict(
 
 def critic_response(*verdicts: Mapping[str, Any]) -> dict[str, Any]:
     return {"verdicts": [dict(item) for item in verdicts]}
+
+
+def dedup_response(*pair_ids: str, verdict: str = "distinct", confidence: float = 0.9) -> dict[str, Any]:
+    """显式脚本化"逐对裁决"响应（需要干净编译的用例必须显式给出，别依赖替身默认值）。"""
+
+    return {
+        "verdicts": [
+            {
+                "pair_id": pair_id,
+                "verdict": verdict,
+                "confidence": confidence,
+                "rationale": "测试显式脚本化",
+            }
+            for pair_id in pair_ids
+        ]
+    }
+
+
+def candidate_pairs(count: int) -> list[str]:
+    """``c1..cN`` 的全部无序对（pair_id 口径与语义索引一致）。"""
+
+    return [
+        f"c{left}|c{right}"
+        for left in range(1, count + 1)
+        for right in range(left + 1, count + 1)
+    ]
 
 
 def repair_response(*items: Mapping[str, Any]) -> dict[str, Any]:

@@ -38,7 +38,7 @@ import hashlib
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -57,15 +57,21 @@ from ..rule_ir.schema import (
 #: 本任务标识（进 ``candidate.canonical_ast.provenance.task`` 与 stage payload）。
 COMPILER_TASK_ID = "E2.3"
 
-#: 六阶段（顺序 = 执行顺序；E2.4/E2.5/E2.6 会继续追加，DB 层不设 CHECK）。
+#: 阶段词表（顺序 = 执行顺序；E2.6 会继续追加，DB 层不设 CHECK）。
+#: E2.5 追加 ``semantic_dedup``：**成对**裁决，只跑一次，必须在自修复收敛之后
+#: （否则判的是会被修掉的候选），且发布门要能机械查询它（见 ``rule_lifecycle_service``）。
 COMPILER_STAGES: tuple[str, ...] = (
     "parser",
     "atomic_splitter",
     "critic",
     "validator",
     "self_repair",
+    "semantic_dedup",
     "finding",
 )
+
+#: 语义去重阶段名（发布门 / 测试 / 服务层共用这一常量）。
+SEMANTIC_DEDUP_STAGE: Final[str] = "semantic_dedup"
 
 #: 阶段行状态（单次写入即终态，R2）。
 STAGE_STATUSES: tuple[str, ...] = ("ok", "degraded", "failed", "skipped")
@@ -102,20 +108,45 @@ DEFAULT_MIN_CONFIDENCE = 0.70
 DEFAULT_REPAIR_MAX_ROUNDS = 2
 MAX_REPAIR_ROUNDS = 5
 
-#: 两个 KNOB 的 key（**参与编译配置哈希**，Q3：改预算必须换幂等键）。
+#: 四个 KNOB 的 key（**参与编译配置哈希**，Q3：改预算必须换幂等键）。
 MIN_CONFIDENCE_KNOB = "rules.compiler_min_confidence"
 REPAIR_MAX_ROUNDS_KNOB = "rules.compiler_repair_max_rounds"
-COMPILER_SETTING_KEYS: tuple[str, ...] = (MIN_CONFIDENCE_KNOB, REPAIR_MAX_ROUNDS_KNOB)
+#: E2.5：候选对预算与单批裁决对数（语义去重的两条**显式**超限边界）。
+DEDUP_MAX_CANDIDATE_PAIRS_KNOB = "rules.dedup_max_candidate_pairs"
+DEDUP_PAIRS_PER_CALL_KNOB = "rules.dedup_pairs_per_call"
+COMPILER_SETTING_KEYS: tuple[str, ...] = (
+    MIN_CONFIDENCE_KNOB,
+    REPAIR_MAX_ROUNDS_KNOB,
+    DEDUP_MAX_CANDIDATE_PAIRS_KNOB,
+    DEDUP_PAIRS_PER_CALL_KNOB,
+)
+
+#: 语义去重的**页数硬上限**（安全阀）：超出部分的候选对一律 undecided + incomplete
+#: （``dedup_page_budget_exhausted``）——绝不静默丢弃。页数 ≈ 候选对 / 单批对数，
+#: 默认 KNOB（600 对 / 12 对一批）远达不到该上限；上限只为兜住被调到极大的预算。
+MAX_DEDUP_PAGES: Final[int] = 2000
+
+#: 语义去重 KNOB 的默认值与边界（真源默认值；越界一律夹到区间内）。
+DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS = 600
+DEDUP_MAX_CANDIDATE_PAIRS_MIN = 50
+DEDUP_MAX_CANDIDATE_PAIRS_MAX = 5000
+DEFAULT_DEDUP_PAIRS_PER_CALL = 12
+DEDUP_PAIRS_PER_CALL_MIN = 4
+DEDUP_PAIRS_PER_CALL_MAX = 40
 
 #: 编译流水线版本（进 run.pipeline_version 与配置哈希）。
 COMPILER_PIPELINE_VERSION = "compiler-v2"
 
+#: v3（E2.5）：语义去重阶段新增两个 KNOB（候选对预算 / 单批对数）与两把提示词模板，
+#: 二者都是配置哈希的输入 ⇒ 必须与哈希载荷改动**同批**升版，否则"同一材料同一配置"
+#: 会命中用旧预算编译出的 run（预算不同、结论不可对账）。
+#:
 #: 幂等键 / 编译配置哈希的算法版本（算法一变就升版）。
 #: v2（E2.4）：validator 阶段新增声明式字段校验，校验计划摘要进配置哈希——
 #: 同一材料在同一 Skill 快照下必须命中同一 run，Skill 校验声明一变就必须换幂等键。
 #: **升版契约**：``rule_validation_engine.PLAN_DIGEST_VERSION`` 与它必须**同批**升版
 #: （plan digest 是配置哈希的输入，两者算法同时变才谈得上"键的含义可对账"）。
-COMPILER_IDEMPOTENCY_VERSION = 2
+COMPILER_IDEMPOTENCY_VERSION = 3
 
 #: 幂等键载荷的域分隔标识（Q4：与 E1.3 影子键**不碰撞**）。
 COMPILER_IDEMPOTENCY_DOMAIN = "rule_compiler_v2"
@@ -227,7 +258,7 @@ CANDIDATE_OMITTED_CODE = "candidate_omitted_by_splitter"
 GROUP_SINGLE_MEMBER_CODE = "group_single_member"
 GROUP_THRESHOLD_CODE = "group_threshold_exceeds_members"
 
-#: 八个提示词 key（顺序固定，便于快照与配置哈希）。
+#: 十个提示词 key（顺序固定，便于快照与配置哈希；E2.5 追加两把语义去重模板）。
 COMPILER_PROMPT_KEYS: tuple[str, ...] = (
     "rule_compiler.parser.system",
     "rule_compiler.parser.user",
@@ -237,6 +268,8 @@ COMPILER_PROMPT_KEYS: tuple[str, ...] = (
     "rule_compiler.critic.user",
     "rule_compiler.repair.system",
     "rule_compiler.repair.user",
+    "rule_compiler.dedup.system",
+    "rule_compiler.dedup.user",
 )
 
 #: ``source_refs`` 进 AST 的键顺序（硬契约；``source_key`` 永不入内）。
@@ -526,6 +559,8 @@ class FindingDraft:
     proposals: tuple[Mapping[str, Any], ...] = ()
     recommended_action: str | None = None
     confidence_gap: float | None = None
+    #: 同簇决策键（E2.5 语义去重按 reason_code + 共享键成簇；E6.2 一次决策整簇）
+    cluster_key: str | None = None
     candidate_no: int | None = None
     stage: str | None = None
 
@@ -779,12 +814,43 @@ class RepairResponse(BaseModel):
     repairs: list[RepairItemSpec] = Field(default_factory=list)
 
 
-#: 四个 LLM 响应模型（Q8：全 ``extra="forbid"`` ⇒ 未知键结构上无法落库）。
+#: 四值闭集（真源在 ``services.rule_dedup_v2``；这里只做**响应模型**的最宽校验）。
+DEDUP_VERDICTS: tuple[str, ...] = ("duplicate", "overlap", "conflict", "distinct")
+
+
+class DedupVerdictSpec(BaseModel):
+    """⑥ semantic_dedup 对**一对候选**的裁决。
+
+    ``verdict`` 刻意声明为 ``str``（不是枚举）：未知裁决值属于**该对**的降级
+    （``rule_dedup_v2.normalize_adjudication`` 判 undecided），不能让整批输出作废——
+    一个坏值就把整页判成"输出不可用"等于用降级换漏检。
+    """
+
+    model_config = _STRICT
+
+    pair_id: str = Field(min_length=1, max_length=512)
+    verdict: str
+    reason_code: str | None = Field(default=None, max_length=48)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    rationale: str | None = Field(default=None, max_length=240)
+    evidence: list[str] = Field(default_factory=list)
+
+
+class DedupResponse(BaseModel):
+    """⑥ semantic_dedup 的 LLM 出参（``{"verdicts": [...]}``）。"""
+
+    model_config = _STRICT
+
+    verdicts: list[DedupVerdictSpec] = Field(default_factory=list)
+
+
+#: 五个 LLM 响应模型（Q8：全 ``extra="forbid"`` ⇒ 未知键结构上无法落库）。
 COMPILER_RESPONSE_MODELS: tuple[type[BaseModel], ...] = (
     ParserResponse,
     SplitterResponse,
     CriticResponse,
     RepairResponse,
+    DedupResponse,
 )
 
 
@@ -1700,8 +1766,9 @@ def build_compiler_config_hash(
 ) -> str:
     """编译器配置哈希（**不含** api_key、**不含** feature flags、**不含**提示词正文）。
 
-    ``settings`` 必须由调用方只传 :data:`COMPILER_SETTING_KEYS` 两个 KNOB
-    （改预算 / 改置信度阈值 ⇒ 换幂等键，绝不命中用旧预算编译的缓存 run）。
+    ``settings`` 必须由调用方只传 :data:`COMPILER_SETTING_KEYS` 四个 KNOB
+    （改预算 / 改置信度阈值 / 改去重预算与单批对数 ⇒ 换幂等键，
+    绝不命中用旧预算编译的缓存 run）。
     """
 
     model = model_snapshot if isinstance(model_snapshot, Mapping) else {}
@@ -1774,8 +1841,16 @@ def compute_compiler_idempotency_key(
     return _digest(payload)
 
 
+def _clamp_int(value: Any, *, default: int, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(low, min(high, number))
+
+
 def normalize_settings(values: Mapping[str, Any] | None) -> dict[str, Any]:
-    """把设置读值归一为"只含两个 KNOB"的映射（缺失回落默认值，绝不带自由文本）。"""
+    """把设置读值归一为"只含四个 KNOB"的映射（缺失回落默认值，绝不带自由文本）。"""
 
     raw = values if isinstance(values, Mapping) else {}
     min_confidence = raw.get(MIN_CONFIDENCE_KNOB, DEFAULT_MIN_CONFIDENCE)
@@ -1793,7 +1868,27 @@ def normalize_settings(values: Mapping[str, Any] | None) -> dict[str, Any]:
     return {
         MIN_CONFIDENCE_KNOB: min_confidence,
         REPAIR_MAX_ROUNDS_KNOB: rounds,
+        DEDUP_MAX_CANDIDATE_PAIRS_KNOB: _clamp_int(
+            raw.get(DEDUP_MAX_CANDIDATE_PAIRS_KNOB, DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS),
+            default=DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS,
+            low=DEDUP_MAX_CANDIDATE_PAIRS_MIN,
+            high=DEDUP_MAX_CANDIDATE_PAIRS_MAX,
+        ),
+        DEDUP_PAIRS_PER_CALL_KNOB: _clamp_int(
+            raw.get(DEDUP_PAIRS_PER_CALL_KNOB, DEFAULT_DEDUP_PAIRS_PER_CALL),
+            default=DEFAULT_DEDUP_PAIRS_PER_CALL,
+            low=DEDUP_PAIRS_PER_CALL_MIN,
+            high=DEDUP_PAIRS_PER_CALL_MAX,
+        ),
     }
+
+
+def dedup_max_candidate_pairs_from(settings: Mapping[str, Any] | None) -> int:
+    return int(normalize_settings(settings)[DEDUP_MAX_CANDIDATE_PAIRS_KNOB])
+
+
+def dedup_pairs_per_call_from(settings: Mapping[str, Any] | None) -> int:
+    return int(normalize_settings(settings)[DEDUP_PAIRS_PER_CALL_KNOB])
 
 
 def min_confidence_from(settings: Mapping[str, Any] | None) -> float:
@@ -1947,6 +2042,17 @@ __all__ = [
     "GROUP_THRESHOLD_CODE",
     "COMPILER_PROMPT_KEYS",
     "COMPILER_SOURCE_REF_KEYS",
+    "SEMANTIC_DEDUP_STAGE",
+    "MAX_DEDUP_PAGES",
+    "DEDUP_VERDICTS",
+    "DedupVerdictSpec",
+    "DedupResponse",
+    "DEDUP_MAX_CANDIDATE_PAIRS_KNOB",
+    "DEDUP_PAIRS_PER_CALL_KNOB",
+    "DEFAULT_DEDUP_MAX_CANDIDATE_PAIRS",
+    "DEFAULT_DEDUP_PAIRS_PER_CALL",
+    "dedup_max_candidate_pairs_from",
+    "dedup_pairs_per_call_from",
     # 模式
     "ModeResolution",
     "resolve_compiler_mode",

@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from ..constants import ALL_DOC_TYPES, CHECK_CATEGORIES
 from ..llm_client import LLMError, get_llm_client
 from ..models import DocumentType, Rule, RuleSet
-from . import rule_defects, rule_shadow_adapter
+from . import rule_dedup_v2, rule_defects, rule_semantic_index, rule_shadow_adapter
 from .rule_service import create_rule
 from ..schemas.rule import RuleCreate, ConflictReport
 from .rule_parse_engine import (
@@ -46,7 +46,7 @@ from .rule_validation_engine import (
     empty_legacy_dependency,
     evaluate_candidates,
 )
-from .settings_service import get_prompt, get_setting
+from .settings_service import get_pipeline_flags, get_prompt, get_setting
 from .doc_normalizer import (
     normalize_doc_type as _norm_doc_type,
     normalize_field as _norm_field,
@@ -342,6 +342,103 @@ def _missing_assertion_fields(structure: dict | None) -> list[str]:
     return missing
 
 
+def _resolve_import_dedup_mode(db, tenant_id, rule_set_id) -> str:
+    """导入期去重模式（``rules.lifecycle_v2_mode``；fail-closed 到 off）。
+
+    在规则循环**之前**解析一次（循环内零 DB 读、零设置读）。读取失败一律按 off：
+    旧导入行为保持不变，绝不因为开关读不到而改变入库结果。
+    """
+
+    try:
+        snapshot = get_pipeline_flags(
+            db, tenant_id, rule_set_id=uuid.UUID(str(rule_set_id))
+        )
+    except Exception:  # pragma: no cover - 开关读取失败一律按 off
+        logger.warning("读取生命周期开关失败（导入期去重按 off）", exc_info=True)
+        return "off"
+    return rule_dedup_v2.resolve_legacy_dedup_mode(snapshot)
+
+
+def _structural_duplicate(
+    existing_rule,
+    *,
+    rule_text: str,
+    scope: dict | None,
+    structure: dict | None,
+    doc_type: str | None,
+):
+    """live 档的合并判据：**结构签名相同 且 原文归一相同**才算重复（否则一律不合并）。
+
+    与字符 Jaccard 的区别有两条，缺一不可：
+
+    1. ``field`` / ``group_kind`` / ``condition`` / ``exceptions`` 任一不同 ⇒ 投影签名不同
+       ⇒ 不合并（"同句式异字段"由此挡住）；
+    2. **原文必须一致**：旧投影（E1.3 的 ``assertion.source/target``）只有 ``doc_type``/``field``，
+       **不含阈值**——"不得超过 30 天"与"不得超过 45 天"会投出完全一样的 AST。
+       只看结构就会把阈值冲突误合并，因此原文不同的一律不合并。
+
+    真正的合并由 E2.5 出 Finding + proposal、E2.7 执行（E2.5 绝不物理合并）。
+    """
+
+    if not isinstance(structure, dict) or not structure.get("assertion"):
+        return False
+    try:
+        candidate = _legacy_rule_ast_for_dedup(
+            rule_index=0,
+            rule_text=rule_text,
+            doc_type=doc_type or "",
+            scope=scope,
+            structure=structure,
+            tolerance=None,
+        )
+        existing = _legacy_rule_ast_for_dedup(
+            rule_index=int(getattr(existing_rule, "rule_no", 0) or 0),
+            rule_text=str(getattr(existing_rule, "rule_text", "") or ""),
+            doc_type=str(getattr(existing_rule, "doc_type", "") or ""),
+            scope=getattr(existing_rule, "scope", None),
+            structure=getattr(existing_rule, "structure", None),
+            tolerance=getattr(existing_rule, "tolerance", None),
+        )
+    except Exception:  # noqa: BLE001 - 投影失败一律不合并（保守）
+        return False
+    if candidate is None or existing is None:
+        return False
+    if rule_semantic_index.structural_signature_of(
+        candidate
+    ) != rule_semantic_index.structural_signature_of(existing):
+        return False
+    # 旧投影不含阈值/字面量（`assertion.source/target` 只有 doc_type/field）：结构相同但
+    # 原文不同（"不得超过 30 天" vs "不得超过 45 天"）一律**不物理合并**，交 E2.5 出 Finding。
+    return _normalize_text(rule_text) == _normalize_text(
+        str(getattr(existing_rule, "rule_text", "") or "")
+    )
+
+
+def _legacy_rule_ast_for_dedup(
+    *,
+    rule_index: int,
+    rule_text: str,
+    doc_type: str,
+    scope: dict | None,
+    structure: dict | None,
+    tolerance: dict | None,
+) -> dict | None:
+    """旧规则 → 规范 AST（复用 E1.3 投影；失败返回 ``None``，调用方按"不合并"处理）。"""
+
+    view = rule_shadow_adapter.legacy_rule_view(
+        rule_index=rule_index,
+        rule_text=rule_text,
+        doc_type=doc_type,
+        scope=scope if isinstance(scope, dict) else None,
+        structure=structure if isinstance(structure, dict) else None,
+        tolerance=tolerance if isinstance(tolerance, dict) else {},
+    )
+    projection = rule_shadow_adapter.project_legacy_rule(
+        view, artifact_id="dedup", run_id=None
+    )
+    return dict(projection.canonical_ast)
+
+
 def _find_similar_rule(
     new_text: str,
     new_normed: str,
@@ -349,9 +446,17 @@ def _find_similar_rule(
     threshold: float = 0.75,
     new_structure: dict | None = None,
     new_scope: dict | None = None,
+    *,
+    dedup_mode: str | None = None,
+    new_doc_type: str | None = None,
 ):
     """在规则集内查找与新规则高度相似的规则（批次 10：不再按格子分组）。
-    匹配策略：
+
+    ``dedup_mode`` 为 ``"live"``（``rules.lifecycle_v2_mode`` ∈ canary/on）时，**只**把
+    "结构签名完全相同"的规则判为重复（不再用字符 Jaccard 物理合并同句式异字段/异阈值的规则）；
+    ``None`` / ``"off"`` / ``"shadow"`` 时行为与历史**逐字节一致**（identity 用例钉住）。
+
+    历史策略（``off`` / ``shadow``）：
     0. 先要求 condition + exceptions 的语义边界一致；scope 一方留空时按"填充不一致"
        处理，但需要极高的文本相似度（0.95）才允许合并；
     0.1 双方都有结构化断言且断言主体（对象类型/字段）不同 → 直接判定为不同规则，
@@ -359,6 +464,17 @@ def _find_similar_rule(
     1. 文本相似度 >= threshold 直接命中；
     2. 结构化断言签名一致（operator + 源/目标类型与字段）且文本相似度 >= 0.6 也命中。
     """
+    if dedup_mode == "live":
+        for rule in existing_rules:
+            if _structural_duplicate(
+                rule,
+                rule_text=new_text,
+                scope=new_scope,
+                structure=new_structure,
+                doc_type=new_doc_type,
+            ):
+                return rule
+        return None
     new_sig = _structure_signature(new_structure)
     new_subject = _assertion_subject(new_structure)
     new_context = _semantic_context_signature(new_structure, new_scope)
@@ -1230,6 +1346,9 @@ def import_rules_from_text(
             )
             _add_candidate(_fdt, [_fname])
 
+    # ----- E2.5：导入期去重模式（一次解析；循环内零 DB 读）-----
+    dedup_mode = _resolve_import_dedup_mode(db, tenant_id, rule_set_id)
+
     for i, item in enumerate(raw_rules, start=1):
         if not isinstance(item, dict):
             errors.append(f"第 {i} 条：非合法对象，跳过")
@@ -1492,6 +1611,8 @@ def import_rules_from_text(
             existing_rules,
             new_structure=structure,
             new_scope=scope,
+            dedup_mode=dedup_mode,
+            new_doc_type=doc_type or None,
         )
         if dup_rule:
             merged_count = _merge_into_existing(
@@ -1501,8 +1622,10 @@ def import_rules_from_text(
                 new_structure=structure,
             )
             label = f"{doc_type or '整批/全部'}/{check_category or '未分类'}"
-            logger.info("同集合并: [%s] %s... -> %s (合并数=%d)",
-                        label, rule_text[:40], dup_rule.id, merged_count)
+            # live 档只有"结构签名完全相同"才会走到这里（同句式异字段 / 异阈值不合并，
+            # 由 E2.5 语义去重出 Finding + proposal，归 E2.7 执行真正的合并）
+            logger.info("同集合并: [%s] %s... -> %s (合并数=%d, mode=%s)",
+                        label, rule_text[:40], dup_rule.id, merged_count, dedup_mode)
             skipped_detail = (
                 f"第 {i} 条：与已有规则 {dup_rule.rule_code} [{label}] 相似，"
                 f"已自动合并（{rule_text[:30]}...）"
@@ -1979,9 +2102,10 @@ def import_rules_with_skills(
             if conflict_result.get("detection_incomplete"):
                 # 检测未跑完：不能把"没检出冲突"当成"冲突已消除"，明确告知用户
                 logger.warning(
-                    "导入后冲突检测未完成: %s 组失败 / 共 %s 组",
+                    "导入后冲突检测未完成: %s 组失败 / 共 %s 组 / 原因 %s",
                     conflict_result.get("failed_groups"),
                     conflict_result.get("total_groups"),
+                    conflict_result.get("incomplete_reasons"),
                 )
                 result["import_warnings"] = list(dict.fromkeys(
                     list(result.get("import_warnings") or [])

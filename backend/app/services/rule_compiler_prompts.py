@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Task E2.3 / C2：编译六阶段的**提示词装配**（不读设置、不落库、不调模型）。
+"""Task E2.3 / C2（E2.5 加厚）：编译阶段的**提示词装配**（不读设置、不落库、不调模型）。
 
-八个模板键（租户可覆盖，默认值来自 :mod:`app.prompt_templates`）::
+十个模板键（租户可覆盖，默认值来自 :mod:`app.prompt_templates`）::
 
     rule_compiler.parser.{system,user}
     rule_compiler.splitter.{system,user}
     rule_compiler.critic.{system,user}
     rule_compiler.repair.{system,user}
+    rule_compiler.dedup.{system,user}      # E2.5 语义去重（成对裁决）
 
 三条约束：
 
@@ -34,7 +35,7 @@ from .rule_compiler_stages import (
     CRITIC_VERDICTS,
 )
 
-#: 八个模板键（顺序固定；真源在 ``rule_compiler_stages``）。
+#: 十个模板键（顺序固定；真源在 ``rule_compiler_stages``）。
 PARSER_SYSTEM_KEY, PARSER_USER_KEY, SPLITTER_SYSTEM_KEY, SPLITTER_USER_KEY = (
     COMPILER_PROMPT_KEYS[0],
     COMPILER_PROMPT_KEYS[1],
@@ -47,6 +48,7 @@ CRITIC_SYSTEM_KEY, CRITIC_USER_KEY, REPAIR_SYSTEM_KEY, REPAIR_USER_KEY = (
     COMPILER_PROMPT_KEYS[6],
     COMPILER_PROMPT_KEYS[7],
 )
+DEDUP_SYSTEM_KEY, DEDUP_USER_KEY = COMPILER_PROMPT_KEYS[8], COMPILER_PROMPT_KEYS[9]
 
 #: 注入提示词的算子清单（数据驱动：新增算子只改 ``rule_ir``）。
 OPERATOR_HINTS: str = ", ".join(OPERATORS)
@@ -81,7 +83,7 @@ def _sha256_text(text: str) -> str:
 
 @dataclass(frozen=True)
 class CompilerPrompts:
-    """八个提示词（默认值来自 :mod:`app.prompt_templates`；租户覆盖由调用方注入）。"""
+    """十个提示词（默认值来自 :mod:`app.prompt_templates`；租户覆盖由调用方注入）。"""
 
     parser_system: str = get_prompt_default(PARSER_SYSTEM_KEY)
     parser_user: str = get_prompt_default(PARSER_USER_KEY)
@@ -91,6 +93,8 @@ class CompilerPrompts:
     critic_user: str = get_prompt_default(CRITIC_USER_KEY)
     repair_system: str = get_prompt_default(REPAIR_SYSTEM_KEY)
     repair_user: str = get_prompt_default(REPAIR_USER_KEY)
+    dedup_system: str = get_prompt_default(DEDUP_SYSTEM_KEY)
+    dedup_user: str = get_prompt_default(DEDUP_USER_KEY)
 
     @classmethod
     def resolve(cls, overrides: Mapping[str, str] | None = None) -> "CompilerPrompts":
@@ -109,6 +113,8 @@ class CompilerPrompts:
             critic_user=values[CRITIC_USER_KEY],
             repair_system=values[REPAIR_SYSTEM_KEY],
             repair_user=values[REPAIR_USER_KEY],
+            dedup_system=values[DEDUP_SYSTEM_KEY],
+            dedup_user=values[DEDUP_USER_KEY],
         )
 
     def body(self, key: str) -> str:
@@ -121,6 +127,8 @@ class CompilerPrompts:
             CRITIC_USER_KEY: self.critic_user,
             REPAIR_SYSTEM_KEY: self.repair_system,
             REPAIR_USER_KEY: self.repair_user,
+            DEDUP_SYSTEM_KEY: self.dedup_system,
+            DEDUP_USER_KEY: self.dedup_user,
         }[key]
 
     def snapshot(self) -> dict[str, Any]:
@@ -338,6 +346,20 @@ def render_critic_user(
     )
 
 
+def render_dedup_user(
+    prompts: CompilerPrompts,
+    *,
+    pairs_text: str,
+    pair_count: int,
+) -> str:
+    """⑥ 语义去重的用户提示词（``{pairs}`` 由 :func:`rule_dedup_v2.render_pairs` 有界渲染）。"""
+
+    return render_template(
+        prompts.dedup_user,
+        {"pairs": pairs_text, "pair_count": int(pair_count)},
+    )
+
+
 def render_repair_user(
     prompts: CompilerPrompts,
     *,
@@ -367,6 +389,8 @@ __all__ = [
     "CRITIC_USER_KEY",
     "REPAIR_SYSTEM_KEY",
     "REPAIR_USER_KEY",
+    "DEDUP_SYSTEM_KEY",
+    "DEDUP_USER_KEY",
     "OPERATOR_HINTS",
     "DIMENSION_HINTS",
     "VERDICT_HINTS",
@@ -380,4 +404,5 @@ __all__ = [
     "render_splitter_user",
     "render_critic_user",
     "render_repair_user",
+    "render_dedup_user",
 ]

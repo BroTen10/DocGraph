@@ -55,6 +55,7 @@ from ..models import (
     CandidateRuleRevision,
     FindingResolution,
     RuleCompilationRun,
+    RuleCompilationStage,
     RuleFinding,
     RuleGroupRevision,
     RuleGroupRevisionItem,
@@ -85,6 +86,7 @@ from ..schemas.rule_lifecycle import (
     WaiverRequest,
 )
 from . import audit_service, refactor_metrics, rule_service
+from .rule_compiler_stages import SEMANTIC_DEDUP_STAGE
 from .rule_lifecycle_hash import (
     ACTIVE_FINDING_STATUSES,
     REOPEN_FINDING_STATUSES,
@@ -1524,6 +1526,24 @@ def _scope_counts(
     return dict(sorted(by_status.items())), dict(sorted(by_type.items()))
 
 
+def _latest_run_id(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID | None
+) -> uuid.UUID | None:
+    """规则集内**最新一次编译运行**（阶段行的 rule_set 支路只认它，防历史行永久毒化）。"""
+
+    if rule_set_id is None:
+        return None
+    return db.execute(
+        select(RuleCompilationRun.id)
+        .where(
+            RuleCompilationRun.tenant_id == tenant_id,
+            RuleCompilationRun.rule_set_id == rule_set_id,
+        )
+        .order_by(RuleCompilationRun.created_at.desc(), RuleCompilationRun.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
 def evaluate_publish_gate(
     db: Session,
     *,
@@ -1576,6 +1596,40 @@ def evaluate_publish_gate(
 
     if hits:
         violations.append("open_blocking_finding")
+
+    # E2.5（Q7）：``semantic_dedup`` 阶段行的 ``payload.incomplete=true`` 是**独立事实源**——
+    # 它与"无 open blocking Finding"并列而非替代：即使 run 级 ``dedup_incomplete`` Finding
+    # 被 resolve/waive，阶段行仍然成立（去重的"没看完"不可能靠关掉一条 Finding 洗白）。
+    #
+    # **作用域**（E2.5 审查修复）：阶段行必须按 **run** 限定。若按 rule_set 泛查，一次历史
+    # incomplete 会永久毒化整个规则集（新 run 全检完也发不出去，且阶段行没有 resolve 通道）。
+    # rule_set 支路只取该规则集**最新一次 run** 的语义去重行 ⇒ 新的完整 run 自然 supersede 旧的。
+    stage_targets: list[uuid.UUID] = []
+    if scope == "rule_set_only":
+        latest_run_id = _latest_run_id(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
+        if latest_run_id is not None:
+            stage_targets.append(latest_run_id)
+    else:
+        if run_id is not None:
+            stage_targets.append(run_id)
+        if rule_set_id is not None:
+            latest_run_id = _latest_run_id(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
+            if latest_run_id is not None and latest_run_id not in stage_targets:
+                stage_targets.append(latest_run_id)
+    for stage_run_id in stage_targets:
+        stage_stmt = select(RuleCompilationStage.id).where(
+            RuleCompilationStage.tenant_id == tenant_id,
+            RuleCompilationStage.run_id == stage_run_id,
+            RuleCompilationStage.stage == SEMANTIC_DEDUP_STAGE,
+            RuleCompilationStage.payload["incomplete"].astext == "true",
+        )
+        if rule_set_id is not None:
+            stage_stmt = stage_stmt.where(
+                RuleCompilationStage.rule_set_id == rule_set_id
+            )
+        if db.execute(stage_stmt.limit(1)).first() is not None:
+            violations.append("semantic_dedup_incomplete")
+            break
 
     # waived 行必须真的有生效豁免：防 raw SQL 直接把状态改成 waived 绕过门禁
     waived_stmt = select(RuleFinding).where(

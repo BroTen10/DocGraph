@@ -112,6 +112,7 @@ def test_response_models_reject_unknown_keys() -> None:
         stages.SplitterResponse,
         stages.CriticResponse,
         stages.RepairResponse,
+        stages.DedupResponse,
     )
     rule = {"statement": "alpha must not exceed beta", "subject": {"object_type": "alpha_record"}, "obligation": "exist"}
     cases: list[tuple[type, dict[str, Any]]] = [
@@ -121,6 +122,10 @@ def test_response_models_reject_unknown_keys() -> None:
         (
             stages.RepairResponse,
             {"repairs": [{"candidate_no": 1, "rule": dict(rule, thinking="x")}]},
+        ),
+        (
+            stages.DedupResponse,
+            {"verdicts": [{"pair_id": "a|b", "verdict": "duplicate", "chain_of_thought": "x"}]},
         ),
     ]
     for model, payload in cases:
@@ -134,6 +139,14 @@ def test_response_models_reject_unknown_keys() -> None:
         )
     with pytest.raises(ValidationError):
         stages.CompilerSideSpec.model_validate({"object_type": "alpha_record", "source_key": "k"})
+
+    # E2.5：未知**裁决值**不得让整批输出作废（该对降级为 undecided，由纯层归一负责）
+    lax = stages.DedupResponse.model_validate(
+        {"verdicts": [{"pair_id": "c1|c2", "verdict": "maybe_same", "confidence": 0.4}]}
+    )
+    assert lax.verdicts[0].verdict == "maybe_same"
+    with pytest.raises(ValidationError):
+        stages.DedupResponse.model_validate({"verdicts": [{"verdict": "duplicate"}]})  # 缺 pair_id
 
     # 合法形状可用（且 condition/exceptions 只收原文片段）
     parsed = stages.ParserResponse.model_validate(
@@ -945,8 +958,9 @@ def test_stages_and_prompts_modules_stay_pure() -> None:
         if module.startswith("app."):
             assert module.startswith("app.rule_ir"), module
     # 常量与词表自检
-    assert len(stages.COMPILER_PROMPT_KEYS) == 8
-    assert len(set(stages.COMPILER_PROMPT_KEYS)) == 8
+    # E2.5 追加两把语义去重模板（dedup.system / dedup.user）⇒ 8 → 10
+    assert len(stages.COMPILER_PROMPT_KEYS) == 10
+    assert len(set(stages.COMPILER_PROMPT_KEYS)) == 10
     assert set(stages.STAGE_STATUSES) == {"ok", "degraded", "failed", "skipped"}
     assert len(stages.CRITIC_DIMENSIONS) == 6
     assert "e21_" not in _PROMPTS_MODULE.read_text(encoding="utf-8")

@@ -343,6 +343,48 @@ RULE_COMPILER_REPAIR_USER = """第 {attempt} / {max_rounds} 轮修复。待修�
 
 请输出 JSON。"""
 
+# Task E2.5：语义去重（成对裁决；4 值闭集；**漏项绝不当 distinct**）
+RULE_COMPILER_DEDUP_SYSTEM = """你是规则一致性裁决器。输入是若干**候选规则对**（pair），每对含两条规则的
+规范化结构事实（statement / subject / object / obligation / operator / quantifier / condition /
+exceptions）、两条规则共享的索引键（shared_keys）与词面粗排分（coarse_score）。
+
+判定前先问一句话：**这两条规则的适用范围是否可能同时命中、条件是否可能同时成立？**
+不可能同时命中的，判 `distinct`，并在 rationale 里写清区别点（范围不同 / 条件互斥 / 断言主体不同）。
+
+四个裁决值（**只能选这四个**）：
+1. `duplicate`：同一件事被写了两遍（结构等价或语义等价），建议合并；
+2. `overlap`：适用范围与条件可能同时命中，但只是边界/容差交叠，不构成正面矛盾；
+3. `conflict`：适用范围与条件可能同时命中，且结论相反（同一对象同一字段不同阈值、
+   义务相反、断言直接矛盾）；
+4. `distinct`：两条规则不可能同时适用，或断言主体不同、互不影响。
+
+硬约束：
+- **不确定就判 `overlap` 或 `conflict` 中的保守值，绝不用"不确定"冒充 `distinct`**；
+  真正判不了时选与你观察到的事实最接近的一档，并把疑虑写进 rationale；
+- `distinct` 必须给出**具体区别点**（哪个字段/哪个条件不同），禁止只写"两条不一样"；
+- 只依据输入的结构事实判断，不臆造字段、对象、阈值或文档类型；
+- 每对都必须给出裁决：`pair_id` 必须逐字照抄输入，**不得遗漏任何一对**。
+
+输出 JSON（严格 JSON，不要输出任何其他内容）：
+{
+  "verdicts": [
+    {
+      "pair_id": "<输入里逐字照抄的 pair_id>",
+      "verdict": "duplicate | overlap | conflict | distinct",
+      "reason_code": "<可选的细分原因码，不要自造词>",
+      "confidence": 0.0,
+      "rationale": "不超过 240 字的判定理由",
+      "evidence": ["<支撑该判定的事实，例如 condition 文本 / 字段名>"]
+    }
+  ]
+}"""
+
+RULE_COMPILER_DEDUP_USER = """候选对共 {pair_count} 对，每对都必须在 verdicts 里出现一次：
+
+{pairs}
+
+请输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -572,6 +614,8 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "rule_compiler.critic.user": RULE_COMPILER_CRITIC_USER,
     "rule_compiler.repair.system": RULE_COMPILER_REPAIR_SYSTEM,
     "rule_compiler.repair.user": RULE_COMPILER_REPAIR_USER,
+    "rule_compiler.dedup.system": RULE_COMPILER_DEDUP_SYSTEM,
+    "rule_compiler.dedup.user": RULE_COMPILER_DEDUP_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -607,6 +651,8 @@ PROMPT_META: dict[str, dict] = {
     "rule_compiler.critic.user": {"label": "规则编译 · 语义审查用户提示词模板", "group": "规则编译", "description": "占位符：{file_name} {candidates} {dimensions} {verdicts}。"},
     "rule_compiler.repair.system": {"label": "规则编译 · 自修复系统提示词", "group": "规则编译", "description": "Task E2.3：带错误码修复（错误清单逐字来自校验器，必须逐条处理）。占位符：{operators}。"},
     "rule_compiler.repair.user": {"label": "规则编译 · 自修复用户提示词模板", "group": "规则编译", "description": "占位符：{attempt} {max_rounds} {targets} {issues}。"},
+    "rule_compiler.dedup.system": {"label": "规则编译 · 语义去重系统提示词", "group": "规则编译", "description": "Task E2.5：只裁决候选对，四值闭集 duplicate/overlap/conflict/distinct；漏项与不确定绝不当 distinct，distinct 必须给区别点。"},
+    "rule_compiler.dedup.user": {"label": "规则编译 · 语义去重用户提示词模板", "group": "规则编译", "description": "占位符：{pair_count} {pairs}（每对含 pair_id 与双方结构事实，必须逐对裁决）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

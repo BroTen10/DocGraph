@@ -457,6 +457,37 @@ KNOBS: dict[str, dict] = {
         "max": 5,
         "step": 1,
     },
+    # ===== Task E2.5：语义去重（两个 KNOB **参与编译配置哈希**，改动即换幂等键）=====
+    "rules.dedup_max_candidate_pairs": {
+        "label": "语义去重候选对预算",
+        "group": "规则编译",
+        "description": (
+            "一次编译里最多裁决多少对候选规则（倒排桶内配对后按层优先级与词面分排序取前 N）。"
+            "超出即**结构化上报**：stage 行 payload 记 pairs_truncated / truncated_layers，"
+            "并产出一条 run 级阻塞 Finding（dedup_incomplete），发布门据此拒绝发布——"
+            "绝不静默截断，也绝不把「没看见」当成「不重复/不冲突」。"
+            "改该值会改变编译配置哈希，因此不会命中旧预算编译出的缓存运行。"
+        ),
+        "kind": "number",
+        "default": 600,
+        "min": 50,
+        "max": 5000,
+        "step": 50,
+    },
+    "rules.dedup_pairs_per_call": {
+        "label": "语义去重单批裁决对数",
+        "group": "规则编译",
+        "description": (
+            "一次 LLM 调用裁决多少对候选（只影响页数与调用次数，不影响**裁决完整性**："
+            "分页按 (层优先级, 词面分, pair_id) 稳定切分，同一对只出现在一页）。"
+            "改该值会改变编译配置哈希，因此不会命中旧配置编译出的缓存运行。"
+        ),
+        "kind": "number",
+        "default": 12,
+        "min": 4,
+        "max": 40,
+        "step": 1,
+    },
     # ===== Task E0.3：实验特性（十个四态开关 + 横切配置 + 规则集名单） =====
     **MODE_KNOBS,
     **PIPELINE_KNOBS,

@@ -1748,9 +1748,13 @@ def test_h_new_scenario_golden_asts_compile_clean_and_are_all_accepted(world: An
         atomic for case_id, atomic in irw.golden_atomics() if case_id == _NEW_SCENARIO_CASE
     ]
     texts = tuple(str(atomic["statement"]) for atomic in atomics)
+    # E2.5：脚本必须**显式**给出语义去重的裁决（测试替身默认返回"漏项"，
+    # 那是唯一安全的默认值——需要"干净编译"的用例要自己把逐对 distinct 写出来）。
+    spec_count = len(atomics)
     compiled = rcw.compile_for(
         world,
-        responses=_new_scenario_script([dict(atomic) for atomic in atomics]),
+        responses=_new_scenario_script([dict(atomic) for atomic in atomics])
+        + [rcw.dedup_response(*rcw.candidate_pairs(spec_count))],
         texts=texts,
         clause_map=rcw.clause_map_for(texts),
         validation_specs=entries,
@@ -1777,6 +1781,7 @@ def test_h_new_scenario_golden_asts_compile_clean_and_are_all_accepted(world: An
     # 黄金 atomic 自带的 e21_warn_* 是 E2.1 的非阻塞告警（manifest 的 evidence 需求未写
     # value_type 等），与本次字段校验无关，不在此断言范围内。
     assert not [item for item in compiled.findings() if item.reason_code.startswith("e24_")]
+    import sys as _sys
     assert not [item for item in compiled.findings() if item.severity == "error"]
     grouped = [
         item
@@ -1883,7 +1888,8 @@ def test_i_off_mode_keeps_zero_field_validation(world: Any) -> None:  # noqa: F8
 
 
 def test_i_config_hash_and_idempotency_follow_the_plan_digest(world: Any) -> None:  # noqa: F811
-    assert stages.COMPILER_IDEMPOTENCY_VERSION == 2
+    # E2.5：新增两个去重 KNOB + 两把提示词模板进配置哈希 ⇒ 算法版本 2 → 3
+    assert stages.COMPILER_IDEMPOTENCY_VERSION == 3
     plan_a = rcw.rc.build_validation_plan([entry("alpha", check("present", path="$.alpha"))])
     plan_b = rcw.rc.build_validation_plan([entry("beta", check("present", path="$.beta"))])
     base = {

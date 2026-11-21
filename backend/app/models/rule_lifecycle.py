@@ -1248,7 +1248,9 @@ class RuleCompilationStage(RuleLifecycleModel, TenantOwnedMixin, Base):
     candidate_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True
     )
-    # parser / atomic_splitter / critic / validator / self_repair / finding（词表在服务层）
+    # parser / atomic_splitter / critic / validator / self_repair / semantic_dedup / finding
+    # （词表在服务层 ``rule_compiler_stages.COMPILER_STAGES``；本列刻意不设 CHECK，
+    #   E2.5 新增 semantic_dedup 属零迁移变更）
     stage: Mapped[str] = mapped_column(String(32), nullable=False)
     attempt: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("1"), default=1
