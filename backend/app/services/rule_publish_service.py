@@ -1,0 +1,2529 @@
+# -*- coding: utf-8 -*-
+"""Task E2.7 / C4：**原子发布服务**（八条发布不变量 + 一次事务）。
+
+职责（计划 §Q1–§Q4 的可执行版本）：
+
+1. :func:`evaluate_publish_invariants` —— 发布**前**可机械判定的六条不变量（①②③④⑤ + 
+   ``shadow_artifact_run`` / 组成员 / 重复身份）**只读**求值，返回
+   :class:`InvariantReport`（逐条违例 = 一个 ``code`` + 八值 ``invariant`` 之一）；
+2. :func:`publish_run` —— 一次发布 = **一个数据库事务**（事务归路由，本服务只 ``flush``、
+   **永不 commit**）：预检 → 规则集行锁 → 叶子候选 → identity/revision/group 建行 →
+   draft 版本 + 成员 → ``content_hash`` 定稿 → 版本 stats → 门禁 → 两步法发布 →
+   **兼容投影** → 快照断言；
+3. :func:`assert_version_snapshot` —— 发布**后**的两条不变量（⑥ 事务快照与哈希、
+   ⑧ 投影行的来源标记），失败即抛 :class:`VersionSnapshotMismatch`（整个事务回滚）。
+
+边界与硬约束（逐条对应任务书的"特别容易踩的坑"）：
+
+- **只 flush、绝不 commit**：``db.commit`` 在本模块出现即为缺陷（AST 扫描用例钉住）；
+- ``content_hash`` 与版本 ``stats`` 都在 ``draft → publishing`` **之前**定稿
+  （``published`` 之后守卫与触发器都会拒改）；
+- ``metadata.execution_route`` / ``metadata.published_from`` 在**建 ``RuleRevision`` 之前**
+  注入 AST：``metadata`` 在 :data:`~app.rule_ir.schema.UNHASHED_AST_FIELDS` ⇒ 内容哈希不变，
+  且不可变表只 INSERT、永不需要事后 UPDATE；
+- 不可变表（``rule_revisions`` / ``rule_group_revisions`` / ``rule_group_revision_items``）
+  **只 INSERT**；回滚走 ROLLBACK，不触发不可变触发器，因此**不需要**
+  ``rule_lifecycle_maintenance``；
+- **投影失败 = 整个发布回滚**（:class:`ProjectionFailed`），不做 degraded；
+- ``rule_no`` 只走 :func:`~app.services.rule_service.allocate_rule_no`；
+- **发布只认叶子候选**（``parent_candidate_id`` 无子 且 ``status='accepted'``）；
+- 四态开关（off / shadow / canary / on）由调用方（路由）解析成 ``mode`` 传入：
+  ``off`` ⇒ :class:`PublishDisabled`（路由 503，零写入）；``shadow`` ⇒ 只跑预检 + 门禁并
+  返回 :class:`ShadowPublishOutcome`（**不写版本、不投影**）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Final
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
+
+from ..models.rule_lifecycle import (
+    CandidateRuleRevision,
+    RuleCompilationRun,
+    RuleCompilationStage,
+    RuleGroupRevision,
+    RuleGroupRevisionItem,
+    RuleIdentity,
+    RuleRevision,
+    RuleSetVersion,
+    RuleSetVersionItem,
+    RuleSourceArtifact,
+)
+from ..rule_ir.schema import EXECUTION_HINTS, GROUP_KIND_TO_LOGIC
+from ..rule_ir.validators import validate_ast, validate_batch
+from . import rule_projection as projection
+from . import rule_service
+from .rule_compiler_stages import PARSER_STAGE
+from .rule_lifecycle_hash import hash_canonical_ast
+from .rule_lifecycle_service import (
+    GATE_SCOPES,
+    ConcurrentStateChange,
+    IllegalStateTransition,
+    LifecycleEntityNotFound,
+    LifecycleError,
+    LifecycleValidationError,
+    PublishGateResult,
+    add_version_item,
+    create_draft_version,
+    evaluate_publish_gate,
+    mark_ready_to_publish,
+    publish_version,
+    recompute_version_stats,
+    refresh_version_content_hash,
+    recompute_run_stats,
+    transition_run as lcs_transition_run,
+)
+from .rule_shadow_adapter import SHADOW_EXTRACTOR_VERSION, SHADOW_TASK_ID
+
+__all__ = [
+    "CODE_INVARIANT",
+    "INVARIANT_CODES",
+    "INVARIANT_NAMES",
+    "PLAN_ALIAS_CODES",
+    "REGISTRY_ONLY_CODES",
+    "PUBLISH_EFFECTIVE_MODES",
+    "InvariantReport",
+    "InvariantViolation",
+    "ProjectionFailed",
+    "PublishDisabled",
+    "PublishError",
+    "PublishMember",
+    "PublishOutcome",
+    "PublishPreflightFailed",
+    "ShadowArtifactNotPublishable",
+    "ShadowPublishOutcome",
+    "VersionSnapshotMismatch",
+    "REVALIDATE_NOT_RERUN",
+    "RevalidateOutcome",
+    "VersionDiffOutcome",
+    "assert_version_snapshot",
+    "diff_versions",
+    "evaluate_publish_invariants",
+    "latest_stage_payload",
+    "revalidate_run",
+    "is_shadow_artifact",
+    "shadow_artifact_run",
+    "publish_run",
+    "route_for_hint",
+]
+
+#: 发布开关的**生效**形态（``canary`` 已由 E0.3 的稳定分桶解析成 on/off，故不在此列）。
+PUBLISH_EFFECTIVE_MODES: tuple[str, ...] = ("off", "shadow", "on")
+
+#: 八条不变量的**固定枚举**（API 契约里 ``violations[].invariant`` 的取值域）。
+INVARIANT_NAMES: tuple[str, ...] = (
+    "source_coverage",
+    "blocking_findings",
+    "ast_validation",
+    "ontology_refs",
+    "execution_route",
+    "version_snapshot",
+    "transaction_rollback",
+    "compat_projection",
+)
+
+#: **可发出**违例码闭集（≤48 字符稳定 ASCII；测试锁定）。
+#:
+#: 语义边界：本元组是"服务**真的会发出**的 code 全集"，客户端可以据此穷举处理分支。
+#: 别名（计划书里的同义写法）与"只登记不发出"的守卫码**不在**这里，见
+#: :data:`PLAN_ALIAS_CODES` / :data:`REGISTRY_ONLY_CODES`。
+#:
+#: 与计划 §Q2 的差异（如实登记，不静默）：
+#:
+#: - 计划列的 ``ontology_collision_escalated`` 是 E2.6 常量 ``ontology_ref_escalated`` 的
+#:   同义写法（§Q11-⑬ 要求"原样搬运"E2.6 的三个 code，故**实际发出**的是后者）；
+#:   前者只作别名登记，不发出；
+#: - 新增三个 waiver 码（``waiver_missing_resolution`` / ``waiver_expired`` /
+#:   ``waiver_not_applicable``）：它们是 ``evaluate_publish_gate`` 的**真实**输出，
+#:   丢掉就等于把"豁免失效"从 API 契约里抹掉；
+#: - 新增 ``no_publishable_candidates``（无叶子候选）与 ``duplicate_identity_in_batch``
+#:   （同批次 ``atomic_id`` 撞车），它们是发布入口的确定性拒绝理由（§Q1 步骤 3 / R2）。
+INVARIANT_CODES: tuple[str, ...] = (
+    # ① source coverage
+    "source_coverage_gate_failed",
+    "source_uncovered_finding_open",
+    # ② blocking findings（含语义去重未完成与豁免核验）
+    "open_blocking_finding",
+    "semantic_dedup_incomplete",
+    "waiver_missing_resolution",
+    "waiver_expired",
+    "waiver_not_applicable",
+    # ③ AST validation
+    "ast_validation_failed",
+    "requires_recompile",
+    "legacy_uncompiled_member",
+    "field_validation_degraded",
+    # ④ ontology refs
+    "ontology_ref_unresolved",
+    "ontology_ref_provisional_deterministic",
+    "ontology_ref_escalated",
+    # ⑤ execution route
+    "execution_route_missing",
+    # ⑥ version snapshot
+    "version_has_no_items",
+    "no_publishable_candidates",
+    "duplicate_identity_in_batch",
+    "group_membership_invalid",
+    "content_hash_mismatch",
+    "version_snapshot_mismatch",
+    # ⑧ compat projection
+    "projection_failed",
+    # E1.3 ⑭：影子材料所属 run 不得发布
+    "shadow_artifact_run",
+)
+
+#: 计划书里的写法 → 实际发出的 code（只登记、不发出；两者语义等价）。
+PLAN_ALIAS_CODES: Mapping[str, str] = {
+    "ontology_collision_escalated": "ontology_ref_escalated",
+}
+
+#: **只登记不发出**的守卫码：它们对应的不变量由"行为"证明而不是由某条违例证明
+#: （⑦ 事务回滚 = 失败后零新行，见 ``test_invariant_rollback_leaves_zero_new_rows``）。
+#: 客户端不应对它们做穷举分支。
+REGISTRY_ONLY_CODES: tuple[str, ...] = ("rollback_incomplete",)
+
+#: 违例码 → 八条不变量之一（机械映射，测试逐条锁定；键集与 :data:`INVARIANT_CODES` 相等）。
+CODE_INVARIANT: Mapping[str, str] = {
+    "source_coverage_gate_failed": "source_coverage",
+    "source_uncovered_finding_open": "source_coverage",
+    "shadow_artifact_run": "source_coverage",
+    "open_blocking_finding": "blocking_findings",
+    "semantic_dedup_incomplete": "blocking_findings",
+    "waiver_missing_resolution": "blocking_findings",
+    "waiver_expired": "blocking_findings",
+    "waiver_not_applicable": "blocking_findings",
+    "ast_validation_failed": "ast_validation",
+    "requires_recompile": "ast_validation",
+    "legacy_uncompiled_member": "ast_validation",
+    "field_validation_degraded": "ast_validation",
+    "ontology_ref_unresolved": "ontology_refs",
+    "ontology_ref_provisional_deterministic": "ontology_refs",
+    "ontology_ref_escalated": "ontology_refs",
+    "execution_route_missing": "execution_route",
+    "version_has_no_items": "version_snapshot",
+    "no_publishable_candidates": "version_snapshot",
+    "duplicate_identity_in_batch": "version_snapshot",
+    "group_membership_invalid": "version_snapshot",
+    "content_hash_mismatch": "version_snapshot",
+    "version_snapshot_mismatch": "version_snapshot",
+    "projection_failed": "compat_projection",
+}
+
+#: 内部旧名（历史引用；语义同 :data:`CODE_INVARIANT`）。
+_CODE_INVARIANT: Mapping[str, str] = CODE_INVARIANT
+
+#: 门禁（E1.2）原因码 → 本服务的违例码（未登记的门禁原因**fail-closed**归到 ②）。
+_GATE_CODE_MAP: dict[str, str] = {
+    reason: reason
+    for reason in (
+        "open_blocking_finding",
+        "semantic_dedup_incomplete",
+        "waiver_missing_resolution",
+        "waiver_expired",
+        "waiver_not_applicable",
+        "ontology_ref_unresolved",
+        "ontology_ref_provisional_deterministic",
+        "ontology_ref_escalated",
+    )
+}
+
+#: 叶子候选的审计细节里最多列的 id 数（防审计写正文/超长列表）。
+_MAX_VIOLATION_IDS: Final[int] = 50
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _jsonable(value: Any) -> Any:
+    """UUID / datetime / 元组递归转成 JSON 可序列化形态（响应体与审计共用同一口径）。"""
+
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def route_for_hint(hint: Any) -> str | None:
+    """``execution_hint`` → 静态路由标签（**唯一取用处**是 :data:`projection.ROUTE_BY_HINT`）。"""
+
+    return projection.execution_route_of({"execution_hint": hint})
+
+
+# ============================================================================
+# ① 违例 / 报告
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class InvariantViolation:
+    """一条不变量违例：``invariant`` ∈ :data:`INVARIANT_NAMES`，``code`` ∈ :data:`INVARIANT_CODES`。"""
+
+    code: str
+    invariant: str
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "invariant": self.invariant,
+            "code": self.code,
+            "details": _jsonable(dict(self.details)),
+        }
+
+
+@dataclass(frozen=True)
+class PublishMember:
+    """一个**叶子候选**（发布的唯一成员来源）。"""
+
+    candidate_id: uuid.UUID
+    candidate_no: int
+    rule_key: str
+    atomic_id: str | None
+    ast: Mapping[str, Any]
+    fingerprint: str = ""
+
+    @property
+    def execution_hint(self) -> str:
+        return _text(self.ast.get("execution_hint")) if isinstance(self.ast, Mapping) else ""
+
+    @property
+    def execution_route(self) -> str | None:
+        return route_for_hint(self.execution_hint)
+
+    @property
+    def group_id(self) -> str | None:
+        value = self.ast.get("group_id") if isinstance(self.ast, Mapping) else None
+        return _text(value) or None
+
+    @property
+    def group_kind(self) -> str | None:
+        value = self.ast.get("group_kind") if isinstance(self.ast, Mapping) else None
+        return _text(value) or None
+
+    @property
+    def at_least_n(self) -> int | None:
+        value = self.ast.get("at_least_n") if isinstance(self.ast, Mapping) else None
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def as_summary(self) -> dict[str, Any]:
+        return {
+            "candidate_id": str(self.candidate_id),
+            "candidate_no": int(self.candidate_no),
+            "rule_key": self.rule_key,
+            "atomic_id": self.atomic_id,
+            "execution_hint": self.execution_hint or None,
+            "execution_route": self.execution_route,
+            "statement": _text(self.ast.get("statement"))[:240] if isinstance(self.ast, Mapping) else "",
+        }
+
+
+@dataclass(frozen=True)
+class InvariantReport:
+    """一次预检（或快照断言）的结果。"""
+
+    tenant_id: uuid.UUID
+    run_id: uuid.UUID | None
+    rule_set_id: uuid.UUID | None
+    violations: tuple[InvariantViolation, ...] = ()
+    warnings: tuple[Mapping[str, Any], ...] = ()
+    members: tuple[PublishMember, ...] = ()
+    gate: PublishGateResult | None = None
+    checked: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        return not self.violations
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(item.code for item in self.violations))
+
+    @property
+    def invariants(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(item.invariant for item in self.violations))
+
+    def by_invariant(self) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in self.violations:
+            grouped.setdefault(item.invariant, []).append(item.as_payload())
+        return grouped
+
+    def as_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "passed": self.passed,
+            "checked": list(self.checked),
+            "violations": [item.as_payload() for item in self.violations],
+            "warnings": _jsonable([dict(item) for item in self.warnings]),
+        }
+        if self.gate is not None:
+            payload["gate"] = _jsonable(self.gate.as_details())
+        return payload
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "run_id": str(self.run_id) if self.run_id else None,
+            "rule_set_id": str(self.rule_set_id) if self.rule_set_id else None,
+            "violations": [item.as_payload() for item in self.violations],
+        }
+
+    def as_json(self) -> dict[str, Any]:
+        """``as_payload()`` 的 JSON 安全形态（双保险：UUID/datetime 一律字符串化）。"""
+
+        return _jsonable(self.as_payload())
+
+
+# ============================================================================
+# ② 错误类型（路由据此映射 HTTP 码）
+# ============================================================================
+
+
+class PublishError(LifecycleError):
+    """发布链路错误基类。"""
+
+    code = "publish_failed"
+
+
+class PublishDisabled(PublishError):
+    """``rules.publish_v2_mode=off``（路由 503，**零写入**）。"""
+
+    code = "publish_v2_mode_off"
+
+
+class ShadowArtifactNotPublishable(PublishError):
+    """影子材料（E1.3）所属 run 不得发布（路由 409）。"""
+
+    code = "shadow_artifact_not_publishable"
+
+
+class PublishPreflightFailed(PublishError):
+    """预检未通过：逐条不变量违例（路由 409 + 逐条违例）。"""
+
+    code = "publish_preflight_failed"
+
+    def __init__(self, report: InvariantReport):
+        self.report = report
+        super().__init__(
+            f"rule_publish.{self.code}: {len(report.violations)} 条不变量违例",
+            details=report.summary(),
+        )
+
+
+class ProjectionFailed(PublishError):
+    """兼容投影失败 ⇒ **整个发布回滚**（不做 degraded）。"""
+
+    code = "projection_failed"
+
+    def __init__(self, message: str, *, report: InvariantReport | None = None, details=None):
+        self.report = report
+        super().__init__(f"rule_publish.{self.code}: {message}", details=details)
+
+
+class VersionSnapshotMismatch(PublishError):
+    """不变量⑥/⑧ 的快照断言未通过（整个事务回滚）。"""
+
+    code = "version_snapshot_mismatch"
+
+    def __init__(self, report: InvariantReport):
+        self.report = report
+        super().__init__(
+            f"rule_publish.{self.code}: 发布后快照与版本不一致",
+            details=report.summary(),
+        )
+
+
+# ============================================================================
+# ③ 叶子成员（发布只认叶子候选）
+# ============================================================================
+
+
+def _load_run(
+    db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID, for_update: bool = False
+) -> RuleCompilationRun:
+    stmt = select(RuleCompilationRun).where(
+        RuleCompilationRun.tenant_id == tenant_id, RuleCompilationRun.id == run_id
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    run = db.execute(stmt).scalar_one_or_none()
+    if run is None:
+        raise LifecycleEntityNotFound("rule_compilation_runs", run_id)
+    return run
+
+
+def is_shadow_artifact(artifact: RuleSourceArtifact | None) -> bool:
+    """这份材料是不是 E1.3 的影子材料（``extractor_version`` 或 ``metadata.shadow.task``）。"""
+
+    if artifact is None:
+        return False
+    if _text(getattr(artifact, "extractor_version", "")) == SHADOW_EXTRACTOR_VERSION:
+        return True
+    metadata = getattr(artifact, "source_metadata", None)
+    if isinstance(metadata, Mapping):
+        shadow = metadata.get("shadow")
+        if isinstance(shadow, Mapping) and _text(shadow.get("task")) == SHADOW_TASK_ID:
+            return True
+    return False
+
+
+def shadow_artifact_run(db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID) -> RuleSourceArtifact | None:
+    """run 的材料是影子材料时返回它（否则 ``None``）——"影子 run 不得发布"的唯一判据。"""
+
+    artifact = db.execute(
+        select(RuleSourceArtifact).where(
+            RuleSourceArtifact.tenant_id == tenant_id,
+            RuleSourceArtifact.id
+            == select(RuleCompilationRun.source_artifact_id)
+            .where(
+                RuleCompilationRun.tenant_id == tenant_id,
+                RuleCompilationRun.id == run_id,
+            )
+            .scalar_subquery(),
+        )
+    ).scalar_one_or_none()
+    return artifact if is_shadow_artifact(artifact) else None
+
+
+def _leaf_members(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID, run_id: uuid.UUID
+) -> tuple[PublishMember, ...]:
+    """叶子候选 = ``status='accepted'`` **且** ``parent_candidate_id`` 无子。
+
+    只有叶子才是"最终结论"：父候选在自修复链上已被子候选取代（E2.3 的 R1 裁决），
+    发布父候选会把被取代的中间产物变成正式规则。
+    """
+
+    child = aliased(CandidateRuleRevision)
+    has_child = (
+        select(child.id)
+        .where(child.tenant_id == tenant_id)
+        .where(child.parent_candidate_id == CandidateRuleRevision.id)
+        .exists()
+    )
+    rows = list(
+        db.execute(
+            select(CandidateRuleRevision)
+            .where(
+                CandidateRuleRevision.tenant_id == tenant_id,
+                CandidateRuleRevision.rule_set_id == rule_set_id,
+                CandidateRuleRevision.run_id == run_id,
+                CandidateRuleRevision.status == "accepted",
+                ~has_child,
+            )
+            .order_by(CandidateRuleRevision.candidate_no.asc(), CandidateRuleRevision.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    members: list[PublishMember] = []
+    for row in rows:
+        ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        atomic_id = _text(ast.get("atomic_id")) or None
+        members.append(
+            PublishMember(
+                candidate_id=row.id,
+                candidate_no=int(row.candidate_no),
+                rule_key=f"v2.{atomic_id}" if atomic_id else f"v2.candidate.{row.id}",
+                atomic_id=atomic_id,
+                ast=ast,
+                fingerprint=_text(row.fingerprint),
+            )
+        )
+    return tuple(members)
+
+
+def latest_stage_payload(
+    db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID, stage: str
+) -> dict[str, Any] | None:
+    """最新一条**批级**阶段行的 payload（``candidate_id IS NULL``；缺行 ⇒ ``None``）。"""
+
+    row = db.execute(
+        select(RuleCompilationStage.payload)
+        .where(
+            RuleCompilationStage.tenant_id == tenant_id,
+            RuleCompilationStage.run_id == run_id,
+            RuleCompilationStage.stage == stage,
+            RuleCompilationStage.candidate_id.is_(None),
+        )
+        .order_by(
+            RuleCompilationStage.attempt.desc(), RuleCompilationStage.created_at.desc()
+        )
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    payload = row[0]
+    return dict(payload) if isinstance(payload, Mapping) else None
+
+
+def _classify_gate_reason(reason: str) -> tuple[str, str]:
+    """门禁原因码 → ``(invariant, code)``；未登记的一律 fail-closed 归到 ②。"""
+
+    code = _GATE_CODE_MAP.get(str(reason))
+    if code is None:
+        return "blocking_findings", "open_blocking_finding"
+    invariant = _CODE_INVARIANT.get(code, "blocking_findings")
+    return invariant, code
+
+
+def _group_members(
+    members: Sequence[PublishMember],
+) -> dict[str, list[PublishMember]]:
+    groups: dict[str, list[PublishMember]] = {}
+    for member in members:
+        group_id = member.group_id
+        if group_id:
+            groups.setdefault(group_id, []).append(member)
+    return groups
+
+
+def _group_membership_violations(members: Sequence[PublishMember]) -> list[InvariantViolation]:
+    """E2.3 ⑲：RuleGroup 成员与逻辑一致性（成员 ≥2 / 阈值域 / 同批 / hint 一致）。"""
+
+    violations: list[InvariantViolation] = []
+    for group_id, group in sorted(_group_members(members).items()):
+        kinds = sorted({member.group_kind or "" for member in group})
+        if len(group) < 2:
+            violations.append(
+                InvariantViolation(
+                    code="group_membership_invalid",
+                    invariant="version_snapshot",
+                    details={
+                        "group_id": group_id,
+                        "reason": "group_too_small",
+                        "member_count": len(group),
+                        "rule_keys": [member.rule_key for member in group][:_MAX_VIOLATION_IDS],
+                    },
+                )
+            )
+        if len(kinds) != 1 or kinds[0] not in GROUP_KIND_TO_LOGIC:
+            violations.append(
+                InvariantViolation(
+                    code="group_membership_invalid",
+                    invariant="version_snapshot",
+                    details={
+                        "group_id": group_id,
+                        "reason": "group_kind_inconsistent",
+                        "group_kinds": kinds,
+                    },
+                )
+            )
+            continue
+        group_kind = kinds[0]
+        logic = GROUP_KIND_TO_LOGIC[group_kind]
+        if logic == "at_least":
+            thresholds = sorted(
+                {member.at_least_n for member in group if member.at_least_n is not None}
+            )
+            if len(thresholds) != 1 or not (1 <= thresholds[0] <= len(group)):
+                violations.append(
+                    InvariantViolation(
+                        code="group_membership_invalid",
+                        invariant="version_snapshot",
+                        details={
+                            "group_id": group_id,
+                            "reason": "group_threshold_invalid",
+                            "thresholds": thresholds,
+                            "member_count": len(group),
+                        },
+                    )
+                )
+        hints = sorted({member.execution_hint for member in group})
+        if len(hints) != 1:
+            violations.append(
+                InvariantViolation(
+                    code="group_membership_invalid",
+                    invariant="version_snapshot",
+                    details={
+                        "group_id": group_id,
+                        "reason": "group_execution_hint_inconsistent",
+                        "execution_hints": hints,
+                    },
+                )
+            )
+    return violations
+
+
+# ============================================================================
+# ④ 预检：发布前可机械判定的不变量（只读）
+# ============================================================================
+
+
+def evaluate_publish_invariants(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    rule_set_id: uuid.UUID | None = None,
+    members: Sequence[PublishMember] | None = None,
+    gate_scope: str = "run_and_rule_set",
+) -> InvariantReport:
+    """发布前预检（**只读**）：① ② ③ ④ ⑤ + 影子材料 / 组成员 / 重复身份。
+
+    - ``members`` 为空 ⇒ 现算叶子候选（:func:`_leaf_members`）；
+    - ``gate_scope`` 必须是 :data:`~app.services.rule_lifecycle_service.GATE_SCOPES` 之一；
+    - ⑥（快照与哈希）与 ⑧（投影标记）只能在**建版本之后**判定，见
+      :func:`assert_version_snapshot`：预检把它登记为"未检查"而不是假装通过。
+    """
+
+    if gate_scope not in GATE_SCOPES:
+        raise LifecycleValidationError(
+            f"未知门禁范围 {gate_scope!r}（允许 {list(GATE_SCOPES)}）", code="gate_scope_invalid"
+        )
+    run = _load_run(db, tenant_id=tenant_id, run_id=run_id)
+    target_rule_set_id = rule_set_id or run.rule_set_id
+
+    violations: list[InvariantViolation] = []
+    warnings: list[dict[str, Any]] = []
+    if members is None:
+        members = _leaf_members(
+            db, tenant_id=tenant_id, rule_set_id=target_rule_set_id, run_id=run_id
+        )
+    members = tuple(members)
+
+    # ---- ⑭ 影子材料（E1.3）：在其它不变量之前判（材料都不该发布，别的结论无意义）----
+    artifact = db.execute(
+        select(RuleSourceArtifact).where(
+            RuleSourceArtifact.tenant_id == tenant_id,
+            RuleSourceArtifact.id == run.source_artifact_id,
+        )
+    ).scalar_one_or_none()
+    if artifact is None or is_shadow_artifact(artifact):
+        violations.append(
+            InvariantViolation(
+                code="shadow_artifact_run",
+                invariant="source_coverage",
+                details={
+                    "run_id": str(run_id),
+                    "artifact_id": str(run.source_artifact_id),
+                    "artifact_missing": artifact is None,
+                    "extractor_version": getattr(artifact, "extractor_version", None),
+                },
+            )
+        )
+
+    # ---- ① source coverage：最新批级 parser 阶段行（合取 run_failed） ----
+    parser_payload = latest_stage_payload(db, tenant_id=tenant_id, run_id=run_id, stage=PARSER_STAGE)
+    if parser_payload is None:
+        violations.append(
+            InvariantViolation(
+                code="source_coverage_gate_failed",
+                invariant="source_coverage",
+                details={"reason": "parser_stage_missing", "run_id": str(run_id)},
+            )
+        )
+    else:
+        run_failed = parser_payload.get("run_failed")
+        if run_failed is True or _text(run_failed).lower() == "true":
+            violations.append(
+                InvariantViolation(
+                    code="source_coverage_gate_failed",
+                    invariant="source_coverage",
+                    details={"reason": "run_failed", "run_id": str(run_id)},
+                )
+            )
+        if _text(parser_payload.get("coverage_gate_passed")).lower() != "true":
+            violations.append(
+                InvariantViolation(
+                    code="source_coverage_gate_failed",
+                    invariant="source_coverage",
+                    details={
+                        "reason": "coverage_gate_not_passed",
+                        "gate_reason": parser_payload.get("coverage_gate_reason"),
+                        "source_coverage_ratio": parser_payload.get("source_coverage_ratio"),
+                        "source_blocks": parser_payload.get("source_blocks"),
+                        "source_blocks_covered": parser_payload.get("source_blocks_covered"),
+                    },
+                )
+            )
+    uncovered = _open_source_uncovered_ids(db, tenant_id=tenant_id, run_id=run_id)
+    if uncovered:
+        violations.append(
+            InvariantViolation(
+                code="source_uncovered_finding_open",
+                invariant="source_coverage",
+                details={
+                    "finding_ids": [str(item) for item in uncovered],
+                    "count": len(uncovered),
+                },
+            )
+        )
+
+    # ---- ② ④ 门禁（未决 blocking Finding / 语义去重 / 本体阻塞 / 豁免核验）----
+    gate = evaluate_publish_gate(
+        db,
+        tenant_id=tenant_id,
+        run_id=run_id,
+        rule_set_id=target_rule_set_id,
+        scope=gate_scope,
+    )
+    seen_codes: set[str] = set()
+    for reason in gate.violations:
+        invariant, code = _classify_gate_reason(reason)
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        violations.append(
+            InvariantViolation(
+                code=code,
+                invariant=invariant,
+                details={
+                    "gate_reason": reason,
+                    "scope": gate.scope,
+                    "blocking_finding_ids": [str(item) for item in gate.blocking_finding_ids][
+                        :_MAX_VIOLATION_IDS
+                    ],
+                    "counts_by_type": dict(gate.counts_by_type),
+                    "ontology_blockers": [dict(item) for item in gate.ontology_blockers][
+                        :_MAX_VIOLATION_IDS
+                    ],
+                },
+            )
+        )
+
+    # ---- ⑨ 字段校验：最新批级 validator 阶段行 payload.field_validation.status ----
+    validator_payload = latest_stage_payload(
+        db, tenant_id=tenant_id, run_id=run_id, stage="validator"
+    )
+    field_validation = (
+        validator_payload.get("field_validation") if isinstance(validator_payload, Mapping) else None
+    )
+    if isinstance(field_validation, Mapping):
+        status = _text(field_validation.get("status"))
+        # 计划为空（无 Skill 声明）时**没有** field_validation 键 ⇒ 不算违例；
+        # 有结论且不是 ok（degraded / skipped / stale）⇒ 阻塞。
+        if status and status != "ok":
+            violations.append(
+                InvariantViolation(
+                    code="field_validation_degraded",
+                    invariant="ast_validation",
+                    details={
+                        "status": status,
+                        "attempt": validator_payload.get("attempt"),
+                        "plan_digest": field_validation.get("plan_digest"),
+                    },
+                )
+            )
+
+    # ---- ③ 每条规则通过 AST 校验（纯函数，零 DB）----
+    for member in members:
+        report = validate_ast(member.ast, mode="compiler")
+        if report.errors:
+            violations.append(
+                InvariantViolation(
+                    code="ast_validation_failed",
+                    invariant="ast_validation",
+                    details={
+                        "rule_key": member.rule_key,
+                        "candidate_no": member.candidate_no,
+                        "errors": int(report.errors),
+                        "error_codes": sorted(
+                            {issue.rule_id for issue in report.error_issues}
+                        )[:_MAX_VIOLATION_IDS],
+                    },
+                )
+            )
+        if report.requires_recompile:
+            violations.append(
+                InvariantViolation(
+                    code="requires_recompile",
+                    invariant="ast_validation",
+                    details={
+                        "rule_key": member.rule_key,
+                        "candidate_no": member.candidate_no,
+                        "mode": report.mode,
+                    },
+                )
+            )
+        if member.ast.get("legacy_uncompiled") is True:
+            violations.append(
+                InvariantViolation(
+                    code="legacy_uncompiled_member",
+                    invariant="ast_validation",
+                    details={"rule_key": member.rule_key, "candidate_no": member.candidate_no},
+                )
+            )
+
+    # ---- ⑤ 每条规则有 execution route ----
+    for member in members:
+        hint = member.execution_hint
+        if hint not in EXECUTION_HINTS:
+            violations.append(
+                InvariantViolation(
+                    code="execution_route_missing",
+                    invariant="execution_route",
+                    details={
+                        "rule_key": member.rule_key,
+                        "reason": "execution_hint_invalid",
+                        "execution_hint": hint or None,
+                    },
+                )
+            )
+            continue
+        expected = projection.ROUTE_BY_HINT[hint]
+        metadata = member.ast.get("metadata")
+        actual = _text(metadata.get("execution_route")) if isinstance(metadata, Mapping) else ""
+        if not actual:
+            # 候选 AST 上还没有路由标签是**正常态**：发布服务在建 RuleRevision 之前注入
+            # （Q3）。这里登记一条 warning，真正的"必须存在"由 assert_version_snapshot 判。
+            warnings.append(
+                {
+                    "code": "execution_route_injected_at_publish",
+                    "rule_key": member.rule_key,
+                    "execution_hint": hint,
+                    "expected_route": expected,
+                }
+            )
+        elif actual != expected:
+            violations.append(
+                InvariantViolation(
+                    code="execution_route_missing",
+                    invariant="execution_route",
+                    details={
+                        "rule_key": member.rule_key,
+                        "reason": "route_mismatch",
+                        "execution_hint": hint,
+                        "expected": expected,
+                        "actual": actual,
+                    },
+                )
+            )
+
+    # ---- ⑥ 版本成员（叶子候选 + 组一致性 + 批次内身份唯一）----
+    if not members:
+        violations.append(
+            InvariantViolation(
+                code="no_publishable_candidates",
+                invariant="version_snapshot",
+                details={
+                    "run_id": str(run_id),
+                    "rule_set_id": str(target_rule_set_id),
+                    "hint": "发布只认叶子候选（parent_candidate_id 无子 且 status='accepted'）",
+                },
+            )
+        )
+    atomic_ids = [_text(member.atomic_id) for member in members]
+    duplicates = sorted({item for item in atomic_ids if item and atomic_ids.count(item) > 1})
+    if duplicates:
+        violations.append(
+            InvariantViolation(
+                code="duplicate_identity_in_batch",
+                invariant="version_snapshot",
+                details={"atomic_ids": duplicates[:_MAX_VIOLATION_IDS], "count": len(duplicates)},
+            )
+        )
+    violations.extend(_group_membership_violations(members))
+
+    return InvariantReport(
+        tenant_id=tenant_id,
+        run_id=run_id,
+        rule_set_id=target_rule_set_id,
+        violations=tuple(violations),
+        warnings=tuple(warnings),
+        members=members,
+        gate=gate,
+        checked=(
+            "source_coverage",
+            "blocking_findings",
+            "ast_validation",
+            "ontology_refs",
+            "execution_route",
+            "shadow_artifact",
+            "group_membership",
+        ),
+    )
+
+
+def _finding_model():
+    from ..models.rule_lifecycle import RuleFinding
+
+    return RuleFinding
+
+
+def _open_source_uncovered_ids(
+    db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+) -> tuple[uuid.UUID, ...]:
+    """本 run 未决且 blocking 的 ``source_uncovered`` Finding（走部分索引同形谓词）。"""
+
+    model = _finding_model()
+    return tuple(
+        db.execute(
+            select(model.id)
+            .where(
+                model.tenant_id == tenant_id,
+                model.run_id == run_id,
+                model.blocking == True,  # noqa: E712 - PG 归一化后命中部分索引
+                model.status == "open",
+                model.type == "source_uncovered",
+            )
+            .limit(_MAX_VIOLATION_IDS)
+        )
+        .scalars()
+        .all()
+    )
+
+
+# ============================================================================
+# ⑤ 建行：identity / revision / group（只 INSERT、只 flush）
+# ============================================================================
+
+
+def _inject_publish_metadata(
+    ast: Mapping[str, Any], *, member: PublishMember, run_id: uuid.UUID
+) -> dict[str, Any]:
+    """在建 ``RuleRevision`` **之前**把执行路由与出处注入 AST（``metadata`` 不参与哈希）。"""
+
+    route = member.execution_route
+    if route is None:
+        raise LifecycleValidationError(
+            f"候选 {member.candidate_no} 的 execution_hint {member.execution_hint!r} 不能映射到执行路由",
+            code="execution_route_missing",
+            details={"rule_key": member.rule_key},
+        )
+    payload = dict(ast)
+    metadata = payload.get("metadata")
+    metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
+    metadata["execution_route"] = route
+    metadata["published_from"] = {
+        "run_id": str(run_id),
+        "candidate_id": str(member.candidate_id),
+        "candidate_no": int(member.candidate_no),
+    }
+    payload["metadata"] = metadata
+    return payload
+
+
+def _get_or_create_identity(
+    db: Session, *, tenant_id: uuid.UUID, rule_set: Any, member: PublishMember
+) -> RuleIdentity:
+    """``rule_key = f"v2.{atomic_id}"``；新身份经**既有** ``allocate_rule_no`` 取流水号。"""
+
+    identity = db.execute(
+        select(RuleIdentity).where(
+            RuleIdentity.tenant_id == tenant_id,
+            RuleIdentity.rule_set_id == rule_set.id,
+            RuleIdentity.rule_key == member.rule_key,
+        )
+    ).scalar_one_or_none()
+    if identity is not None:
+        return identity
+    rule_no = rule_service.allocate_rule_no(db, tenant_id, rule_set.id)
+    identity = RuleIdentity(
+        tenant_id=tenant_id,
+        rule_set_id=rule_set.id,
+        rule_key=member.rule_key,
+        rule_no=int(rule_no),
+        origin="compiler",
+    )
+    db.add(identity)
+    db.flush()
+    return identity
+
+
+def _max_revision_no(db: Session, *, tenant_id: uuid.UUID, identity_id: uuid.UUID) -> int:
+    return int(
+        db.execute(
+            select(func.max(RuleRevision.revision_no)).where(
+                RuleRevision.tenant_id == tenant_id,
+                RuleRevision.rule_identity_id == identity_id,
+            )
+        ).scalar_one_or_none()
+        or 0
+    )
+
+
+def _get_or_create_revision(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    identity: RuleIdentity,
+    member: PublishMember,
+    ast: Mapping[str, Any],
+    actor: str | None,
+) -> tuple[RuleRevision, bool]:
+    """同内容（``content_hash``）的修订**复用**，内容变了才追加 ``revision_no``（不可变追加）。"""
+
+    content_hash = hash_canonical_ast(ast)
+    existing = db.execute(
+        select(RuleRevision).where(
+            RuleRevision.tenant_id == tenant_id,
+            RuleRevision.rule_identity_id == identity.id,
+            RuleRevision.content_hash == content_hash,
+        )
+    ).scalars().first()
+    if existing is not None:
+        return existing, False
+    revision = RuleRevision(
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        rule_identity_id=identity.id,
+        revision_no=_max_revision_no(db, tenant_id=tenant_id, identity_id=identity.id) + 1,
+        canonical_ast=dict(ast),
+        content_hash=content_hash,
+        created_from_candidate_id=member.candidate_id,
+        origin="compiler",
+        legacy_uncompiled=False,
+        created_by=actor,
+    )
+    db.add(revision)
+    db.flush()
+    return revision, True
+
+
+def _group_digest(logic: str, threshold: int | None, member_hashes: Sequence[str]) -> tuple:
+    return (str(logic), int(threshold) if threshold is not None else None, tuple(member_hashes))
+
+
+def _get_or_create_group_revision(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    group_id: str,
+    group_kind: str,
+    threshold: int | None,
+    member_revisions: Sequence[RuleRevision],
+    actor: str | None,
+) -> tuple[RuleGroupRevision, bool]:
+    """按 ``(group_key)`` 定位；内容（逻辑 + 阈值 + 成员哈希）相同则复用，否则追加修订号。"""
+
+    logic = GROUP_KIND_TO_LOGIC[group_kind]
+    group_key = f"v2.group.{group_id}"
+    member_hashes = [revision.content_hash for revision in member_revisions]
+    rows = list(
+        db.execute(
+            select(RuleGroupRevision)
+            .where(
+                RuleGroupRevision.tenant_id == tenant_id,
+                RuleGroupRevision.rule_set_id == rule_set_id,
+                RuleGroupRevision.group_key == group_key,
+            )
+            .order_by(RuleGroupRevision.revision_no.desc())
+        )
+        .scalars()
+        .all()
+    )
+    for row in rows:
+        existing_members = list(
+            db.execute(
+                select(RuleGroupRevisionItem.rule_revision_id)
+                .where(
+                    RuleGroupRevisionItem.tenant_id == tenant_id,
+                    RuleGroupRevisionItem.group_revision_id == row.id,
+                )
+                .order_by(RuleGroupRevisionItem.ordinal.asc())
+            )
+            .scalars()
+            .all()
+        )
+        hashes = []
+        for member_id in existing_members:
+            revision = db.execute(
+                select(RuleRevision.content_hash).where(
+                    RuleRevision.tenant_id == tenant_id, RuleRevision.id == member_id
+                )
+            ).scalar_one_or_none()
+            if revision is None:
+                hashes = []
+                break
+            hashes.append(str(revision))
+        if hashes and _group_digest(row.logic, row.threshold, hashes) == _group_digest(
+            logic, threshold, member_hashes
+        ):
+            return row, False
+    revision_no = (
+        int(db.execute(
+            select(func.max(RuleGroupRevision.revision_no)).where(
+                RuleGroupRevision.tenant_id == tenant_id,
+                RuleGroupRevision.rule_set_id == rule_set_id,
+                RuleGroupRevision.group_key == group_key,
+            )
+        ).scalar_one_or_none()
+        or 0)
+        + 1
+    )
+    group = RuleGroupRevision(
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        group_key=group_key,
+        revision_no=revision_no,
+        logic=logic,
+        threshold=threshold if logic == "at_least" else None,
+        provenance=[
+            {
+                "origin": "compiler",
+                "group_id": group_id,
+                "group_kind": group_kind,
+                "member_count": len(member_revisions),
+            }
+        ],
+        origin="compiler",
+        created_by=actor,
+    )
+    db.add(group)
+    db.flush()
+    for index, revision in enumerate(member_revisions, start=1):
+        db.add(
+            RuleGroupRevisionItem(
+                tenant_id=tenant_id,
+                rule_set_id=rule_set_id,
+                group_revision_id=group.id,
+                rule_revision_id=revision.id,
+                ordinal=index,
+            )
+        )
+    db.flush()
+    return group, True
+
+
+# ============================================================================
+# ⑥ 发布后快照断言（⑥ 事务快照与哈希 + ⑧ 兼容投影）
+# ============================================================================
+
+
+def _load_live_rows(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID, rule_nos: Iterable[int]
+) -> dict[int, Any]:
+    from ..models.rule import Rule
+
+    numbers = [int(item) for item in rule_nos]
+    if not numbers:
+        return {}
+    rows = db.execute(
+        select(Rule).where(
+            Rule.tenant_id == tenant_id,
+            Rule.rule_set_id == rule_set_id,
+            Rule.rule_no.in_(numbers),
+        )
+    ).scalars().all()
+    return {int(row.rule_no): row for row in rows}
+
+
+def assert_version_snapshot(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    version_id: uuid.UUID,
+    members: Sequence[PublishMember] | None = None,
+    created_revision_ids: Iterable[uuid.UUID] | None = None,
+    created_group_revision_ids: Iterable[uuid.UUID] | None = None,
+) -> InvariantReport:
+    """发布后快照断言（**只读**）：不变量⑥（事务快照与哈希）与⑧（兼容投影标记）。
+
+    - ⑥：``content_hash`` 与成员摘要一致、``stats`` 与重算一致、成员数与版本行数一致、
+      每个成员修订的行存在；``revision_no == 1 + max(其它修订)`` 这条**追加规则**只对
+      ``created_revision_ids`` 里**本次新建**的行强制（复用既有修订是合法语义：E8.3 的
+      "重发旧内容"正是 `parent_version_id` 指向被回滚版本、成员指向旧修订）；
+    - ⑧：每个成员投影出的 live ``rules`` 行带 ``provenance.source_type='rule_set_version'``、
+      ``source_version_id == version.id``、``content_hash == version.content_hash``。
+    """
+
+    version = db.execute(
+        select(RuleSetVersion).where(
+            RuleSetVersion.tenant_id == tenant_id, RuleSetVersion.id == version_id
+        )
+    ).scalar_one_or_none()
+    if version is None:
+        raise LifecycleEntityNotFound("rule_set_versions", version_id)
+
+    violations: list[InvariantViolation] = []
+    warnings: list[dict[str, Any]] = []
+    created_revisions = (
+        {uuid.UUID(str(item)) for item in created_revision_ids}
+        if created_revision_ids is not None
+        else None
+    )
+    created_groups = (
+        {uuid.UUID(str(item)) for item in created_group_revision_ids}
+        if created_group_revision_ids is not None
+        else None
+    )
+    items = list(
+        db.execute(
+            select(RuleSetVersionItem)
+            .where(
+                RuleSetVersionItem.tenant_id == tenant_id,
+                RuleSetVersionItem.rule_set_version_id == version_id,
+            )
+            .order_by(RuleSetVersionItem.ordinal.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not items:
+        violations.append(
+            InvariantViolation(
+                code="version_has_no_items",
+                invariant="version_snapshot",
+                details={"version_id": str(version_id)},
+            )
+        )
+
+    # ⑥-1 content_hash 与 stats（重算只读，绝不落库）
+    recomputed = recompute_version_stats(db, version_id, tenant_id=tenant_id, persist=False)
+    if recomputed.content_hash_computed != version.content_hash:
+        violations.append(
+            InvariantViolation(
+                code="content_hash_mismatch",
+                invariant="version_snapshot",
+                details={
+                    "version_id": str(version_id),
+                    "stored": str(version.content_hash),
+                    "computed": str(recomputed.content_hash_computed),
+                },
+            )
+        )
+    stored_stats = dict(version.stats or {})
+    if dict(recomputed.counts) != stored_stats:
+        drifted = sorted(
+            key
+            for key in set(stored_stats) | set(recomputed.counts)
+            if stored_stats.get(key) != recomputed.counts.get(key)
+        )
+        violations.append(
+            InvariantViolation(
+                code="version_snapshot_mismatch",
+                invariant="version_snapshot",
+                details={
+                    "version_id": str(version_id),
+                    "reason": "stats_drift",
+                    "columns": drifted[:_MAX_VIOLATION_IDS],
+                },
+            )
+        )
+
+    revision_members: list[tuple[RuleSetVersionItem, RuleRevision]] = []
+    for item in items:
+        if item.rule_revision_id is None:
+            group = db.execute(
+                select(RuleGroupRevision).where(
+                    RuleGroupRevision.tenant_id == tenant_id,
+                    RuleGroupRevision.id == item.rule_group_revision_id,
+                )
+            ).scalar_one_or_none()
+            if group is None:
+                violations.append(
+                    InvariantViolation(
+                        code="version_snapshot_mismatch",
+                        invariant="version_snapshot",
+                        details={
+                            "version_id": str(version_id),
+                            "reason": "group_revision_missing",
+                            "ordinal": int(item.ordinal),
+                        },
+                    )
+                )
+                continue
+            others = int(
+                db.execute(
+                    select(func.max(RuleGroupRevision.revision_no)).where(
+                        RuleGroupRevision.tenant_id == tenant_id,
+                        RuleGroupRevision.rule_set_id == version.rule_set_id,
+                        RuleGroupRevision.group_key == group.group_key,
+                        RuleGroupRevision.id != group.id,
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            group_verify = (
+                group.id in created_groups
+                if created_groups is not None
+                else int(group.revision_no) == max(others, int(group.revision_no))
+            )
+            if not group_verify:
+                warnings.append(
+                    {
+                        "code": "group_revision_reused",
+                        "group_revision_id": str(group.id),
+                        "revision_no": int(group.revision_no),
+                    }
+                )
+            if group_verify and int(group.revision_no) != others + 1:
+                violations.append(
+                    InvariantViolation(
+                        code="version_snapshot_mismatch",
+                        invariant="version_snapshot",
+                        details={
+                            "version_id": str(version_id),
+                            "reason": "group_revision_no_not_append",
+                            "group_key": group.group_key,
+                            "revision_no": int(group.revision_no),
+                            "expected": others + 1,
+                        },
+                    )
+                )
+            continue
+        revision = db.execute(
+            select(RuleRevision).where(
+                RuleRevision.tenant_id == tenant_id,
+                RuleRevision.id == item.rule_revision_id,
+            )
+        ).scalar_one_or_none()
+        if revision is None:
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version_id),
+                        "reason": "revision_missing",
+                        "ordinal": int(item.ordinal),
+                    },
+                )
+            )
+            continue
+        revision_members.append((item, revision))
+        others = int(
+            db.execute(
+                select(func.max(RuleRevision.revision_no)).where(
+                    RuleRevision.tenant_id == tenant_id,
+                    RuleRevision.rule_identity_id == revision.rule_identity_id,
+                    RuleRevision.id != revision.id,
+                )
+            ).scalar_one_or_none()
+            or 0
+        )
+        verify_append = (
+            revision.id in created_revisions
+            if created_revisions is not None
+            # 未给创建集（独立调用）：只能对"当前最新修订"验证追加规则；
+            # 非最新的成员是**复用**既有修订，不适用该规则（登记 warning，不静默）。
+            else int(revision.revision_no) == max(others, int(revision.revision_no))
+        )
+        if not verify_append:
+            warnings.append(
+                {
+                    "code": "revision_reused",
+                    "revision_id": str(revision.id),
+                    "revision_no": int(revision.revision_no),
+                }
+            )
+        if verify_append and int(revision.revision_no) != others + 1:
+            violations.append(
+                InvariantViolation(
+                    code="version_snapshot_mismatch",
+                    invariant="version_snapshot",
+                    details={
+                        "version_id": str(version_id),
+                        "reason": "revision_no_not_append",
+                        "revision_id": str(revision.id),
+                        "revision_no": int(revision.revision_no),
+                        "expected": others + 1,
+                    },
+                )
+            )
+        # ⑤ 落库后的"路由必须存在且匹配"（预检阶段只做合法性）
+        ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
+        hint = _text(ast.get("execution_hint"))
+        metadata = ast.get("metadata")
+        actual = _text(metadata.get("execution_route")) if isinstance(metadata, Mapping) else ""
+        expected = projection.ROUTE_BY_HINT.get(hint)
+        if expected is None or actual != expected:
+            violations.append(
+                InvariantViolation(
+                    code="execution_route_missing",
+                    invariant="execution_route",
+                    details={
+                        "revision_id": str(revision.id),
+                        "execution_hint": hint or None,
+                        "expected": expected,
+                        "actual": actual or None,
+                    },
+                )
+            )
+        elif not (
+            isinstance(metadata, Mapping) and isinstance(metadata.get("published_from"), Mapping)
+        ):
+            warnings.append(
+                {
+                    "code": "published_from_missing",
+                    "revision_id": str(revision.id),
+                }
+            )
+
+    # ⑧ 兼容投影标记（逐成员 live 行）
+    identity_rows = {
+        identity.id: identity
+        for identity in db.execute(
+            select(RuleIdentity).where(
+                RuleIdentity.tenant_id == tenant_id,
+                RuleIdentity.id.in_([revision.rule_identity_id for _, revision in revision_members]),
+            )
+        )
+        .scalars()
+        .all()
+    } if revision_members else {}
+    live_rows = _load_live_rows(
+        db,
+        tenant_id=tenant_id,
+        rule_set_id=version.rule_set_id,
+        rule_nos=[
+            int(identity_rows[revision.rule_identity_id].rule_no)
+            for _, revision in revision_members
+            if revision.rule_identity_id in identity_rows
+            and identity_rows[revision.rule_identity_id].rule_no is not None
+        ],
+    )
+    for item, revision in revision_members:
+        identity = identity_rows.get(revision.rule_identity_id)
+        if identity is None or identity.rule_no is None:
+            violations.append(
+                InvariantViolation(
+                    code="projection_failed",
+                    invariant="compat_projection",
+                    details={
+                        "revision_id": str(revision.id),
+                        "reason": "identity_without_rule_no",
+                    },
+                )
+            )
+            continue
+        rule = live_rows.get(int(identity.rule_no))
+        if rule is None:
+            violations.append(
+                InvariantViolation(
+                    code="projection_failed",
+                    invariant="compat_projection",
+                    details={
+                        "revision_id": str(revision.id),
+                        "rule_no": int(identity.rule_no),
+                        "reason": "projected_rule_missing",
+                    },
+                )
+            )
+            continue
+        provenance = rule.provenance if isinstance(rule.provenance, Mapping) else {}
+        source_version_id = _text(provenance.get("source_version_id"))
+        content_hash = _text(provenance.get("content_hash"))
+        if (
+            _text(provenance.get("source_type")) != projection.PROJECTION_SOURCE_TYPE
+            or source_version_id != str(version.id)
+            or content_hash != str(version.content_hash)
+        ):
+            violations.append(
+                InvariantViolation(
+                    code="projection_failed",
+                    invariant="compat_projection",
+                    details={
+                        "rule_no": int(identity.rule_no),
+                        "reason": "projection_marker_mismatch",
+                        "source_type": provenance.get("source_type"),
+                        "source_version_id": source_version_id or None,
+                        "content_hash": content_hash or None,
+                    },
+                )
+            )
+        if bool(rule.enabled) != bool(item.enabled):
+            violations.append(
+                InvariantViolation(
+                    code="projection_failed",
+                    invariant="compat_projection",
+                    details={
+                        "rule_no": int(identity.rule_no),
+                        "reason": "enabled_mismatch",
+                        "expected": bool(item.enabled),
+                        "actual": bool(rule.enabled),
+                    },
+                )
+            )
+
+    return InvariantReport(
+        tenant_id=tenant_id,
+        run_id=version.publish_run_id,
+        rule_set_id=version.rule_set_id,
+        violations=tuple(violations),
+        warnings=tuple(warnings),
+        members=tuple(members or ()),
+        gate=None,
+        checked=("version_snapshot", "compat_projection", "execution_route"),
+    )
+
+
+# ============================================================================
+# ⑦ 发布主编排（一次事务；只 flush，绝不 commit）
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class PublishOutcome:
+    """一次发布的结果（``projection`` 只在真正发布时非空）。"""
+
+    mode: str
+    run_id: uuid.UUID
+    rule_set_id: uuid.UUID
+    version_id: uuid.UUID
+    version_no: int
+    status: str
+    content_hash: str
+    item_total: int
+    label: str | None
+    superseded_version_ids: tuple[uuid.UUID, ...]
+    projection: projection.ProjectionResult
+    preflight: InvariantReport
+    snapshot: InvariantReport
+    candidates: int
+    groups: int
+    revisions_created: int
+    groups_created: int
+
+    @property
+    def created_rules(self) -> int:
+        return int(self.projection.created)
+
+    @property
+    def updated_rules(self) -> int:
+        return int(self.projection.updated)
+
+    @property
+    def disabled_rules(self) -> int:
+        return int(self.projection.disabled)
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "version_id": str(self.version_id),
+            "version_no": int(self.version_no),
+            "status": self.status,
+            "content_hash": self.content_hash,
+            "item_total": int(self.item_total),
+            "label": self.label,
+            "superseded_version_ids": [str(item) for item in self.superseded_version_ids],
+            "projection": {
+                "created": int(self.projection.created),
+                "updated": int(self.projection.updated),
+                "unchanged": int(self.projection.unchanged),
+                "disabled": int(self.projection.disabled),
+                "groups_skipped": int(self.projection.groups_skipped),
+            },
+            "invariants": {
+                "passed": True,
+                "preflight": self.preflight.as_payload(),
+                "snapshot": self.snapshot.as_payload(),
+            },
+            "counts": {
+                "candidates": int(self.candidates),
+                "groups": int(self.groups),
+                "revisions_created": int(self.revisions_created),
+                "groups_created": int(self.groups_created),
+            },
+        }
+
+
+@dataclass(frozen=True)
+class ShadowPublishOutcome:
+    """``shadow`` 档的只读结论（**不写版本、不投影**）。"""
+
+    run_id: uuid.UUID
+    rule_set_id: uuid.UUID
+    would_publish: bool
+    report: InvariantReport
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "shadow": True,
+            "run_id": str(self.run_id),
+            "rule_set_id": str(self.rule_set_id),
+            "would_publish": bool(self.would_publish),
+            "violations": [item.as_payload() for item in self.report.violations],
+            "warnings": [dict(item) for item in self.report.warnings],
+            "checked": list(self.report.checked),
+        }
+
+
+def _already_running_version(
+    db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+) -> RuleSetVersion | None:
+    return db.execute(
+        select(RuleSetVersion)
+        .where(
+            RuleSetVersion.tenant_id == tenant_id,
+            RuleSetVersion.publish_run_id == run_id,
+            RuleSetVersion.status.in_(("publishing", "published")),
+        )
+        .order_by(RuleSetVersion.version_no.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _current_published(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID
+) -> RuleSetVersion | None:
+    return db.execute(
+        select(RuleSetVersion).where(
+            RuleSetVersion.tenant_id == tenant_id,
+            RuleSetVersion.rule_set_id == rule_set_id,
+            RuleSetVersion.status == "published",
+        )
+    ).scalar_one_or_none()
+
+
+def publish_run(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    run_id: uuid.UUID,
+    mode: str = "on",
+    label: str | None = None,
+    actor: str | None = None,
+    actor_user_id: uuid.UUID | None = None,
+    gate_scope: str = "run_and_rule_set",
+    correlation_id: str | None = None,
+) -> PublishOutcome | ShadowPublishOutcome:
+    """原子发布一个 run（§Q1 的 15 步；``mode='shadow'`` 时只读预检）。
+
+    **不 commit**：事务归路由（唯一一次 ``db.commit()``）。任何异常都不留半批次数据
+    （调用方 rollback）；不可变表只 INSERT，回滚不触发不可变触发器。
+    """
+
+    if mode not in PUBLISH_EFFECTIVE_MODES:
+        raise LifecycleValidationError(
+            f"未知发布档位 {mode!r}（允许 {list(PUBLISH_EFFECTIVE_MODES)}）",
+            code="publish_mode_invalid",
+        )
+    if mode == "off":
+        raise PublishDisabled(
+            "rules.publish_v2_mode=off：发布写入口已关闭",
+            details={"run_id": str(run_id), "rule_set_id": str(rule_set_id)},
+        )
+    if gate_scope not in GATE_SCOPES:
+        raise LifecycleValidationError(
+            f"未知门禁范围 {gate_scope!r}（允许 {list(GATE_SCOPES)}）", code="gate_scope_invalid"
+        )
+
+    run = _load_run(db, tenant_id=tenant_id, run_id=run_id)
+    if run.rule_set_id != rule_set_id:
+        raise LifecycleValidationError(
+            "run 不属于该规则集（跨规则集发布被拒）",
+            code="run_rule_set_mismatch",
+            details={"run_rule_set_id": str(run.rule_set_id), "rule_set_id": str(rule_set_id)},
+        )
+    artifact = db.execute(
+        select(RuleSourceArtifact).where(
+            RuleSourceArtifact.tenant_id == tenant_id,
+            RuleSourceArtifact.id == run.source_artifact_id,
+        )
+    ).scalar_one_or_none()
+    if is_shadow_artifact(artifact) or artifact is None:
+        raise ShadowArtifactNotPublishable(
+            "影子材料（E1.3）所属 run 不得发布",
+            details={
+                "run_id": str(run_id),
+                "artifact_id": str(run.source_artifact_id),
+                "extractor_version": getattr(artifact, "extractor_version", None),
+            },
+        )
+
+    members = _leaf_members(
+        db, tenant_id=tenant_id, rule_set_id=rule_set_id, run_id=run_id
+    )
+    preflight = evaluate_publish_invariants(
+        db,
+        tenant_id=tenant_id,
+        run_id=run_id,
+        rule_set_id=rule_set_id,
+        members=members,
+        gate_scope=gate_scope,
+    )
+
+    # ---- shadow 档：只跑预检 + 门禁，零版本写入（§Q6）----
+    if mode == "shadow":
+        return ShadowPublishOutcome(
+            run_id=run_id,
+            rule_set_id=rule_set_id,
+            would_publish=preflight.passed,
+            report=preflight,
+        )
+
+    if not preflight.passed:
+        raise PublishPreflightFailed(preflight)
+
+    # ---- ① 规则集行锁：串行化同规则集的并发发布 ----
+    rule_set = rule_service.get_rule_set(db, tenant_id, rule_set_id, for_update=True)
+    if rule_set is None:
+        raise LifecycleEntityNotFound("rule_sets", rule_set_id)
+    # ---- ② 锁内重读 run：状态与"每 run 至多发布一次" ----
+    run = _load_run(db, tenant_id=tenant_id, run_id=run_id, for_update=True)
+    if run.status not in ("resolving", "ready_to_publish"):
+        raise IllegalStateTransition(
+            code="run_not_publishable",
+            entity="run",
+            entity_id=run_id,
+            current_status=run.status,
+            target_status="ready_to_publish",
+            allowed=("resolving", "ready_to_publish"),
+        )
+    running = _already_running_version(db, tenant_id=tenant_id, run_id=run_id)
+    if running is not None:
+        raise ConcurrentStateChange(
+            "another_publish_in_progress",
+            entity="run",
+            entity_id=run_id,
+            current_status=run.status,
+            target_status="published",
+            details={
+                "version_id": str(running.id),
+                "version_status": running.status,
+                "rule_set_id": str(rule_set_id),
+            },
+        )
+    # 锁内**重读**叶子成员（§Q1 步骤 3）：把"预检读了成员、锁前有人补了子候选"的 TOCTOU
+    # 窗口关掉——成员集合变了就按新集合重跑一次预检（预检报告是 API 契约的一部分，
+    # 不能拿旧集合的结论发布新集合）。
+    fresh_members = _leaf_members(
+        db, tenant_id=tenant_id, rule_set_id=rule_set_id, run_id=run_id
+    )
+    if [item.candidate_id for item in fresh_members] != [
+        item.candidate_id for item in members
+    ]:
+        members = fresh_members
+        preflight = evaluate_publish_invariants(
+            db,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            rule_set_id=rule_set_id,
+            members=members,
+            gate_scope=gate_scope,
+        )
+        if not preflight.passed:
+            raise PublishPreflightFailed(preflight)
+
+    # ---- ③④⑤ identity + revision（先注入 metadata，再算哈希）----
+    identities: dict[uuid.UUID, RuleIdentity] = {}
+    revisions: dict[uuid.UUID, RuleRevision] = {}
+    revisions_created = 0
+    created_revision_ids: set[uuid.UUID] = set()
+    for member in members:
+        identity = _get_or_create_identity(
+            db, tenant_id=tenant_id, rule_set=rule_set, member=member
+        )
+        identities[member.candidate_id] = identity
+        ast = _inject_publish_metadata(member.ast, member=member, run_id=run_id)
+        revision, created = _get_or_create_revision(
+            db,
+            tenant_id=tenant_id,
+            rule_set_id=rule_set_id,
+            identity=identity,
+            member=member,
+            ast=ast,
+            actor=actor,
+        )
+        revisions[member.candidate_id] = revision
+        if created:
+            revisions_created += 1
+            created_revision_ids.add(revision.id)
+
+    # ---- ⑥ 组修订（按 group_id 分组；成员 = 本批次叶子候选）----
+    groups: dict[str, RuleGroupRevision] = {}
+    groups_created = 0
+    created_group_revision_ids: set[uuid.UUID] = set()
+    for group_id, group_members in sorted(_group_members(members).items()):
+        group_revision, created = _get_or_create_group_revision(
+            db,
+            tenant_id=tenant_id,
+            rule_set_id=rule_set_id,
+            group_id=group_id,
+            group_kind=_text(group_members[0].group_kind),
+            threshold=group_members[0].at_least_n,
+            member_revisions=[revisions[item.candidate_id] for item in group_members],
+            actor=actor,
+        )
+        groups[group_id] = group_revision
+        if created:
+            groups_created += 1
+            created_group_revision_ids.add(group_revision.id)
+
+    # ---- ⑦⑧ draft 版本 + 成员 ----
+    parent = _current_published(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
+    version = create_draft_version(
+        db,
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        source="compiler",
+        label=label,
+        created_by=actor,
+        publish_run_id=run_id,
+        parent_version_id=parent.id if parent is not None else None,
+    )
+    ordinal = 0
+    for member in members:
+        ordinal += 1
+        add_version_item(
+            db,
+            tenant_id=tenant_id,
+            version_id=version.id,
+            rule_revision_id=revisions[member.candidate_id].id,
+            ordinal=ordinal,
+            enabled=True,
+        )
+    for group_id in sorted(groups):
+        ordinal += 1
+        add_version_item(
+            db,
+            tenant_id=tenant_id,
+            version_id=version.id,
+            rule_group_revision_id=groups[group_id].id,
+            ordinal=ordinal,
+            enabled=True,
+        )
+
+    # ---- ⑨⑩ content_hash 与 stats 必须在 draft→publishing 之前定稿 ----
+    refresh_version_content_hash(db, tenant_id=tenant_id, version_id=version.id)
+    stats_result = recompute_version_stats(db, version.id, tenant_id=tenant_id, persist=True)
+    # **显式断言，而不是靠调用顺序**：``recompute_version_stats`` 对已发布版本只返回
+    # ``persisted=False`` **不抛**，所以一旦将来有人把发布与 stats 的顺序调换，这里会静默
+    # 产出空 stats（版本冻结后永远补不回来）。两条断言把它变成发布前的硬门：
+    #   ① stats 必须真的落库（persisted=True）；
+    #   ② 落库结果必须与只读重算逐键一致、content_hash 也和成员摘要一致。
+    if not stats_result.persisted:
+        raise LifecycleValidationError(
+            "版本 stats 未能在发布前定稿（persist=False）",
+            code="version_stats_not_finalized",
+            details={"version_id": str(version.id)},
+        )
+    verify_stats = recompute_version_stats(
+        db, version.id, tenant_id=tenant_id, persist=False
+    )
+    if dict(verify_stats.counts) != dict(stats_result.counts):
+        raise LifecycleValidationError(
+            "版本 stats 在发布前不稳定（落库值与重算值不一致）",
+            code="version_stats_not_finalized",
+            details={
+                "version_id": str(version.id),
+                "drifted": sorted(
+                    key
+                    for key in set(stats_result.counts) | set(verify_stats.counts)
+                    if stats_result.counts.get(key) != verify_stats.counts.get(key)
+                )[:_MAX_VIOLATION_IDS],
+            },
+        )
+    if verify_stats.content_hash_computed != str(version.content_hash):
+        raise LifecycleValidationError(
+            "版本 content_hash 与成员摘要不一致（发布前必须定稿）",
+            code="content_hash_mismatch",
+            details={
+                "version_id": str(version.id),
+                "stored": str(version.content_hash),
+                "computed": str(verify_stats.content_hash_computed),
+            },
+        )
+
+    # ---- ⑪⑫ 门禁 + 两步法发布（publish_version 内部再查一次门禁，防 TOCTOU）----
+    if run.status == "resolving":
+        mark_ready_to_publish(
+            db,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            rule_set_id=rule_set_id,
+            scope=gate_scope,
+            actor_user_id=actor_user_id,
+            correlation_id=correlation_id,
+        )
+    result = publish_version(
+        db,
+        tenant_id=tenant_id,
+        version_id=version.id,
+        actor_user_id=actor_user_id,
+        published_by=actor,
+        gate_scope=gate_scope,
+        gate_rule_set_id=rule_set_id,
+        refresh_hash=False,
+        correlation_id=correlation_id,
+    )
+
+    # ---- ⑬ 兼容投影：失败 ⇒ 整个发布回滚（不做 degraded）----
+    try:
+        projected = projection.project_version(
+            db, tenant_id=tenant_id, version_id=version.id, actor=actor
+        )
+    except Exception as exc:  # noqa: BLE001 - 投影失败必须让整个事务回滚
+        raise ProjectionFailed(
+            f"{type(exc).__name__}: {exc}",
+            details={"version_id": str(version.id), "error_type": type(exc).__name__},
+        ) from exc
+
+    # ---- ⑭ 发布后快照断言（不变量⑥⑧）----
+    snapshot = assert_version_snapshot(
+        db,
+        tenant_id=tenant_id,
+        version_id=version.id,
+        members=members,
+        created_revision_ids=created_revision_ids,
+        created_group_revision_ids=created_group_revision_ids,
+    )
+    if not snapshot.passed:
+        raise VersionSnapshotMismatch(snapshot)
+
+    return PublishOutcome(
+        mode=mode,
+        run_id=run_id,
+        rule_set_id=rule_set_id,
+        version_id=version.id,
+        version_no=int(result.version_no),
+        status=str(result.status),
+        content_hash=str(result.content_hash),
+        item_total=len(members) + len(groups),
+        label=label,
+        superseded_version_ids=tuple(result.superseded_version_ids),
+        projection=projected,
+        preflight=preflight,
+        snapshot=snapshot,
+        candidates=len(members),
+        groups=len(groups),
+        revisions_created=revisions_created,
+        groups_created=groups_created,
+    )
+
+
+# ============================================================================
+# ⑧ revalidate：只重跑**可重入的确定性层**（不新建 run、不重跑 LLM）
+# ============================================================================
+
+#: 本批 revalidate **不**重跑的层（如实上报，绝不静默；理由见 :func:`revalidate_run`）。
+REVALIDATE_NOT_RERUN: tuple[str, ...] = (
+    "field_validation",
+    "semantic_dedup",
+    "ontology_resolution",
+    "findings",
+)
+
+
+@dataclass(frozen=True)
+class RevalidateOutcome:
+    """一次 revalidate 的结果。"""
+
+    run_id: uuid.UUID
+    attempt: int
+    status: str
+    candidates: int
+    errors: int
+    warnings: int
+    error_codes: tuple[str, ...]
+    field_validation_status: str | None
+    revalidated_at: datetime
+    #: 结转来源：字段校验结论来自**哪一个 attempt**（``None`` = 本次没有字段校验结论）。
+    #: 前端/运维据此区分"本次重算"与"上一 attempt 结转"；结转结论**会被发布门
+    #: 当作本次结论使用**（不变量⑨），所以必须可见。
+    field_validation_carried_from: int | None = None
+    not_rerun: tuple[str, ...] = REVALIDATE_NOT_RERUN
+    notes: tuple[str, ...] = ()
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "run_id": str(self.run_id),
+            "attempt": int(self.attempt),
+            "status": self.status,
+            "checked_candidates": int(self.candidates),
+            "errors": int(self.errors),
+            "warnings": int(self.warnings),
+            "error_codes": list(self.error_codes),
+            "field_validation_status": self.field_validation_status,
+            "field_validation_carried_from": self.field_validation_carried_from,
+            "revalidated_at": self.revalidated_at.isoformat(),
+            "not_rerun": list(self.not_rerun),
+            "notes": list(self.notes),
+        }
+
+
+def _write_revalidate_stage(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    run_id: uuid.UUID,
+    attempt: int,
+    stage: str,
+    status: str,
+    payload: Mapping[str, Any],
+    input_digest: str,
+    output_digest: str | None = None,
+    reason_code: str | None = None,
+    candidate_id: uuid.UUID | None = None,
+) -> RuleCompilationStage:
+    """新增一条阶段行（**只 INSERT**；不可变表永不 UPDATE）。"""
+
+    row = RuleCompilationStage(
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        run_id=run_id,
+        candidate_id=candidate_id,
+        stage=stage,
+        attempt=int(attempt),
+        status=status,
+        reason_code=reason_code,
+        input_digest=str(input_digest)[:64],
+        output_digest=str(output_digest)[:64] if output_digest else None,
+        payload=dict(payload),
+        model_snapshot={},
+        prompt_snapshot={},
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def revalidate_run(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    force: bool = False,
+    actor_user_id: uuid.UUID | None = None,
+) -> RevalidateOutcome:
+    """重跑**确定性 AST 校验**并追加新 ``attempt`` 的阶段行（不新建 run、不重跑 LLM）。
+
+    范围裁决（**与计划 §Q7 的偏离，如实登记**）：计划列的"重跑集合"是
+    ``validator`` / ``field_validation`` / ``semantic_dedup 确定性层`` /
+    ``ontology_resolution 确定性层`` / ``finding 重算``。本轮**只重跑 validator**，
+    理由是可复现性而不是省事：
+
+    - ``field_validation`` 需要 run 快照里的**校验计划**，而计划只在 ``CompileRequest``
+      内冻结点进 config hash，**未落库**（run 只存 skill 身份摘要）。按当前 Skill 表现算
+      会得到与本次 run 不同的计划 ⇒ 用"新计划"的结论冒充"本 run 的计划结论"是伪造。
+      故本轮**原样结转**上一 attempt 的 ``field_validation`` 块（带 ``carried_from_attempt``），
+      并在 AST 摘要变化时降级为 ``stale``（只可能更阻塞，绝不静默放行）；
+    - ``semantic_dedup`` / ``ontology_resolution`` 的确定性层输入是**本轮解析草案与原子的
+      内存态**（``CompilerCapture`` 的 drafts / refs / clause map），run 表里没有这些快照；
+      重建它们只能靠再解析（= 重跑 LLM），那正是 ``POST …/compilations?force=true`` 的语义；
+    - ``finding`` 重算同理：Finding 的指纹来自上面的结论，而不是候选 AST 的纯函数。
+
+    状态守卫：``resolving`` 直接重跑；``ready_to_publish`` 未 ``force`` ⇒
+    ``run_already_ready``；``force=true`` 时经 ``INTERNAL_TRANSITIONS`` 的合法边降回
+    ``resolving`` 再重算（run 的 `ready` 结论已因重算而失效）。
+    """
+
+    run = _load_run(db, tenant_id=tenant_id, run_id=run_id)
+    if run.status == "ready_to_publish":
+        if not force:
+            raise IllegalStateTransition(
+                code="run_already_ready",
+                entity="run",
+                entity_id=run_id,
+                current_status=run.status,
+                target_status="resolving",
+                allowed=("resolving",),
+                details={"hint": "已就绪的 run 需显式 force=true 才会重算"},
+            )
+        lcs_transition_run(
+            db,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            target_status="resolving",
+            reason_code="ready_invalidated_by_open_blocking_finding",
+            expected_statuses=("ready_to_publish",),
+            allow_internal=True,
+            actor_user_id=actor_user_id,
+        )
+        run = _load_run(db, tenant_id=tenant_id, run_id=run_id)
+    elif run.status != "resolving":
+        raise IllegalStateTransition(
+            code="run_not_revalidatable",
+            entity="run",
+            entity_id=run_id,
+            current_status=run.status,
+            target_status="resolving",
+            allowed=("resolving", "ready_to_publish"),
+        )
+
+    rule_set_id = run.rule_set_id
+    members = _leaf_members(db, tenant_id=tenant_id, rule_set_id=rule_set_id, run_id=run_id)
+    attempt = (
+        int(
+            db.execute(
+                select(func.max(RuleCompilationStage.attempt)).where(
+                    RuleCompilationStage.tenant_id == tenant_id,
+                    RuleCompilationStage.run_id == run_id,
+                )
+            ).scalar_one_or_none()
+            or 0
+        )
+        + 1
+    )
+    asts = [dict(member.ast) for member in members]
+    digest_payload = {
+        "stage": "validator",
+        "attempt": attempt,
+        "revalidate": True,
+        "asts": sorted(hash_canonical_ast(ast) for ast in asts),
+    }
+    asts_digest = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+    report = validate_batch(asts, mode="compiler")
+    previous = latest_stage_payload(db, tenant_id=tenant_id, run_id=run_id, stage="validator")
+    field_block: dict[str, Any] | None = None
+    field_status: str | None = None
+    field_carried_from: int | None = None
+    if isinstance(previous, Mapping) and isinstance(previous.get("field_validation"), Mapping):
+        field_block = dict(previous["field_validation"])
+        previous_digest = _text(previous.get("asts_digest"))
+        if previous_digest and previous_digest != asts_digest:
+            field_block["status"] = "degraded"
+            field_block["stale_reason"] = "ast_changed_since_field_validation"
+        field_block["carried_from_attempt"] = previous.get("attempt")
+        raw_carried = field_block.get("carried_from_attempt")
+        field_carried_from = (
+            int(raw_carried) if isinstance(raw_carried, int) and not isinstance(raw_carried, bool) else None
+        )
+        field_status = _text(field_block.get("status")) or None
+
+    status = "ok" if report.errors == 0 else "degraded"
+    payload: dict[str, Any] = {
+        "attempt": attempt,
+        "revalidate": True,
+        "candidates": len(asts),
+        "errors": int(report.errors),
+        "warnings": int(report.warnings),
+        "mode": report.mode,
+        "asts_digest": asts_digest,
+        "error_codes": sorted({issue.rule_id for issue in report.error_issues})[
+            :_MAX_VIOLATION_IDS
+        ],
+        "warning_codes": sorted({issue.rule_id for issue in report.warning_issues})[
+            :_MAX_VIOLATION_IDS
+        ],
+    }
+    if field_block is not None:
+        payload["field_validation"] = field_block
+    now = _utcnow()
+    _write_revalidate_stage(
+        db,
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        run_id=run_id,
+        attempt=attempt,
+        stage="validator",
+        status=status,
+        payload=payload,
+        input_digest=asts_digest,
+        output_digest=hashlib.sha256(
+            json.dumps(
+                {"digest": asts_digest, "errors": int(report.errors)},
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest(),
+    )
+    for index, member in enumerate(members):
+        per_candidate_errors = sum(
+            1
+            for issue in report.reports[index].issues
+            if issue.severity == "error"
+        ) if index < len(report.reports) else 0
+        per_candidate_warnings = sum(
+            1
+            for issue in report.reports[index].issues
+            if issue.severity == "warning"
+        ) if index < len(report.reports) else 0
+        _write_revalidate_stage(
+            db,
+            tenant_id=tenant_id,
+            rule_set_id=rule_set_id,
+            run_id=run_id,
+            attempt=attempt,
+            stage="validator",
+            status="ok" if per_candidate_errors == 0 else "degraded",
+            reason_code=None if per_candidate_errors == 0 else "validation_failed",
+            payload={
+                "attempt": attempt,
+                "revalidate": True,
+                "errors": per_candidate_errors,
+                "warnings": per_candidate_warnings,
+                "error_codes": sorted(
+                    {
+                        issue.rule_id
+                        for issue in report.reports[index].error_issues
+                    }
+                )[:_MAX_VIOLATION_IDS]
+                if index < len(report.reports)
+                else [],
+            },
+            input_digest=hashlib.sha256(
+                json.dumps(
+                    {"revision": member.rule_key, "digest": asts_digest}, sort_keys=True
+                ).encode("utf-8")
+            ).hexdigest(),
+            candidate_id=member.candidate_id,
+        )
+    recompute_run_stats(db, run_id, tenant_id=tenant_id, persist=True, actor_user_id=actor_user_id)
+
+    return RevalidateOutcome(
+        run_id=run_id,
+        attempt=attempt,
+        status=status,
+        candidates=len(asts),
+        errors=int(report.errors),
+        warnings=int(report.warnings),
+        error_codes=tuple(sorted({issue.rule_id for issue in report.error_issues})),
+        field_validation_status=field_status,
+        field_validation_carried_from=field_carried_from,
+        revalidated_at=now,
+        notes=(
+            "只重跑确定性 AST 校验；字段校验结论按上一 attempt 结转（AST 变化时降级为 stale）；"
+            "**结转结论会被发布门当作本次结论使用**（不变量⑨：status≠ok 即阻塞发布）",
+            "需要重跑 LLM 阶段（parser/splitter/critic/self_repair）请用 POST …/compilations?force=true",
+        ),
+    )
+
+
+# ============================================================================
+# ⑨ 版本 diff（按**规则身份**比对，不按版本成员行 id）
+# ============================================================================
+
+
+def _version_item_index(
+    db: Session, *, tenant_id: uuid.UUID, version: RuleSetVersion
+) -> dict[str, dict[str, Any]]:
+    """``rule_key`` → 成员摘要（规则按 identity.rule_key，组按 group_key）。"""
+
+    index: dict[str, dict[str, Any]] = {}
+    items = list(
+        db.execute(
+            select(RuleSetVersionItem)
+            .where(
+                RuleSetVersionItem.tenant_id == tenant_id,
+                RuleSetVersionItem.rule_set_version_id == version.id,
+            )
+            .order_by(RuleSetVersionItem.ordinal.asc())
+        )
+        .scalars()
+        .all()
+    )
+    for item in items:
+        if item.rule_revision_id is not None:
+            revision = db.execute(
+                select(RuleRevision).where(
+                    RuleRevision.tenant_id == tenant_id,
+                    RuleRevision.id == item.rule_revision_id,
+                )
+            ).scalar_one_or_none()
+            if revision is None:
+                continue
+            identity = db.execute(
+                select(RuleIdentity).where(
+                    RuleIdentity.tenant_id == tenant_id,
+                    RuleIdentity.id == revision.rule_identity_id,
+                )
+            ).scalar_one_or_none()
+            if identity is None:
+                continue
+            ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
+            index[str(identity.rule_key)] = {
+                "kind": "rule",
+                "ordinal": int(item.ordinal),
+                "enabled": bool(item.enabled),
+                "revision_id": str(revision.id),
+                "group_id": None,
+                "content_hash": str(revision.content_hash),
+                "ast": dict(ast),
+            }
+            continue
+        group = db.execute(
+            select(RuleGroupRevision).where(
+                RuleGroupRevision.tenant_id == tenant_id,
+                RuleGroupRevision.id == item.rule_group_revision_id,
+            )
+        ).scalar_one_or_none()
+        if group is None:
+            continue
+        index[str(group.group_key)] = {
+            "kind": "group",
+            "ordinal": int(item.ordinal),
+            "enabled": bool(item.enabled),
+            "revision_id": str(group.id),
+            "group_id": str(group.id),
+            "content_hash": None,
+            "ast": {},
+            "logic": group.logic,
+            "threshold": group.threshold,
+        }
+    return index
+
+
+def _field_changes(
+    base: Any, target: Any, *, path: str = "$", limit: int = 200
+) -> list[dict[str, Any]]:
+    """规范化 AST 的递归逐字段差异（路径语法 ``$.a.b[0]``，与 E2.1 ``field_path`` 同形）。"""
+
+    changes: list[dict[str, Any]] = []
+    if len(changes) >= limit:
+        return changes
+    if isinstance(base, Mapping) and isinstance(target, Mapping):
+        for key in sorted(set(base) | set(target)):
+            if key not in base:
+                changes.append({"field_path": f"{path}.{key}", "from": None, "to": target[key]})
+            elif key not in target:
+                changes.append({"field_path": f"{path}.{key}", "from": base[key], "to": None})
+            else:
+                changes.extend(
+                    _field_changes(base[key], target[key], path=f"{path}.{key}", limit=limit)
+                )
+            if len(changes) >= limit:
+                return changes
+        return changes
+    if isinstance(base, (list, tuple)) and isinstance(target, (list, tuple)):
+        for index in range(max(len(base), len(target))):
+            left = base[index] if index < len(base) else None
+            right = target[index] if index < len(target) else None
+            changes.extend(
+                _field_changes(left, right, path=f"{path}[{index}]", limit=limit)
+            )
+            if len(changes) >= limit:
+                return changes
+        return changes
+    if base != target:
+        changes.append({"field_path": path, "from": base, "to": target})
+    return changes[:limit]
+
+
+@dataclass(frozen=True)
+class VersionDiffOutcome:
+    """两个版本的差异（``base`` = 参照版，``target`` = 目标版）。"""
+
+    base: RuleSetVersion
+    target: RuleSetVersion
+    content_hash_equal: bool
+    items: Mapping[str, Any]
+    revisions: Mapping[str, Any]
+    truncated: bool
+
+    def as_payload(self) -> dict[str, Any]:
+        def side(version: RuleSetVersion) -> dict[str, Any]:
+            return {
+                "version_id": str(version.id),
+                "version_no": int(version.version_no),
+                "content_hash": str(version.content_hash),
+                "status": version.status,
+            }
+
+        return _jsonable(
+            {
+                "base": side(self.base),
+                "target": side(self.target),
+                "content_hash_equal": self.content_hash_equal,
+                "items": dict(self.items),
+                "revisions": dict(self.revisions),
+                "truncated": self.truncated,
+            }
+        )
+
+
+def diff_versions(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    base_version_id: uuid.UUID,
+    target_version_id: uuid.UUID,
+    limit: int = 500,
+) -> VersionDiffOutcome:
+    """按规则身份比对两个版本（``a == b`` ⇒ 空集合；成员 > ``limit`` ⇒ ``truncated``）。"""
+
+    def _load(version_id: uuid.UUID) -> RuleSetVersion:
+        row = db.execute(
+            select(RuleSetVersion).where(
+                RuleSetVersion.tenant_id == tenant_id, RuleSetVersion.id == version_id
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise LifecycleEntityNotFound("rule_set_versions", version_id)
+        return row
+
+    base = _load(base_version_id)
+    target = _load(target_version_id)
+    base_index = _version_item_index(db, tenant_id=tenant_id, version=base)
+    target_index = _version_item_index(db, tenant_id=tenant_id, version=target)
+
+    added: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    reordered: list[dict[str, Any]] = []
+    toggled: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    for key in sorted(set(base_index) | set(target_index)):
+        left = base_index.get(key)
+        right = target_index.get(key)
+        if left is None and right is not None:
+            added.append(
+                {
+                    "rule_key": key,
+                    "ordinal": right["ordinal"],
+                    "kind": right["kind"],
+                    "revision_id": right["revision_id"],
+                    "statement": _text((right.get("ast") or {}).get("statement")),
+                }
+            )
+            continue
+        if right is None and left is not None:
+            removed.append(
+                {
+                    "rule_key": key,
+                    "ordinal": left["ordinal"],
+                    "kind": left["kind"],
+                    "revision_id": left["revision_id"],
+                    "statement": _text((left.get("ast") or {}).get("statement")),
+                }
+            )
+            continue
+        assert left is not None and right is not None
+        if int(left["ordinal"]) != int(right["ordinal"]):
+            reordered.append(
+                {
+                    "rule_key": key,
+                    "from_ordinal": int(left["ordinal"]),
+                    "to_ordinal": int(right["ordinal"]),
+                }
+            )
+        if bool(left["enabled"]) != bool(right["enabled"]):
+            toggled.append(
+                {
+                    "rule_key": key,
+                    "enabled_from": bool(left["enabled"]),
+                    "enabled_to": bool(right["enabled"]),
+                }
+            )
+        if str(left.get("content_hash") or "") != str(right.get("content_hash") or ""):
+            from ..rule_ir.canonicalize import canonicalize_ast
+
+            left_ast = canonicalize_ast(left.get("ast") or {"schema_version": "2.0"})
+            right_ast = canonicalize_ast(right.get("ast") or {"schema_version": "2.0"})
+            changed.append(
+                {
+                    "rule_key": key,
+                    "from_revision_id": left["revision_id"],
+                    "to_revision_id": right["revision_id"],
+                    "from_hash": left.get("content_hash"),
+                    "to_hash": right.get("content_hash"),
+                    "field_changes": _field_changes(left_ast, right_ast),
+                }
+            )
+
+    total = len(added) + len(removed) + len(reordered) + len(toggled) + len(changed)
+    truncated = total > int(limit)
+    return VersionDiffOutcome(
+        base=base,
+        target=target,
+        content_hash_equal=str(base.content_hash) == str(target.content_hash),
+        items={
+            "added": added[:limit],
+            "removed": removed[:limit],
+            "reordered": reordered[:limit],
+            "toggled": toggled[:limit],
+        },
+        revisions={"changed": changed[:limit]},
+        truncated=truncated,
+    )

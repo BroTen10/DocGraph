@@ -18,6 +18,7 @@ import copy
 import logging
 import re
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -26,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..constants import ALL_DOC_TYPES, CHECK_CATEGORIES
+from ..observability import current_correlation_id
 from ..llm_client import LLMError, get_llm_client
 from ..models import DocumentType, Rule, RuleSet
 from . import rule_dedup_v2, rule_defects, rule_semantic_index, rule_shadow_adapter
@@ -1043,6 +1045,147 @@ def _validation_plan_warning(outcome: Any) -> str:
     )
 
 
+# ============================================================================
+# Task E2.7 / C6：V2 编译链路的**生产接线**（E2.2 Clause Map → E2.3 编译器）
+# ============================================================================
+
+
+def _v2_compile_prompts(db: Session, tenant_id: uuid.UUID) -> dict[str, str]:
+    """租户级提示词覆盖（E2.2 只吃模板文本，不读设置；租户覆盖在这里解析）。"""
+
+    from .rule_clause_mapper import PROMPT_KEYS
+
+    return {key: get_prompt(db, tenant_id, key) for key in PROMPT_KEYS}
+
+
+def run_v2_compilation(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    raw_text: str,
+    scenario: str | None,
+    skill_ids: list[uuid.UUID] | None,
+    skill_objects: list[Any],
+    flags_snapshot: Any,
+    compile_source: Mapping[str, Any] | None,
+    source_meta: Mapping[str, Any] | None,
+    correlation_id: str | None = None,
+) -> dict[str, Any] | None:
+    """跑一次 V2 编译（E2.2 Clause Map → E2.3 多轮编译），返回摘要或 ``None``。
+
+    **生产接线的唯一入口**（`rule_import_task._run_import_task` 经
+    ``import_rules_with_skills`` 调用）。三条硬约束：
+
+    1. **绝不抛**：任何异常只 warning + 返回 ``None``——旧导入链路的成败与 V2 无关；
+    2. **开关前置**：``flags_snapshot`` 为空或 ``rules.parser_v2_mode=off`` ⇒ 立刻返回
+       ``None``（零 LLM、零 DB 写入、零文件读取）；
+    3. **快照冻结**：模式、Clause Map、校验计划全部按**入口捕获的开关快照**判定，
+       运行中翻开关不改变本次行为（Q8/Q6）。
+
+    为什么需要它：``begin_compilation`` / ``compile_document`` 此前全仓零生产调用方，
+    live ``rules`` 是唯一事实源 ⇒ 没有 ``CandidateRuleRevision`` ⇒ 没有
+    ``RuleRevision`` 来源 ⇒ 发布不变量③（每条规则通过 AST 校验）**永远**挡住一切发布。
+    """
+
+    try:
+        if not flags_snapshot:
+            return None
+        from .rule_clause_mapper import build_clause_map
+        from .rule_compiler import (
+            CompileRequest,
+            compile_document,
+            resolve_compiler_mode,
+            validation_specs_from_plan,
+        )
+        from .rule_shadow_adapter import skill_identity
+        from .rule_validation_engine import load_validation_plan
+
+        resolution = resolve_compiler_mode(flags_snapshot)
+        if resolution.mode == "off":
+            return None
+
+        source = dict(compile_source or {})
+        file_path = source.get("file_path")
+        if not file_path:
+            # 文本入口没有"原始文件"：Clause Map 的来源块层需要文件字节与介质坐标，
+            # 拿不到就不跑（宁可不出候选，也不伪造块与覆盖证据）。
+            logger.info("V2 编译未运行：入口没有提供原始文件（compile_source.file_path）")
+            return None
+        filename = str(source.get("filename") or (source_meta or {}).get("filename") or "")
+
+        # E2.2：Clause Map（off ⇒ status="skipped"，零工作）
+        clause_map = build_clause_map(
+            flags_snapshot=flags_snapshot,
+            file_path=str(file_path),
+            filename=filename,
+            prompts=_v2_compile_prompts(db, tenant_id),
+            legacy_chunks=_split_text(raw_text),
+            source=(
+                str((source_meta or {}).get("content_hash"))
+                if (source_meta or {}).get("content_hash")
+                else None
+            ),
+        )
+        if clause_map.clause_map is None:
+            logger.info(
+                "V2 编译未运行：Clause Map 状态 %s（%s）",
+                clause_map.status,
+                ",".join(str(item) for item in (clause_map.warnings or ())[:3]),
+            )
+            return {
+                "state": "skipped",
+                "clause_map_status": clause_map.status,
+                "reason": "clause_map_unavailable",
+            }
+
+        plan = load_validation_plan(
+            db,
+            tenant_id,
+            rule_set_id,
+            scenario=scenario,
+            skill_ids=skill_ids,
+            strict_skill_ids=True,
+        )
+        request = CompileRequest(
+            tenant_id=tenant_id,
+            rule_set_id=rule_set_id,
+            # 与 E2.2 同一个来源摘要（= 原始文件字节哈希），因此 artifact 与 Clause Map
+            # 指向同一份材料（``uq_rule_source_artifacts_content``）。
+            content_hash=str(clause_map.clause_map.source),
+            file_name=filename,
+            source_type="upload_file",
+            clause_map_result=clause_map,
+            flags_snapshot=flags_snapshot,
+            correlation_id=correlation_id,
+            task_id=None,
+            skill_snapshot=tuple(skill_identity(item) for item in skill_objects),
+            validation_specs=validation_specs_from_plan(plan),
+            source_metadata=dict(source_meta or {}),
+            run_failed=bool((clause_map.stats or {}).get("run_failed")),
+        )
+        outcome = compile_document(db, request)
+        return {
+            "state": outcome.state,
+            "run_id": str(outcome.run_id) if outcome.run_id else None,
+            "artifact_id": str(outcome.artifact_id) if outcome.artifact_id else None,
+            "mode": resolution.mode,
+            "clause_map_status": clause_map.status,
+            "coverage_gate_passed": bool(
+                getattr(clause_map.clause_map.coverage, "gate_passed", False)
+            ),
+            "candidates": int(outcome.candidates),
+            "accepted": int(outcome.accepted),
+            "escalated": int(outcome.escalated),
+            "findings": int(outcome.findings),
+            "stages": int(outcome.stages),
+        }
+    except Exception:  # noqa: BLE001 - V2 只做观测/候选，绝不影响旧导入
+        logger.warning("V2 编译未运行（不影响旧导入）", exc_info=True)
+        return None
+
+
+
 def import_rules_from_text(
     db: Session,
     tenant_id: uuid.UUID,
@@ -1938,6 +2081,8 @@ def import_rules_with_skills(
     scenario: str | None = None,
     import_context: str | None = None,
     shadow_request: Any = _AUTO_SHADOW_REQUEST,
+    flags_snapshot: Any = None,
+    compile_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """从文本导入规则，自动加载并应用 Skill。
 
@@ -1957,6 +2102,11 @@ def import_rules_with_skills(
         shadow_request: Task E1.3 影子请求（文件入口由 ``rule_import_task`` 构造）。
             **不传**（哨兵）时按文本入口自建请求；显式传 ``None`` 表示入口已判定
             ``off``（不写影子），两种情况下 ``off`` 都**不开会话、不写行、不查新表**
+        flags_snapshot: Task E2.7 / C6 —— **入口捕获**的开关快照。给了才可能跑 V2 编译
+            （``rules.parser_v2_mode`` on/shadow）；``None`` ⇒ 一律不跑（文本/文档入口
+            保持逐字节不变，V2 编译的生产接线只在**文件导入**入口）
+        compile_source: V2 编译的来源信息 ``{"file_path":…, "filename":…}``（E2.2 的
+            来源块层要读原始文件字节与介质坐标）
 
     Returns:
         同 import_rules_from_text 的返回（**键集与取值一字不改**）
@@ -1991,36 +2141,34 @@ def import_rules_with_skills(
     if skill_ids:
         # 自定义场景通道：勾选的 Skill 叠加在系统预设之上（后写覆盖先写）。
         # 停用/不存在的 Skill 仍显式报错，杜绝静默丢弃。
-        from ..models import RuleParseSkill
+        #
+        # E2.7 / E2.4 §登记 ⑧：**解析与错误语义都委托**
+        # :func:`rule_validation_engine.resolve_skill_selection` —— 导入链路与编译快照
+        # （``load_validation_plan(strict_skill_ids=True)``）从此取同一处判定，
+        # 不会再出现"导入报错、编译快照静默少校验"。面向用户的中文文案留在本模块
+        # （rule_validation_engine 有"不得含中文常量"的源码守卫）。
+        from .rule_validation_engine import (
+            SKILL_INVALID_UNKNOWN,
+            ValidationPlanSkillInvalid,
+            resolve_skill_selection,
+        )
 
-        requested = list(dict.fromkeys(skill_ids))
-        skills = db.execute(
-            select(RuleParseSkill).where(
-                RuleParseSkill.id.in_(requested),
-                (
-                    (
-                        (RuleParseSkill.tenant_id == tenant_id)
-                        & (RuleParseSkill.rule_set_id == rule_set_id)
-                    )
-                    | (
-                        RuleParseSkill.is_builtin.is_(True)
-                        & RuleParseSkill.tenant_id.is_(None)
-                    )
-                ),
-            ).order_by(
-                # 固定合并顺序，避免同名键覆盖关系随查询计划漂移（与 compile_directive 一致）
-                RuleParseSkill.is_builtin.desc(),
-                RuleParseSkill.priority,
-                RuleParseSkill.name,
+        try:
+            skills = resolve_skill_selection(
+                db, tenant_id, rule_set_id, skill_ids, strict=True
             )
-        ).scalars().all()
-        by_id = {s.id for s in skills}
-        missing = [sid for sid in requested if sid not in by_id]
-        if missing:
-            raise ValueError(f"指定的 Skill 不存在: {missing}")
-        disabled = [s.name for s in skills if not s.enabled]
-        if disabled:
-            raise ValueError(f"以下 Skill 已停用，无法用于本次导入: {'、'.join(disabled)}")
+        except ValidationPlanSkillInvalid as exc:
+            if exc.code == SKILL_INVALID_UNKNOWN:
+                raise ValidationPlanSkillInvalid(
+                    f"指定的 Skill 不存在: {list(exc.missing)}",
+                    code=exc.code,
+                    missing=exc.missing,
+                ) from exc
+            raise ValidationPlanSkillInvalid(
+                f"以下 Skill 已停用，无法用于本次导入: {'、'.join(exc.disabled)}",
+                code=exc.code,
+                disabled=exc.disabled,
+            ) from exc
 
         for s in skills:
             if s.id in baseline_ids:
@@ -2056,6 +2204,23 @@ def import_rules_with_skills(
         # 会被文本入口重新回读开关（多一次查询，且开关翻转时会把文件记成粘贴文本）
         shadow_request=shadow_request,
         skill_objects=applied_skill_objects,
+    )
+
+    # Task E2.7 / C6：V2 编译链路的生产接线（E2.2 Clause Map → E2.3 多轮编译）。
+    # 位置 = "提取成功 + Skill 编译完成"之后、旧 LLM 解析之前：技能/场景已定，chunks 可透传；
+    # 口径 = **只加观测与候选，不改旧链路**（off/无文件 ⇒ 零工作；异常只 warning）。
+    compilation = run_v2_compilation(
+        db,
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        raw_text=raw_text,
+        scenario=resolved_scenario,
+        skill_ids=list(skill_ids) if skill_ids else None,
+        skill_objects=applied_skill_objects,
+        flags_snapshot=flags_snapshot,
+        compile_source=compile_source,
+        source_meta=source_meta,
+        correlation_id=current_correlation_id(),
     )
 
     try:
@@ -2094,6 +2259,9 @@ def import_rules_with_skills(
             ))
     result["scenario"] = resolved_scenario
     result["applied_skills"] = applied_skills
+    if compilation is not None:
+        # 只在开关非 off 时新增键：off 档的返回字典与历史逐字节一致。
+        result["v2_compilation"] = compilation
 
     # 导入完成后自动触发冲突检测
     if result.get("imported", 0) > 0:

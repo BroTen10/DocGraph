@@ -1606,14 +1606,84 @@ def test_no_chain_of_thought_anywhere_in_compiled_run(world: World) -> None:
         assert find_chain_of_thought_key(dict(row.prompt_snapshot)) is None
 
 
+def _imported_module_names(path) -> set[str]:
+    """AST 抽出的 import 模块名（**注释与字符串骗不过它**）。"""
+
+    tree = py_ast.parse(path.read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in py_ast.walk(tree):
+        if isinstance(node, py_ast.Import):
+            for alias in node.names:
+                modules.add(alias.name)
+        elif isinstance(node, py_ast.ImportFrom):
+            modules.add(node.module or "")
+    return modules
+
+
+def _imported_symbols(path) -> set[str]:
+    """AST 抽出的 ``from … import <name>`` 符号名。"""
+
+    tree = py_ast.parse(path.read_text(encoding="utf-8"))
+    symbols: set[str] = set()
+    for node in py_ast.walk(tree):
+        if isinstance(node, py_ast.ImportFrom):
+            for alias in node.names:
+                symbols.add(alias.name)
+    return symbols
+
+
+def _call_keywords(path, func_name: str) -> set[str]:
+    """某个被调用函数的**关键字实参名**集合（用于钉住入口透传，而不是字符串包含）。"""
+
+    tree = py_ast.parse(path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in py_ast.walk(tree):
+        if not isinstance(node, py_ast.Call):
+            continue
+        func = node.func
+        called = func.attr if isinstance(func, py_ast.Attribute) else getattr(func, "id", "")
+        if called == func_name:
+            names.update(keyword.arg for keyword in node.keywords if keyword.arg)
+    return names
+
+
 def test_wiring_boundary_is_respected(world: World) -> None:
-    """Q5 裁决：E2.3 不接线（旧导入链路不引用编译器）；调用方不传 ClauseMap 也能安全降级。"""
+    """接线边界的**唯一合法形态**：只在导入链路、开关前置、上游不依赖下游、降级安全。
+
+    历史（E2.3 / Q5）：本用例曾断言 ``rule_import_task.py`` / ``rule_import_service.py`` /
+    ``rule_clause_mapper.py`` 三个文件都**不出现** ``rule_compiler``（"E2.3 不接线"）。
+    **E2.7 / C6 明确推翻该阶段性裁决**：编译器必须接线，否则生产没有
+    ``CandidateRuleRevision`` ⇒ 没有 ``RuleRevision`` 来源 ⇒ 发布不变量③（每条规则通过
+    AST 校验）永远挡住一切发布。断言按新边界改写，实质约束一条不松：
+
+    1. 生产接线只准出现在**导入链路**（``rule_import_service``）；
+    2. ``rule_import_task`` / ``rule_clause_mapper``（E2.2 上游 + 入口层）**不得** import 编译器；
+    3. 接线必须与开关耦合（import 了 ``resolve_compiler_mode`` 与 ``build_clause_map``），
+       且入口必须**透传** ``flags_snapshot`` / ``compile_source`` 两个关键字实参；
+    4. 原"没有 Clause Map 也能安全降级"的断言**原样保留**。
+
+    **判定一律走 AST**（``_imported_module_names`` / ``_imported_symbols`` / ``_call_keywords``）：
+    "字符串出现"这类弱断言靠注释就能满足——那会让"更严的实质约束"名存实亡。
+    """
 
     require_db()
-    for name in ("rule_import_task.py", "rule_import_service.py", "rule_clause_mapper.py"):
-        source = (_BACKEND_DIR / "app" / "services" / name).read_text(encoding="utf-8")
-        assert "rule_compiler" not in source, name
-    # 没有 Clause Map（调用方尚未接线）⇒ 不抛、run 达 resolving、零候选、有阻塞 Finding
+    services = _BACKEND_DIR / "app" / "services"
+    compiler_import = lambda path: any(  # noqa: E731 - 判定内联
+        module.endswith("rule_compiler") for module in _imported_module_names(path)
+    )
+    # ① 上游（E2.2）与入口层不得依赖编译器
+    assert not compiler_import(services / "rule_clause_mapper.py")
+    assert not compiler_import(services / "rule_import_task.py")
+    # ② 接线点唯一：rule_import_service **有** 编译器的（延迟）import
+    wiring_path = services / "rule_import_service.py"
+    assert compiler_import(wiring_path)
+    symbols = _imported_symbols(wiring_path)
+    assert {"CompileRequest", "compile_document", "resolve_compiler_mode"} <= symbols
+    assert "build_clause_map" in _imported_symbols(wiring_path)
+    # ③ 入口透传：flags_snapshot（入口捕获的快照）+ compile_source（E2.2 要文件坐标）
+    keywords = _call_keywords(services / "rule_import_task.py", "import_rules_with_skills")
+    assert {"flags_snapshot", "compile_source"} <= keywords, keywords
+    # ④ 没有 Clause Map（调用方尚未接线）⇒ 不抛、run 达 resolving、零候选、有阻塞 Finding
     compiled = compile_for(world, responses=[], no_clause_map=True)
     assert compiled.outcome.state == "resolving"
     assert compiled.outcome.candidates == 0

@@ -1,0 +1,344 @@
+# -*- coding: utf-8 -*-
+"""Task E2.7 / C4：发布与版本 API 的**入参 / 出参契约**（纯 pydantic，零业务逻辑）。
+
+只做三件事：
+
+1. 形状校验（非法请求体 ⇒ FastAPI 422）；
+2. 词表校验（``action`` / ``gate_scope`` 等闭集，非法值 ⇒ 422）；
+3. 序列化默认值（新增字段一律带默认值 ⇒ 老客户端零破坏，§G）。
+
+业务判定全部在 :mod:`app.services.rule_publish_service` 与
+:mod:`app.services.rule_lifecycle_service`；本模块**不**做任何"该不该发布"的判断。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..models.rule_lifecycle import REASON_CODE_PATTERN_TEXT
+from ..rule_ir.schema import OBLIGATIONS
+from ..services.rule_lifecycle_service import GATE_SCOPES
+from .rule_lifecycle import RESOLUTION_DECISION_ACTIONS
+
+__all__ = [
+    "CompilationCreateRequest",
+    "CompilationCreateResponse",
+    "CompilationDetailResponse",
+    "CompilationStageOut",
+    "CoverageOut",
+    "FindingListResponse",
+    "FindingOut",
+    "FindingResolveRequest",
+    "FindingResolveResponse",
+    "InvariantViolationOut",
+    "PublishInvariantsOut",
+    "PublishRequest",
+    "PublishResponse",
+    "RevalidateRequest",
+    "RevalidateResponse",
+    "RuleSetVersionItemOut",
+    "RuleSetVersionListResponse",
+    "RuleSetVersionOut",
+    "ShadowPublishResponse",
+    "VersionDiffResponse",
+    "VersionDiffSide",
+]
+
+_STRICT = ConfigDict(extra="forbid")
+
+_REASON_CODE_RE = re.compile(REASON_CODE_PATTERN_TEXT)
+
+#: 处置动作闭集（``waive`` / ``undo`` 由各自入口负责，不经本端点）。
+RESOLVE_ACTIONS: tuple[str, ...] = RESOLUTION_DECISION_ACTIONS
+
+#: 分页上限（§Q5：``limit≤200`` / ``≤100`` / ``≤500``）。
+MAX_FINDINGS_PAGE = 200
+MAX_VERSIONS_PAGE = 100
+MAX_DIFF_ITEMS = 500
+MAX_GATE_FINDING_IDS = 50
+
+
+def _one_of(field: str, value: str, vocabulary: tuple[str, ...]) -> str:
+    if value not in vocabulary:
+        raise ValueError(f"{field} 必须是 {list(vocabulary)} 之一，实际 {value!r}")
+    return value
+
+
+# ============================================================================
+# ① 编译运行
+# ============================================================================
+
+
+class CompilationCreateRequest(BaseModel):
+    """``POST /api/rule-sets/{id}/compilations`` 的请求体。"""
+
+    model_config = _STRICT
+
+    source_artifact_id: str | None = Field(default=None, max_length=64)
+    skill_ids: list[str] = Field(default_factory=list, max_length=64)
+    scenario: str | None = Field(default=None, max_length=64)
+    force: bool = False
+
+    @field_validator("skill_ids")
+    @classmethod
+    def _skill_ids(cls, value: list[str]) -> list[str]:
+        return [str(item) for item in value]
+
+
+class CompilationCreateResponse(BaseModel):
+    """受理结果：``state`` 是**响应时点** run 的真实状态（``parsing`` 起，随后由后台线程推进）。"""
+
+    run_id: str
+    state: str = "parsing"
+    duplicate: bool = False
+
+
+class CompilationStageOut(BaseModel):
+    id: str
+    stage: str
+    attempt: int
+    status: str
+    candidate_id: str | None = None
+    reason_code: str | None = None
+    input_digest: str | None = None
+    output_digest: str | None = None
+    llm_calls: int = 0
+    duration_ms: int = 0
+    payload: dict = {}
+    created_at: str | None = None
+
+
+class CoverageOut(BaseModel):
+    """来源覆盖（来自最新批级 ``parser`` 阶段行 payload）。"""
+
+    available: bool = False
+    source: str | None = None
+    blocks_total: int = 0
+    blocks_covered: int = 0
+    ratio: float = 0.0
+    gate_passed: bool = False
+    gate_reason: str | None = None
+    run_failed: bool = False
+    clause_map_status: str | None = None
+
+
+class CompilationDetailResponse(BaseModel):
+    run: dict
+    stages: list[CompilationStageOut] = []
+    candidates: dict = {}
+    coverage: CoverageOut = CoverageOut()
+    flags_snapshot: dict = {}
+    findings: dict = {}
+
+
+# ============================================================================
+# ② Finding 列表 / 处置
+# ============================================================================
+
+
+class FindingOut(BaseModel):
+    id: str
+    type: str
+    severity: str
+    blocking: bool
+    status: str
+    reason_code: str
+    target_kind: str
+    target_ref: str
+    candidate_id: str | None = None
+    cluster_key: str | None = None
+    impact: dict = {}
+    reopen_count: int = 0
+    attempt_count: int = 0
+    created_at: str | None = None
+    updated_at: str | None = None
+    resolved_at: str | None = None
+
+
+class FindingListResponse(BaseModel):
+    items: list[FindingOut] = []
+    next_cursor: str | None = None
+    total: int = 0
+    truncated: bool = False
+
+
+class FindingResolveRequest(BaseModel):
+    """人工/LLM 处置：**只给结论与理由**，AST 补丁进 ``patch``（审计只留哈希）。"""
+
+    model_config = _STRICT
+
+    action: str
+    rationale: dict
+    patch: dict = {}
+    validation: dict = {}
+    reason_code: str | None = Field(default=None, max_length=48)
+    resolver_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("action")
+    @classmethod
+    def _action(cls, value: str) -> str:
+        return _one_of("action", value, RESOLVE_ACTIONS)
+
+    @field_validator("reason_code")
+    @classmethod
+    def _reason_code(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _REASON_CODE_RE.fullmatch(str(value)):
+            raise ValueError(f"reason_code 必须匹配 {REASON_CODE_PATTERN_TEXT}")
+        return str(value)
+
+
+class FindingResolveResponse(BaseModel):
+    finding_id: str
+    status: str
+    action: str
+    resolution_id: str
+    reason_code: str | None = None
+
+
+# ============================================================================
+# ③ revalidate
+# ============================================================================
+
+
+class RevalidateRequest(BaseModel):
+    model_config = _STRICT
+
+    force: bool = False
+
+
+class RevalidateResponse(BaseModel):
+    run_id: str
+    attempt: int
+    stages: list[CompilationStageOut] = []
+    revalidated_at: str
+    status: str
+    checked_candidates: int = 0
+    errors: int = 0
+    warnings: int = 0
+    #: 字段校验结论（本次**未**重算，按上一 attempt 结转；``None`` = 本次没有该结论）。
+    #: **结转结论会被发布门当作本次结论使用**（不变量⑨），因此必须随响应可见。
+    field_validation_status: str | None = None
+    #: 结转来源 attempt（``None`` = 无结转或本次无结论）。
+    field_validation_carried_from: int | None = None
+    #: 本次**未**重跑的确定性层（如实上报，绝不静默；见路由文档）。
+    not_rerun: list[str] = []
+    notes: list[str] = []
+
+
+# ============================================================================
+# ④ 发布
+# ============================================================================
+
+
+class PublishRequest(BaseModel):
+    model_config = _STRICT
+
+    label: str | None = Field(default=None, max_length=64)
+    gate_scope: str = "run_and_rule_set"
+
+    @field_validator("gate_scope")
+    @classmethod
+    def _gate_scope(cls, value: str) -> str:
+        return _one_of("gate_scope", value, GATE_SCOPES)
+
+
+class InvariantViolationOut(BaseModel):
+    invariant: str
+    code: str
+    details: dict = {}
+
+
+class PublishInvariantsOut(BaseModel):
+    passed: bool
+    checked: list[str] = []
+    violations: list[InvariantViolationOut] = []
+    warnings: list[dict] = []
+    gate: dict | None = None
+
+
+class ShadowPublishResponse(BaseModel):
+    """``rules.publish_v2_mode=shadow`` 的只读结论（**不写版本、不投影**）。"""
+
+    shadow: bool = True
+    run_id: str
+    rule_set_id: str
+    would_publish: bool = False
+    violations: list[InvariantViolationOut] = []
+    warnings: list[dict] = []
+    checked: list[str] = []
+
+
+class PublishResponse(BaseModel):
+    version_id: str
+    version_no: int
+    status: str
+    content_hash: str
+    item_total: int
+    label: str | None = None
+    superseded_version_ids: list[str] = []
+    projection: dict = {}
+    #: 发布后不变量的**逐条**证据（``preflight`` / ``snapshot`` 两段）。用 dict 直通，
+    #: 以免 pydantic 把新增的取证字段静默丢掉（契约只保证 ``passed``）。
+    invariants: dict = {}
+    counts: dict = {}
+
+
+class RuleSetVersionItemOut(BaseModel):
+    ordinal: int
+    kind: Literal["rule", "group"]
+    enabled: bool = True
+    revision_id: str | None = None
+    group_id: str | None = None
+    ast_summary: dict = {}
+
+
+class RuleSetVersionOut(BaseModel):
+    id: str
+    rule_set_id: str
+    version_no: int
+    status: str
+    source: str
+    label: str | None = None
+    content_hash: str
+    schema_version: str = "2.0"
+    parent_version_id: str | None = None
+    publish_run_id: str | None = None
+    published_at: str | None = None
+    published_by: str | None = None
+    superseded_at: str | None = None
+    superseded_by_version_id: str | None = None
+    stats: dict = {}
+    created_at: str | None = None
+    items: list[RuleSetVersionItemOut] = []
+    projection_drift: dict | None = None
+
+
+class RuleSetVersionListResponse(BaseModel):
+    items: list[RuleSetVersionOut] = []
+    next_cursor: str | None = None
+    total: int = 0
+
+
+class VersionDiffSide(BaseModel):
+    version_id: str
+    version_no: int
+    content_hash: str
+    status: str
+
+
+class VersionDiffResponse(BaseModel):
+    base: VersionDiffSide
+    target: VersionDiffSide
+    content_hash_equal: bool = False
+    items: dict = {}
+    revisions: dict = {}
+    truncated: bool = False
+
+
+#: 词表再导出（测试对账用；真源在 models / services）。
+PUBLISH_OBLIGATIONS = OBLIGATIONS

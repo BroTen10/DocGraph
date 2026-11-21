@@ -1,0 +1,1024 @@
+# -*- coding: utf-8 -*-
+"""规则版本 API（Task E2.7 / C5）：编译运行、Finding 处置、原子发布、版本读取与 diff。
+
+9 个端点（§Q5 契约；权限复用既有两档：只读 ``rules.view``、写 ``rules.manage``）：
+
+1. ``POST /api/rule-sets/{id}/compilations``：起一次编译运行（202；幂等命中 ⇒ ``duplicate``）
+2. ``GET  /api/rule-compilations/{run_id}``：运行详情（阶段 / 候选计数 / 覆盖 / 开关快照）
+3. ``GET  /api/rule-compilations/{run_id}/findings``：Finding 列表（过滤 + 游标）
+4. ``POST /api/rule-findings/{finding_id}/resolve``：处置一条 Finding（人给结论，数据留痕）
+5. ``POST /api/rule-compilations/{run_id}/revalidate``：重跑确定性校验（新 attempt，不新建 run）
+6. ``POST /api/rule-compilations/{run_id}/publish``：原子发布（409 逐条不变量违例 / 503 关开关）
+7. ``GET  /api/rule-sets/{id}/versions``：版本列表
+8. ``GET  /api/rule-set-versions/{version_id}``：版本详情（``include=items``）
+9. ``GET  /api/rule-set-versions/{a}/diff/{b}``：按规则身份比对两个版本
+
+**事务边界**：写端点恰好一次 ``db.commit()``；服务层只 ``flush``（不变量⑦）。跨租户一律
+**404**（不泄露存在性，与 ``ontology_candidates.py`` 同口径）。``rules.publish_v2_mode``
+四态（off / shadow / canary / on）在**请求入口捕获一次**开关快照后决定行为：
+``off`` ⇒ 503 且零写入；``shadow`` ⇒ 只跑预检 + 门禁（不写版本、不投影）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..auth.dependencies import AuthContext, require_permission
+from ..database import get_db
+from ..models import (
+    CandidateRuleRevision,
+    RuleCompilationRun,
+    RuleCompilationStage,
+    RuleFinding,
+    RuleGroupRevision,
+    RuleRevision,
+    RuleSet,
+    RuleSetVersion,
+    RuleSetVersionItem,
+)
+from ..schemas.rule_lifecycle import RationaleSpec
+from ..observability import current_correlation_id
+from ..schemas.rule_publish import (
+    CompilationCreateRequest,
+    CompilationCreateResponse,
+    CompilationDetailResponse,
+    CompilationStageOut,
+    CoverageOut,
+    FindingListResponse,
+    FindingOut,
+    FindingResolveRequest,
+    FindingResolveResponse,
+    PublishRequest,
+    PublishResponse,
+    RevalidateRequest,
+    RevalidateResponse,
+    RuleSetVersionItemOut,
+    RuleSetVersionListResponse,
+    RuleSetVersionOut,
+    ShadowPublishResponse,
+    VersionDiffResponse,
+)
+from ..services import rule_compiler as rc
+from ..services import rule_lifecycle_service as lcs
+from ..services import rule_projection as proj
+from ..services import rule_publish_service as pub
+from ..services import rule_shadow_adapter as shadow_adapter
+from ..services import rule_validation_engine as rve
+from ..services import settings_service
+from ..services.rule_compiler import COMPILER_EXTRACTOR_VERSION
+from ..services.rule_compiler_stages import PARSER_STAGE
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["规则版本"])
+
+#: 发布写入口的开关 key（E0.3 词表）。
+PUBLISH_MODE_KEY = "rules.publish_v2_mode"
+#: 编译运行（parser V2）的开关 key；``off`` ⇒ 起编译 503。
+PARSER_MODE_KEY = "rules.parser_v2_mode"
+#: 指标事件词表（复用 E0.1；发布自建会话写，失败只 warning）。
+METRIC_STAGE = "import"
+METRIC_EVENT = "import_summary"
+
+MAX_FINDINGS_LIMIT = 200
+MAX_VERSIONS_LIMIT = 100
+MAX_DIFF_LIMIT = 500
+
+
+# ============================================================================
+# 公共工具
+# ============================================================================
+
+
+def _flags(db: Session, ctx: AuthContext, *, rule_set_id: uuid.UUID | None = None):
+    """请求入口**一次**读取开关快照（E0.3 AST 守卫禁止直读设置）。"""
+
+    return settings_service.get_pipeline_flags(
+        db, ctx.tenant.id, rule_set_id=rule_set_id
+    )
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _load_rule_set(db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID) -> RuleSet:
+    row = db.execute(
+        select(RuleSet).where(RuleSet.id == rule_set_id, RuleSet.tenant_id == tenant_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="规则集不存在")
+    return row
+
+
+def _load_run(db: Session, tenant_id: uuid.UUID, run_id: uuid.UUID) -> RuleCompilationRun:
+    row = db.execute(
+        select(RuleCompilationRun).where(
+            RuleCompilationRun.id == run_id, RuleCompilationRun.tenant_id == tenant_id
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="编译运行不存在")
+    return row
+
+
+def _load_version(db: Session, tenant_id: uuid.UUID, version_id: uuid.UUID) -> RuleSetVersion:
+    row = db.execute(
+        select(RuleSetVersion).where(
+            RuleSetVersion.id == version_id, RuleSetVersion.tenant_id == tenant_id
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="规则版本不存在")
+    return row
+
+
+def _load_finding(db: Session, tenant_id: uuid.UUID, finding_id: uuid.UUID) -> RuleFinding:
+    row = db.execute(
+        select(RuleFinding).where(
+            RuleFinding.id == finding_id, RuleFinding.tenant_id == tenant_id
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Finding 不存在")
+    return row
+
+
+def _stage_out(row: RuleCompilationStage) -> CompilationStageOut:
+    return CompilationStageOut(
+        id=str(row.id),
+        stage=row.stage,
+        attempt=int(row.attempt),
+        status=row.status,
+        candidate_id=str(row.candidate_id) if row.candidate_id else None,
+        reason_code=row.reason_code,
+        input_digest=row.input_digest,
+        output_digest=row.output_digest,
+        llm_calls=int(row.llm_calls or 0),
+        duration_ms=int(row.duration_ms or 0),
+        payload=dict(row.payload or {}),
+        created_at=_iso(row.created_at),
+    )
+
+
+def _coverage_of(db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID) -> CoverageOut:
+    payload = pub.latest_stage_payload(
+        db, tenant_id=tenant_id, run_id=run_id, stage=PARSER_STAGE
+    )
+    if payload is None:
+        return CoverageOut(available=False)
+    return CoverageOut(
+        available=True,
+        source=payload.get("source"),
+        blocks_total=int(payload.get("source_blocks") or 0),
+        blocks_covered=int(payload.get("source_blocks_covered") or 0),
+        ratio=float(payload.get("source_coverage_ratio") or 0.0),
+        gate_passed=bool(payload.get("coverage_gate_passed")),
+        gate_reason=payload.get("coverage_gate_reason"),
+        run_failed=bool(payload.get("run_failed")),
+        clause_map_status=payload.get("clause_map_status"),
+    )
+
+
+def _version_out(
+    db: Session, version: RuleSetVersion, *, include_items: bool = False, drift: bool = False
+) -> RuleSetVersionOut:
+    items: list[RuleSetVersionItemOut] = []
+    if include_items:
+        rows = list(
+            db.execute(
+                select(RuleSetVersionItem)
+                .where(
+                    RuleSetVersionItem.tenant_id == version.tenant_id,
+                    RuleSetVersionItem.rule_set_version_id == version.id,
+                )
+                .order_by(RuleSetVersionItem.ordinal.asc())
+            )
+            .scalars()
+            .all()
+        )
+        for item in rows:
+            summary: dict[str, Any] = {}
+            revision_id: str | None = None
+            group_id: str | None = None
+            if item.rule_revision_id is not None:
+                revision = db.execute(
+                    select(RuleRevision).where(
+                        RuleRevision.tenant_id == version.tenant_id,
+                        RuleRevision.id == item.rule_revision_id,
+                    )
+                ).scalar_one_or_none()
+                if revision is not None:
+                    revision_id = str(revision.id)
+                    ast = revision.canonical_ast if isinstance(revision.canonical_ast, dict) else {}
+                    subject = ast.get("subject")
+                    summary = {
+                        "statement": str(ast.get("statement") or ""),
+                        "execution_hint": ast.get("execution_hint"),
+                        "subject": subject if isinstance(subject, dict) else {},
+                        "obligation": ast.get("obligation"),
+                        "operator": ast.get("operator"),
+                    }
+            else:
+                group = db.execute(
+                    select(RuleGroupRevision).where(
+                        RuleGroupRevision.tenant_id == version.tenant_id,
+                        RuleGroupRevision.id == item.rule_group_revision_id,
+                    )
+                ).scalar_one_or_none()
+                if group is not None:
+                    group_id = str(group.id)
+                    summary = {
+                        "group_key": group.group_key,
+                        "logic": group.logic,
+                        "threshold": group.threshold,
+                    }
+            items.append(
+                RuleSetVersionItemOut(
+                    ordinal=int(item.ordinal),
+                    kind="rule" if item.rule_revision_id is not None else "group",
+                    enabled=bool(item.enabled),
+                    revision_id=revision_id,
+                    group_id=group_id,
+                    ast_summary=summary,
+                )
+            )
+    drift_payload: dict | None = None
+    if drift and version.status in ("published", "superseded"):
+        report = proj.detect_projection_drift(
+            db, tenant_id=version.tenant_id, version_id=version.id
+        )
+        drift_payload = {
+            "ok": report.ok,
+            "checked": int(report.checked),
+            "kinds": list(report.kinds),
+            "entries": [
+                {
+                    "kind": entry.kind,
+                    "rule_no": entry.rule_no,
+                    "revision_id": str(entry.revision_id) if entry.revision_id else None,
+                    "columns": list(entry.columns),
+                    "details": dict(entry.details),
+                }
+                for entry in report.entries
+            ],
+        }
+    return RuleSetVersionOut(
+        id=str(version.id),
+        rule_set_id=str(version.rule_set_id),
+        version_no=int(version.version_no),
+        status=version.status,
+        source=version.source,
+        label=version.label,
+        content_hash=str(version.content_hash),
+        schema_version=version.schema_version,
+        parent_version_id=str(version.parent_version_id) if version.parent_version_id else None,
+        publish_run_id=str(version.publish_run_id) if version.publish_run_id else None,
+        published_at=_iso(version.published_at),
+        published_by=version.published_by,
+        superseded_at=_iso(version.superseded_at),
+        superseded_by_version_id=(
+            str(version.superseded_by_version_id) if version.superseded_by_version_id else None
+        ),
+        stats=dict(version.stats or {}),
+        created_at=_iso(version.created_at),
+        items=items,
+        projection_drift=drift_payload,
+    )
+
+
+def _encode_cursor(created_at: datetime | None, row_id: uuid.UUID) -> str:
+    raw = json.dumps({"at": created_at.isoformat() if created_at else "", "id": str(row_id)})
+    return urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+
+
+def _decode_cursor(cursor: str) -> tuple[str, str]:
+    try:
+        payload = json.loads(urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
+        return str(payload.get("at") or ""), str(payload.get("id") or "")
+    except Exception as exc:  # noqa: BLE001 - 非法游标一律 422，不静默从头开始
+        raise HTTPException(status_code=422, detail="cursor 非法") from exc
+
+
+def _record_publish_metric(
+    *, tenant_id: uuid.UUID, counts: dict[str, int], reason_code: str | None, correlation_id: str | None
+) -> None:
+    """commit **之后**的指标（自建会话；失败只 warning，绝不影响发布结果）。"""
+
+    try:
+        from ..services import refactor_metrics
+
+        refactor_metrics.record_event_safely(
+            tenant_id=tenant_id,
+            stage=METRIC_STAGE,
+            event_type=METRIC_EVENT,
+            counts=counts,
+            reason_code=reason_code,
+            correlation_id=correlation_id,
+        )
+    except Exception:  # pragma: no cover - 指标失败不影响发布
+        logger.warning("发布指标写入失败（不影响发布）", exc_info=True)
+
+
+# ============================================================================
+# ① 起一次编译运行（202；幂等命中 duplicate）
+# ============================================================================
+
+
+def run_compilation_capture(capture: rc.CompilerCapture, *, llm: Any = None) -> rc.CompilerOutcome:
+    """把一次已开始的编译跑完（生产由后台线程调用；测试可直接调用）。**绝不抛**。"""
+
+    try:
+        rc.run_compilation(capture, llm=llm)
+    except Exception as exc:  # noqa: BLE001 - 阶段异常一律降级为 failed run
+        logger.warning("编译阶段异常（转 failed）: run=%s", capture.run_id, exc_info=True)
+        return rc.abort_compilation(capture, error=exc)
+    return rc.finalize_compilation(capture)
+
+
+def _background_runner(capture: rc.CompilerCapture) -> None:
+    thread = threading.Thread(
+        target=run_compilation_capture,
+        args=(capture,),
+        name=f"rule-compile-{capture.run_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+#: 生产用后台线程跑编译；测试可替换为同步/空实现（**不改变路由契约**）。
+COMPILATION_RUNNER = _background_runner
+
+
+@router.post(
+    "/api/rule-sets/{rule_set_id}/compilations",
+    response_model=CompilationCreateResponse,
+    status_code=202,
+)
+def create_compilation(
+    rule_set_id: uuid.UUID,
+    payload: CompilationCreateRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> CompilationCreateResponse:
+    """起一次编译运行：**V2 编译链路的生产入口**（`begin_compilation`）。
+
+    ``rules.parser_v2_mode=off`` ⇒ 503（零写入）；未知/停用 Skill ⇒ 400；规则集没有可用
+    来源材料 ⇒ 409。幂等键命中未终结的同配置 run ⇒ ``duplicate=true``（零新增行）。
+    """
+
+    rule_set = _load_rule_set(db, ctx.tenant.id, rule_set_id)
+    flags = _flags(db, ctx, rule_set_id=rule_set_id)
+    if flags.effective(PARSER_MODE_KEY) == "off":
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "parser_v2_mode_off", "rule_set_id": str(rule_set_id)},
+        )
+
+    skill_ids = [uuid.UUID(str(item)) for item in payload.skill_ids if str(item).strip()] or None
+    try:
+        plan = rve.load_validation_plan(
+            db,
+            ctx.tenant.id,
+            rule_set_id,
+            scenario=payload.scenario,
+            skill_ids=skill_ids,
+            strict_skill_ids=True,
+        )
+    except rve.ValidationPlanSkillInvalid as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": exc.code,
+                "missing": [str(item) for item in getattr(exc, "missing", ()) or ()],
+                "disabled": [str(item) for item in getattr(exc, "disabled", ()) or ()],
+            },
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - 422 契约：非法 skill_ids
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    artifact = None
+    if payload.source_artifact_id:
+        from ..models import RuleSourceArtifact
+
+        artifact = db.execute(
+            select(RuleSourceArtifact).where(
+                RuleSourceArtifact.tenant_id == ctx.tenant.id,
+                RuleSourceArtifact.rule_set_id == rule_set_id,
+                RuleSourceArtifact.id == uuid.UUID(str(payload.source_artifact_id)),
+            )
+        ).scalar_one_or_none()
+        if artifact is None:
+            raise HTTPException(status_code=404, detail="来源材料不存在")
+    else:
+        from ..models import RuleSourceArtifact
+
+        artifact = db.execute(
+            select(RuleSourceArtifact)
+            .where(
+                RuleSourceArtifact.tenant_id == ctx.tenant.id,
+                RuleSourceArtifact.rule_set_id == rule_set_id,
+                RuleSourceArtifact.extractor_version == COMPILER_EXTRACTOR_VERSION,
+            )
+            .order_by(RuleSourceArtifact.created_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+    if artifact is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "source_artifact_required",
+                "rule_set_id": str(rule_set_id),
+                "hint": "先经导入链路产出 RuleSourceArtifact，或显式给出 source_artifact_id",
+            },
+        )
+
+    skills = rve.resolve_skill_selection(
+        db, ctx.tenant.id, rule_set_id, skill_ids, strict=True
+    ) if skill_ids else ()
+    request = rc.CompileRequest(
+        tenant_id=ctx.tenant.id,
+        rule_set_id=rule_set_id,
+        content_hash=str(artifact.content_hash),
+        file_name=artifact.file_name or "",
+        source_type=artifact.source_type,
+        flags_snapshot=flags.to_json(),
+        correlation_id=current_correlation_id(),
+        skill_snapshot=tuple(shadow_adapter.skill_identity(skill) for skill in skills),
+        validation_specs=rc.validation_specs_from_plan(plan),
+        source_metadata=dict(artifact.source_metadata or {}),
+        force=bool(payload.force),
+    )
+    capture = rc.begin_compilation(db, request)
+    if capture is None:
+        # 上面已按**生效开关**拦过 off，因此这里只剩"TX1 内部失败"（begin_compilation
+        # 刻意绝不抛：离线/缺 LLM 凭据/写库异常一律返回 None）。报 503 会把"没凭据"
+        # 说成"开关关着"，运维会查错方向 —— 如实 500 并说明。
+        db.rollback()
+        logger.error(
+            "编译初始化失败（TX1 返回 None）: rule_set=%s parser_mode=%s",
+            rule_set_id,
+            flags.effective(PARSER_MODE_KEY),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "compilation_start_failed",
+                "rule_set_id": str(rule_set_id),
+                "parser_v2_mode": flags.effective(PARSER_MODE_KEY),
+                "hint": "检查 LLM 凭据/数据库可用性（begin_compilation 的失败细节见服务日志）",
+            },
+        )
+    if capture.duplicate:
+        return CompilationCreateResponse(
+            run_id=str(capture.run_id), state="duplicate", duplicate=True
+        )
+    try:
+        COMPILATION_RUNNER(capture)
+    except Exception:  # pragma: no cover - 启动失败不影响已建立的 run（前端可轮询）
+        logger.warning("启动编译后台执行失败（run 已建立）: %s", capture.run_id, exc_info=True)
+    # 如实回报**响应时点**的 run 状态：`begin_compilation` 已完成 TX1（pending → parsing），
+    # 后续阶段由后台执行推进；把这里写成 resolving 会是"没发生的事实"。
+    observed = db.execute(
+        select(RuleCompilationRun.status).where(
+            RuleCompilationRun.id == capture.run_id,
+            RuleCompilationRun.tenant_id == ctx.tenant.id,
+        )
+    ).scalar_one_or_none()
+    return CompilationCreateResponse(
+        run_id=str(capture.run_id), state=str(observed or "parsing"), duplicate=False
+    )
+
+
+# ============================================================================
+# ② 运行详情
+# ============================================================================
+
+
+@router.get("/api/rule-compilations/{run_id}", response_model=CompilationDetailResponse)
+def get_compilation(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> CompilationDetailResponse:
+    """运行详情：状态 / 阶段 / 候选计数 / 覆盖 / 开关快照 / Finding 计数。"""
+
+    run = _load_run(db, ctx.tenant.id, run_id)
+    stages = rc.load_run_stages(db, tenant_id=ctx.tenant.id, run_id=run_id)
+    candidate_counts = {
+        status: int(count)
+        for status, count in db.execute(
+            select(CandidateRuleRevision.status, func.count())
+            .where(
+                CandidateRuleRevision.tenant_id == ctx.tenant.id,
+                CandidateRuleRevision.run_id == run_id,
+            )
+            .group_by(CandidateRuleRevision.status)
+        ).all()
+    }
+    finding_counts = {
+        status: int(count)
+        for status, count in db.execute(
+            select(RuleFinding.status, func.count())
+            .where(RuleFinding.tenant_id == ctx.tenant.id, RuleFinding.run_id == run_id)
+            .group_by(RuleFinding.status)
+        ).all()
+    }
+    blocking_open = int(
+        db.execute(
+            select(func.count()).where(
+                RuleFinding.tenant_id == ctx.tenant.id,
+                RuleFinding.run_id == run_id,
+                RuleFinding.blocking == True,  # noqa: E712 - 与部分索引谓词同形
+                RuleFinding.status == "open",
+            )
+        ).scalar_one()
+    )
+    return CompilationDetailResponse(
+        run={
+            "id": str(run.id),
+            "rule_set_id": str(run.rule_set_id),
+            "source_artifact_id": str(run.source_artifact_id),
+            "parent_run_id": str(run.parent_run_id) if run.parent_run_id else None,
+            "status": run.status,
+            "pipeline_version": run.pipeline_version,
+            "stats": dict(run.stats or {}),
+            "error": run.error,
+            "correlation_id": run.correlation_id,
+            "created_at": _iso(run.created_at),
+            "finished_at": _iso(run.finished_at),
+        },
+        stages=[_stage_out(row) for row in stages],
+        candidates={
+            "total": sum(candidate_counts.values()),
+            "by_status": candidate_counts,
+            "accepted": candidate_counts.get("accepted", 0),
+            "escalated": candidate_counts.get("escalated", 0),
+            "rejected": candidate_counts.get("rejected", 0),
+        },
+        coverage=_coverage_of(db, tenant_id=ctx.tenant.id, run_id=run_id),
+        flags_snapshot=dict(run.feature_flags_snapshot or {}),
+        findings={
+            "total": sum(finding_counts.values()),
+            "by_status": finding_counts,
+            "blocking_open": blocking_open,
+        },
+    )
+
+
+# ============================================================================
+# ③ Finding 列表
+# ============================================================================
+
+
+@router.get(
+    "/api/rule-compilations/{run_id}/findings", response_model=FindingListResponse
+)
+def list_compilation_findings(
+    run_id: uuid.UUID,
+    status: str | None = Query(default=None),
+    blocking: bool | None = Query(default=None),
+    type: str | None = Query(default=None),  # noqa: A002 - 契约字段名
+    limit: int = Query(default=50, ge=1, le=MAX_FINDINGS_LIMIT),
+    cursor: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> FindingListResponse:
+    """本 run 的 Finding（按 ``created_at, id`` 稳定分页；游标非法 ⇒ 422）。"""
+
+    _load_run(db, ctx.tenant.id, run_id)
+    stmt = select(RuleFinding).where(
+        RuleFinding.tenant_id == ctx.tenant.id, RuleFinding.run_id == run_id
+    )
+    if status:
+        stmt = stmt.where(RuleFinding.status == status)
+    if blocking is not None:
+        stmt = stmt.where(RuleFinding.blocking == bool(blocking))
+    if type:
+        stmt = stmt.where(RuleFinding.type == type)
+    if cursor:
+        at_text, row_id = _decode_cursor(cursor)
+        try:
+            at = datetime.fromisoformat(at_text)
+            cursor_id = uuid.UUID(row_id)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=422, detail="cursor 非法") from exc
+        stmt = stmt.where(
+            (RuleFinding.created_at > at)
+            | ((RuleFinding.created_at == at) & (RuleFinding.id > cursor_id))
+        )
+    rows = list(
+        db.execute(
+            stmt.order_by(RuleFinding.created_at.asc(), RuleFinding.id.asc()).limit(limit + 1)
+        )
+        .scalars()
+        .all()
+    )
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = _encode_cursor(rows[-1].created_at, rows[-1].id) if truncated and rows else None
+    total = int(
+        db.execute(
+            select(func.count()).where(
+                RuleFinding.tenant_id == ctx.tenant.id, RuleFinding.run_id == run_id
+            )
+        ).scalar_one()
+    )
+    return FindingListResponse(
+        items=[
+            FindingOut(
+                id=str(row.id),
+                type=row.type,
+                severity=row.severity,
+                blocking=bool(row.blocking),
+                status=row.status,
+                reason_code=row.reason_code,
+                target_kind=row.target_kind,
+                target_ref=row.target_ref,
+                candidate_id=str(row.candidate_id) if row.candidate_id else None,
+                cluster_key=row.cluster_key,
+                impact=dict(row.impact or {}),
+                reopen_count=int(row.reopen_count or 0),
+                attempt_count=int(row.attempt_count or 0),
+                created_at=_iso(row.created_at),
+                updated_at=_iso(row.updated_at),
+                resolved_at=_iso(row.resolved_at),
+            )
+            for row in rows
+        ],
+        next_cursor=next_cursor,
+        total=total,
+        truncated=truncated,
+    )
+
+
+# ============================================================================
+# ④ 处置 Finding
+# ============================================================================
+
+
+@router.post(
+    "/api/rule-findings/{finding_id}/resolve", response_model=FindingResolveResponse
+)
+def resolve_finding_endpoint(
+    finding_id: uuid.UUID,
+    payload: FindingResolveRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> FindingResolveResponse:
+    """人工处置：结论与理由进数据（Resolution 行），**不接受"裸改状态"**。"""
+
+    finding = _load_finding(db, ctx.tenant.id, finding_id)
+    try:
+        rationale = RationaleSpec.model_validate(dict(payload.rationale))
+    except Exception as exc:  # noqa: BLE001 - 422 契约：理由必须结构化且不空洞
+        raise HTTPException(status_code=422, detail=f"rationale 非法: {exc}") from exc
+    if not rationale.has_substance:
+        raise HTTPException(status_code=422, detail="rationale.summary 过短且无证据引用")
+    resolver_id = str(getattr(ctx.user, "email_normalized", "") or getattr(ctx.user, "id", ""))
+    try:
+        result = lcs.resolve_finding(
+            db,
+            tenant_id=ctx.tenant.id,
+            finding_id=finding.id,
+            action=payload.action,
+            rationale=rationale,
+            resolver_type="human",
+            resolver_id=resolver_id[:128],
+            actor_user_id=ctx.user.id,
+            patch=dict(payload.patch or {}),
+            validation=dict(payload.validation or {}),
+            reason_code=payload.reason_code,
+        )
+    except lcs.LifecycleEntityNotFound as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Finding 不存在") from exc
+    except lcs.LifecycleValidationError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+    except (lcs.IllegalStateTransition, lcs.ConcurrentStateChange) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+    db.commit()
+    return FindingResolveResponse(
+        finding_id=str(result.finding_id),
+        status=result.status,
+        action=result.action,
+        resolution_id=str(result.resolution_id),
+        reason_code=result.reason_code,
+    )
+
+
+# ============================================================================
+# ⑤ revalidate
+# ============================================================================
+
+
+@router.post(
+    "/api/rule-compilations/{run_id}/revalidate", response_model=RevalidateResponse
+)
+def revalidate_compilation(
+    run_id: uuid.UUID,
+    payload: RevalidateRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> RevalidateResponse:
+    """重跑确定性校验（新 ``attempt``；不新建 run、不重跑 LLM）。"""
+
+    run = _load_run(db, ctx.tenant.id, run_id)
+    try:
+        outcome = pub.revalidate_run(
+            db,
+            tenant_id=ctx.tenant.id,
+            run_id=run.id,
+            force=bool(payload.force),
+            actor_user_id=ctx.user.id,
+        )
+    except (lcs.IllegalStateTransition, lcs.ConcurrentStateChange) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+    except lcs.LifecycleValidationError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+    db.commit()
+    stages = rc.load_run_stages(db, tenant_id=ctx.tenant.id, run_id=run.id)
+    fresh = [row for row in stages if int(row.attempt) == int(outcome.attempt)]
+    return RevalidateResponse(
+        run_id=str(outcome.run_id),
+        attempt=outcome.attempt,
+        stages=[_stage_out(row) for row in fresh],
+        revalidated_at=outcome.revalidated_at.isoformat(),
+        status=outcome.status,
+        checked_candidates=outcome.candidates,
+        errors=outcome.errors,
+        warnings=outcome.warnings,
+        field_validation_status=outcome.field_validation_status,
+        field_validation_carried_from=outcome.field_validation_carried_from,
+        not_rerun=list(outcome.not_rerun),
+        notes=list(outcome.notes),
+    )
+
+
+# ============================================================================
+# ⑥ 发布
+# ============================================================================
+
+
+def _publish_error_detail(error: str, **extra: Any) -> dict[str, Any]:
+    return {"error": error, **extra}
+
+
+@router.post(
+    "/api/rule-compilations/{run_id}/publish",
+    response_model=PublishResponse | ShadowPublishResponse,
+)
+def publish_compilation(
+    run_id: uuid.UUID,
+    payload: PublishRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> Any:
+    """原子发布（一次事务＝一次 commit）。四态开关在此**一次**判定。"""
+
+    run = _load_run(db, ctx.tenant.id, run_id)
+    flags = _flags(db, ctx, rule_set_id=run.rule_set_id)
+    mode = flags.effective(PUBLISH_MODE_KEY)
+    correlation_id = current_correlation_id()
+    if mode == "off":
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail=_publish_error_detail(
+                "publish_v2_mode_off",
+                run_id=str(run.id),
+                rule_set_id=str(run.rule_set_id),
+                flags_snapshot_hash=flags.snapshot_hash,
+            ),
+        )
+    try:
+        outcome = pub.publish_run(
+            db,
+            tenant_id=ctx.tenant.id,
+            rule_set_id=run.rule_set_id,
+            run_id=run.id,
+            mode="shadow" if mode == "shadow" else "on",
+            label=payload.label,
+            actor=str(getattr(ctx.user, "email_normalized", "") or ctx.user.id),
+            actor_user_id=ctx.user.id,
+            gate_scope=payload.gate_scope,
+            correlation_id=correlation_id,
+        )
+    except pub.PublishDisabled as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail=_publish_error_detail("publish_v2_mode_off", run_id=str(run.id)),
+        ) from exc
+    except pub.ShadowArtifactNotPublishable as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_publish_error_detail(
+                "shadow_artifact_not_publishable", run_id=str(run.id), message=str(exc)
+            ),
+        ) from exc
+    except pub.PublishPreflightFailed as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "publish_preflight_failed",
+                "run_id": str(run.id),
+                "rule_set_id": str(run.rule_set_id),
+                **exc.report.as_json(),
+            },
+        ) from exc
+    except pub.ProjectionFailed as exc:
+        db.rollback()
+        logger.exception("兼容投影失败，整个发布已回滚: run=%s", run.id)
+        raise HTTPException(
+            status_code=500,
+            detail=_publish_error_detail("projection_failed", run_id=str(run.id), message=str(exc)),
+        ) from exc
+    except pub.VersionSnapshotMismatch as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "version_snapshot_mismatch",
+                "run_id": str(run.id),
+                **exc.report.as_json(),
+            },
+        ) from exc
+    except lcs.PublishGateBlocked as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "publish_gate_blocked",
+                "run_id": str(run.id),
+                "rule_set_id": str(run.rule_set_id),
+                "gate": exc.details,
+            },
+        ) from exc
+    except lcs.IllegalStateTransition as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_publish_error_detail(exc.code, run_id=str(run.id), message=str(exc)),
+        ) from exc
+    except lcs.ConcurrentStateChange as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_publish_error_detail(exc.code, run_id=str(run.id), message=str(exc)),
+        ) from exc
+    except lcs.LifecycleEntityNotFound as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="编译运行不存在") from exc
+    except lcs.LifecycleValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_publish_error_detail(exc.code, run_id=str(run.id), message=str(exc)),
+        ) from exc
+
+    if isinstance(outcome, pub.ShadowPublishOutcome):
+        # shadow：**不写版本**（零副作用），只回预检结论；指标在事务之外自建会话写。
+        db.rollback()
+        _record_publish_metric(
+            tenant_id=ctx.tenant.id,
+            counts={},
+            reason_code="skipped",
+            correlation_id=correlation_id,
+        )
+        return outcome.as_payload()
+
+    db.commit()
+    _record_publish_metric(
+        tenant_id=ctx.tenant.id,
+        counts={
+            "rules_created": int(outcome.created_rules),
+            "rules_updated": int(outcome.updated_rules),
+            "rules_disabled": int(outcome.disabled_rules),
+        },
+        reason_code=None,
+        correlation_id=correlation_id,
+    )
+    return outcome.as_payload()
+
+
+# ============================================================================
+# ⑦ 版本列表
+# ============================================================================
+
+
+@router.get(
+    "/api/rule-sets/{rule_set_id}/versions", response_model=RuleSetVersionListResponse
+)
+def list_rule_set_versions(
+    rule_set_id: uuid.UUID,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=MAX_VERSIONS_LIMIT),
+    cursor: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> RuleSetVersionListResponse:
+    """版本列表（按 ``version_no`` 倒序；游标 = 上一页最后一个 ``version_no``）。"""
+
+    _load_rule_set(db, ctx.tenant.id, rule_set_id)
+    stmt = select(RuleSetVersion).where(
+        RuleSetVersion.tenant_id == ctx.tenant.id,
+        RuleSetVersion.rule_set_id == rule_set_id,
+    )
+    if status:
+        stmt = stmt.where(RuleSetVersion.status == status)
+    if cursor:
+        try:
+            stmt = stmt.where(RuleSetVersion.version_no < int(cursor))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="cursor 非法") from exc
+    rows = list(
+        db.execute(stmt.order_by(RuleSetVersion.version_no.desc()).limit(limit + 1))
+        .scalars()
+        .all()
+    )
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    total = int(
+        db.execute(
+            select(func.count()).where(
+                RuleSetVersion.tenant_id == ctx.tenant.id,
+                RuleSetVersion.rule_set_id == rule_set_id,
+            )
+        ).scalar_one()
+    )
+    return RuleSetVersionListResponse(
+        items=[_version_out(db, row) for row in rows],
+        next_cursor=str(rows[-1].version_no) if truncated and rows else None,
+        total=total,
+    )
+
+
+# ============================================================================
+# ⑧ 版本详情
+# ============================================================================
+
+
+@router.get("/api/rule-set-versions/{version_id}", response_model=RuleSetVersionOut)
+def get_rule_set_version(
+    version_id: uuid.UUID,
+    include: str | None = Query(default=None, description="items / drift（逗号分隔）"),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> RuleSetVersionOut:
+    """版本详情；``include=items`` 带成员与 AST 摘要，``include=drift`` 带投影漂移报告。"""
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    tokens = {token.strip() for token in (include or "").split(",") if token.strip()}
+    return _version_out(
+        db, version, include_items="items" in tokens, drift="drift" in tokens
+    )
+
+
+# ============================================================================
+# ⑨ 版本 diff
+# ============================================================================
+
+
+@router.get(
+    "/api/rule-set-versions/{base_version_id}/diff/{target_version_id}",
+    response_model=VersionDiffResponse,
+)
+def diff_rule_set_versions(
+    base_version_id: uuid.UUID,
+    target_version_id: uuid.UUID,
+    limit: int = Query(default=MAX_DIFF_LIMIT, ge=1, le=MAX_DIFF_LIMIT),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> VersionDiffResponse:
+    """按**规则身份**比对两个版本（成员 > ``limit`` ⇒ ``truncated=true``，不静默截断）。"""
+
+    try:
+        outcome = pub.diff_versions(
+            db,
+            tenant_id=ctx.tenant.id,
+            base_version_id=base_version_id,
+            target_version_id=target_version_id,
+            limit=limit,
+        )
+    except lcs.LifecycleEntityNotFound as exc:
+        raise HTTPException(status_code=404, detail="规则版本不存在") from exc
+    return VersionDiffResponse.model_validate(outcome.as_payload())

@@ -50,6 +50,7 @@ from .routers import (
     reviews,
     rule_parse_skills,
     rule_sets,
+    rule_versions,
     rules,
     settings as settings_router,
     tenant_audit,
@@ -106,6 +107,7 @@ async def lifespan(app: FastAPI):
         reconcile_stale_review_tasks,
         set_process_start as set_review_process_start,
     )
+    from .services.rule_lifecycle_service import reconcile_stale_publishing_versions
 
     _db = SessionLocal()
     try:
@@ -127,6 +129,15 @@ async def lifespan(app: FastAPI):
         stale_review = reconcile_stale_review_tasks(_db, force_all=True)
         if stale_review:
             logger.warning("启动时回收 %d 个中断的审查任务", stale_review)
+        # Task E2.7：进程退出时卡在 publishing 的版本行永久占用
+        # uq_rule_set_versions_publishing（每规则集只允许一个 publishing），
+        # 会让该规则集之后所有发布都 409 another_publish_in_progress。
+        # 启动时（此时不可能有存活发布）一律回收为 failed 并留审计。
+        stale_publishing = reconcile_stale_publishing_versions(
+            _db, force_all=True, commit=True
+        )
+        if stale_publishing:
+            logger.warning("启动时回收 %d 个中断的发布版本", stale_publishing)
     finally:
         _db.close()
     yield
@@ -266,6 +277,7 @@ app.include_router(rule_parse_skills.router)
 app.include_router(doc_types.router)
 app.include_router(check_intents.router)
 app.include_router(ontology_candidates.router)
+app.include_router(rule_versions.router)
 app.include_router(settings_router.router)
 
 

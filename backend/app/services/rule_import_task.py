@@ -271,6 +271,12 @@ def _run_import_task(
             scenario=effective_scenario,
             import_context=build_import_context(metadata),
             shadow_request=shadow_request,
+            # Task E2.7 / C6：V2 编译链路的生产接线。
+            # 两个入参都来自**任务启动时的开关快照**与本次提取结果：
+            # - flags_snapshot：off 时 service 侧立刻返回（零 LLM、零写入、零读文件）；
+            # - compile_source：E2.2 的来源块层要读原始文件字节与介质坐标。
+            flags_snapshot=task.feature_flags_snapshot,
+            compile_source={"file_path": file_path, "filename": filename},
         )
         result["scenario"] = result.get("scenario") or effective_scenario
         warnings = list(result.get("import_warnings") or [])
