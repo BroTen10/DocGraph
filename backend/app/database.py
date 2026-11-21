@@ -75,6 +75,7 @@ def init_db() -> None:
         identity,       # noqa: F401
         llm_correction,  # noqa: F401
         ocr_task,       # noqa: F401
+        ontology_candidate,  # noqa: F401
         refactor_metric_event,  # noqa: F401
         review_result,  # noqa: F401
         review_task,    # noqa: F401
@@ -120,6 +121,10 @@ def init_db() -> None:
     from .migrations.rule_lifecycle_v2 import apply_rule_lifecycle_v2_migration
 
     apply_rule_lifecycle_v2_migration(engine)
+    # 本体候选（Task E2.6，Q2）：单表幂等 create_all，不动既有注册表任何列
+    from .migrations.ontology_candidates_v1 import apply_ontology_candidates_v1_migration
+
+    apply_ontology_candidates_v1_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）

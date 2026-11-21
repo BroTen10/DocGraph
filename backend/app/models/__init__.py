@@ -6,6 +6,13 @@ from .check_intent import CheckIntent
 from .contract import Contract
 from .document import Document
 from .ocr_task import OcrTask
+from .ontology_candidate import (
+    ONTOLOGY_CANDIDATE_STATUSES,
+    ONTOLOGY_CANDIDATE_TABLE,
+    ONTOLOGY_CANDIDATE_KINDS,
+    ONTOLOGY_SOURCE_KINDS,
+    OntologyCandidate,
+)
 from .review_result import ReviewResult
 from .review_task import ReviewTask
 from .rule import Rule
@@ -55,6 +62,11 @@ __all__ = [
     "FindingResolution",
     "LlmCorrection",
     "OcrTask",
+    "ONTOLOGY_CANDIDATE_KINDS",
+    "ONTOLOGY_CANDIDATE_STATUSES",
+    "ONTOLOGY_CANDIDATE_TABLE",
+    "ONTOLOGY_SOURCE_KINDS",
+    "OntologyCandidate",
     "RULE_LIFECYCLE_MODELS",
     "RULE_LIFECYCLE_TABLES",
     "RefactorMetricEvent",
