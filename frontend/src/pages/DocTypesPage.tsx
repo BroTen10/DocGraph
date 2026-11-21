@@ -30,6 +30,8 @@ interface FieldAliasRow {
 }
 
 // field_aliases: {"别名": "规范字段"} 或 {"别名": {"field": "规范字段", "aggregate": "SUM"}}
+// Task E2.6：本页**只读展示**别名（后端本体解析产出的知识），不再提供裸别名编辑——
+// 人工裁决走「检查项合并 / 本体候选 Resolution」，别名由服务经唯一写入器生成。
 function fieldAliasesToPairs(fa?: Record<string, unknown>): FieldAliasRow[] {
   return Object.entries(fa || {}).map(([alias, v]) => {
     if (v && typeof v === 'object') {
@@ -40,16 +42,36 @@ function fieldAliasesToPairs(fa?: Record<string, unknown>): FieldAliasRow[] {
   })
 }
 
-function fieldAliasesFromPairs(pairs?: FieldAliasRow[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const p of pairs || []) {
-    const alias = p.alias?.trim()
-    const field = p.field?.trim()
-    if (!alias || !field) continue
-    if (p.aggregate) out[alias] = { field, aggregate: p.aggregate }
-    else out[alias] = field
-  }
-  return out
+const ALIAS_READONLY_HINT =
+  '别名由系统自动维护（本体解析产出，含来源与置信度），不再手工编辑；' +
+  '需要纠正时用「检查项合并」或本体候选的 Resolution 提交裁决，服务会生成数据变更。'
+
+function fieldAliasTags(fa?: Record<string, unknown>) {
+  const pairs = fieldAliasesToPairs(fa)
+  return pairs.length > 0 ? (
+    <Space size={4} wrap>
+      {pairs.map((pair, index) => (
+        <Tag color="geekblue" key={index}>
+          {pair.alias} → {pair.field}
+          {pair.aggregate ? ` (${pair.aggregate})` : ''}
+        </Tag>
+      ))}
+    </Space>
+  ) : (
+    <Text type="secondary">-</Text>
+  )
+}
+
+function aliasTags(values?: string[]) {
+  return values && values.length > 0 ? (
+    <Space size={4} wrap>
+      {values.map((value) => (
+        <Tag color="purple" key={value}>{value}</Tag>
+      ))}
+    </Space>
+  ) : (
+    <Text type="secondary">-</Text>
+  )
 }
 
 export default function DocTypesPage() {
@@ -103,11 +125,10 @@ export default function DocTypesPage() {
   }, [loadData])
 
   // ============ CRUD handlers ============
-  const handleCreate = async (values: DocTypeCreate & { field_aliases_list?: FieldAliasRow[] }) => {
+  const handleCreate = async (values: DocTypeCreate) => {
     if (!canManageDocTypes) return
     try {
-      const { field_aliases_list, ...rest } = values
-      await docTypesApi.create({ ...rest, field_aliases: fieldAliasesFromPairs(field_aliases_list) })
+      await docTypesApi.create(values)
       message.success('文档类型已创建')
       setCreateOpen(false)
       form.resetFields()
@@ -117,12 +138,11 @@ export default function DocTypesPage() {
     }
   }
 
-  const handleEdit = async (values: DocTypeUpdate & { field_aliases_list?: FieldAliasRow[] }) => {
+  const handleEdit = async (values: DocTypeUpdate) => {
     if (!canManageDocTypes) return
     if (!editingType) return
     try {
-      const { field_aliases_list, ...rest } = values
-      await docTypesApi.update(editingType.id, { ...rest, field_aliases: fieldAliasesFromPairs(field_aliases_list) })
+      await docTypesApi.update(editingType.id, values)
       message.success('已更新')
       setEditOpen(false)
       setEditingType(null)
@@ -309,17 +329,13 @@ export default function DocTypesPage() {
       },
     },
     {
-      title: '别名',
+      title: '别名（只读）',
       dataIndex: 'aliases',
       key: 'aliases',
-      render: (aliases: string[]) => (
-        aliases?.length > 0
-          ? <Space size={4} wrap>{aliases.map(a => <Tag color="purple" key={a}>{a}</Tag>)}</Space>
-          : <Text type="secondary">-</Text>
-      ),
+      render: (aliases: string[]) => aliasTags(aliases),
     },
     {
-      title: '字段别名',
+      title: '字段别名（只读）',
       dataIndex: 'field_aliases',
       key: 'field_aliases',
       render: (fa?: Record<string, unknown>) => {
@@ -361,8 +377,8 @@ export default function DocTypesPage() {
           <Space size="small">
             <Button size="small" onClick={() => {
               setEditingType(record)
-              const { field_aliases, ...rest } = record
-              editForm.setFieldsValue({ ...rest, field_aliases_list: fieldAliasesToPairs(field_aliases) })
+              const { aliases, field_aliases, ...rest } = record
+              editForm.setFieldsValue(rest)
               setEditOpen(true)
             }}>
               编辑
@@ -528,43 +544,14 @@ export default function DocTypesPage() {
           >
             <TextArea rows={3} placeholder="如：发票备注栏也要逐字扫描，备注中的合同号与项目名称需单独抽取" />
           </Form.Item>
-          <Form.Item name="aliases" label="别名（同义叫法）" extra="规则/文档中出现这些叫法时，会自动归一到本类型">
-            <Select mode="tags" placeholder="如：报关单" tokenSeparators={[',']} />
+          <Form.Item label="别名（只读）" extra={ALIAS_READONLY_HINT}>
+            <div>{aliasTags([])}</div>
           </Form.Item>
-          <Form.Item label="字段别名" extra="规则/OCR 中出现这些字段名时，会自动归一到右侧的规范字段">
-            <Form.List name="field_aliases_list">
-              {(fields, { add, remove }) => (
-                <>
-                  {fields.map(({ key, name }) => (
-                    <Space key={key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                      <Form.Item name={[name, 'alias']} noStyle rules={[{ required: true, message: '请输入别名' }]}>
-                        <Input placeholder="字段别名，如：总价" style={{ width: 210 }} />
-                      </Form.Item>
-                      <span>→</span>
-                      <Form.Item name={[name, 'field']} noStyle rules={[{ required: true, message: '请输入规范字段' }]}>
-                        <Input placeholder="规范字段，如：总金额" style={{ width: 210 }} />
-                      </Form.Item>
-                      <Form.Item name={[name, 'aggregate']} noStyle>
-                        <Select
-                          placeholder="聚合"
-                          allowClear
-                          style={{ width: 110 }}
-                          options={[
-                            { value: 'SUM', label: 'SUM' },
-                            { value: 'ANY', label: 'ANY' },
-                            { value: 'ALL', label: 'ALL' },
-                          ]}
-                        />
-                      </Form.Item>
-                      <Button type="text" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
-                    </Space>
-                  ))}
-                  <Button type="dashed" onClick={() => add()} icon={<PlusOutlined />} block>
-                    添加字段别名
-                  </Button>
-                </>
-              )}
-            </Form.List>
+          <Form.Item
+            label="字段别名（只读）"
+            extra="由系统自动维护（判定时已验证的绑定会沉淀到这里），不再手工编辑。"
+          >
+            <div>{fieldAliasTags(editingType?.field_aliases)}</div>
           </Form.Item>
           <Form.Item name="stamp_required" label="用印要求">
             <Input placeholder="如：双方回签用印" />
@@ -607,43 +594,14 @@ export default function DocTypesPage() {
           >
             <TextArea rows={3} />
           </Form.Item>
-          <Form.Item name="aliases" label="别名（同义叫法）" extra="规则/文档中出现这些叫法时，会自动归一到本类型">
-            <Select mode="tags" tokenSeparators={[',']} />
+          <Form.Item label="别名（只读）" extra={ALIAS_READONLY_HINT}>
+            <div>{aliasTags(editingType?.aliases)}</div>
           </Form.Item>
-          <Form.Item label="字段别名" extra="规则/OCR 中出现这些字段名时，会自动归一到右侧的规范字段">
-            <Form.List name="field_aliases_list">
-              {(fields, { add, remove }) => (
-                <>
-                  {fields.map(({ key, name }) => (
-                    <Space key={key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                      <Form.Item name={[name, 'alias']} noStyle rules={[{ required: true, message: '请输入别名' }]}>
-                        <Input placeholder="字段别名，如：总价" style={{ width: 210 }} />
-                      </Form.Item>
-                      <span>→</span>
-                      <Form.Item name={[name, 'field']} noStyle rules={[{ required: true, message: '请输入规范字段' }]}>
-                        <Input placeholder="规范字段，如：总金额" style={{ width: 210 }} />
-                      </Form.Item>
-                      <Form.Item name={[name, 'aggregate']} noStyle>
-                        <Select
-                          placeholder="聚合"
-                          allowClear
-                          style={{ width: 110 }}
-                          options={[
-                            { value: 'SUM', label: 'SUM' },
-                            { value: 'ANY', label: 'ANY' },
-                            { value: 'ALL', label: 'ALL' },
-                          ]}
-                        />
-                      </Form.Item>
-                      <Button type="text" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
-                    </Space>
-                  ))}
-                  <Button type="dashed" onClick={() => add()} icon={<PlusOutlined />} block>
-                    添加字段别名
-                  </Button>
-                </>
-              )}
-            </Form.List>
+          <Form.Item
+            label="字段别名（只读）"
+            extra="由系统自动维护（判定时已验证的绑定会沉淀到这里），不再手工编辑。"
+          >
+            <div>{fieldAliasTags(editingType?.field_aliases)}</div>
           </Form.Item>
           <Form.Item name="stamp_required" label="用印要求">
             <Input />

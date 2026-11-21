@@ -24,7 +24,10 @@ const SOURCE_LABEL: Record<string, string> = {
  * 检查项（检查意图）过去只是 rule_sets.check_categories 里的一个字符串，
  * 大模型写出什么就记什么，既没有"户口本"也没有确认环节。
  * 本页把检查项升级为与「文档类型」对称的注册表：
- * 待确认 → 确认后才参与规则矩阵分列；可改名（同步改写存量规则）、合并、启停。
+ * 可改名（同步改写存量规则）、合并、启停。
+ *
+ * Task E2.6：别名改为**只读展示**——人不可直接维护全局别名表；
+ * 人工裁决走「合并」（写成 Resolution，由服务生成别名数据变更）。
  */
 export default function CheckIntentsPage() {
   const { hasPermission } = useAuth()
@@ -37,6 +40,8 @@ export default function CheckIntentsPage() {
   // 新建 / 编辑
   const [editOpen, setEditOpen] = useState(false)
   const [editing, setEditing] = useState<CheckIntentItem | null>(null)
+  // Task E2.6：别名只读展示（后端本体解析产出），本页不再提供裸别名编辑
+  const [editingAliases, setEditingAliases] = useState<string[]>([])
   const [form] = Form.useForm()
 
   // 合并
@@ -66,7 +71,8 @@ export default function CheckIntentsPage() {
   const openCreate = () => {
     setEditing(null)
     form.resetFields()
-    form.setFieldsValue({ sort_order: 100, status: 'active', aliases: [] })
+    form.setFieldsValue({ sort_order: 100, status: 'active' })
+    setEditingAliases([]) // 新建时不得残留上一行的只读别名
     setEditOpen(true)
   }
 
@@ -75,10 +81,10 @@ export default function CheckIntentsPage() {
     form.setFieldsValue({
       name: row.name,
       description: row.description || '',
-      aliases: row.aliases || [],
       sort_order: row.sort_order,
       status: row.status,
     })
+    setEditingAliases(row.aliases || [])
     setEditOpen(true)
   }
 
@@ -89,7 +95,6 @@ export default function CheckIntentsPage() {
         await checkIntentsApi.update(editing.id, {
           name: values.name,
           description: values.description || null,
-          aliases: values.aliases || [],
           sort_order: values.sort_order,
           status: values.status,
         })
@@ -102,7 +107,6 @@ export default function CheckIntentsPage() {
         await checkIntentsApi.create({
           name: values.name,
           description: values.description || null,
-          aliases: values.aliases || [],
           sort_order: values.sort_order,
           status: values.status,
         })
@@ -314,11 +318,19 @@ export default function CheckIntentsPage() {
             <Input placeholder="如：金额一致性" />
           </Form.Item>
           <Form.Item
-            name="aliases"
-            label="别名"
-            tooltip="导入时把别名映射到本检查项，避免同一件事出现多个名字"
+            label="别名（只读）"
+            tooltip="别名由系统自动维护（本体解析产出，含来源与置信度），不再手工编辑"
+            extra="需要纠正同名/近义检查项时用「合并」提交裁决：动作写成 Resolution，服务会生成别名数据变更。"
           >
-            <Select mode="tags" placeholder="回车添加，如：金额校验、金额核对" />
+            <div>
+              {editingAliases.length > 0 ? (
+                <Space size={4} wrap>
+                  {editingAliases.map((alias) => <Tag key={alias}>{alias}</Tag>)}
+                </Space>
+              ) : (
+                <Text type="secondary">—</Text>
+              )}
+            </div>
           </Form.Item>
           <Form.Item name="description" label="说明">
             <Input.TextArea rows={2} placeholder="可选：这个检查项查什么" />

@@ -794,8 +794,8 @@ export interface DocTypeCreate {
   name: string
   description?: string
   key_fields?: string[]
-  aliases?: string[]
-  field_aliases?: Record<string, unknown>
+  // Task E2.6：别名是全局知识，入参契约不再接受（后端传了即 422）；
+  // 只读展示见 DocTypeItem.aliases / field_aliases。
   stamp_required?: string | null
   business_meaning?: string
   ocr_extract_instructions?: string | null
@@ -807,8 +807,7 @@ export interface DocTypeUpdate {
   name?: string
   description?: string
   key_fields?: string[]
-  aliases?: string[]
-  field_aliases?: Record<string, unknown>
+  // Task E2.6：别名入参已收口（传了即 422）
   stamp_required?: string | null
   business_meaning?: string
   ocr_extract_instructions?: string | null
@@ -964,7 +963,7 @@ export interface CheckIntentItem {
 export interface CheckIntentCreate {
   name: string
   description?: string | null
-  aliases?: string[]
+  // Task E2.6：别名入参已收口（传了即 422）；只读展示见 CheckIntentItem.aliases
   sort_order?: number
   status?: string
 }
@@ -972,7 +971,6 @@ export interface CheckIntentCreate {
 export interface CheckIntentUpdate {
   name?: string
   description?: string | null
-  aliases?: string[]
   sort_order?: number
   status?: string
 }
