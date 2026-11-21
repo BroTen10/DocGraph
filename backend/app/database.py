@@ -71,6 +71,7 @@ def init_db() -> None:
         identity,       # noqa: F401
         llm_correction,  # noqa: F401
         ocr_task,       # noqa: F401
+        refactor_metric_event,  # noqa: F401
         review_result,  # noqa: F401
         review_task,    # noqa: F401
         rule,           # noqa: F401
@@ -212,6 +213,44 @@ def _run_migrations(engine) -> None:
             ), 1)
         );
         """,
+        # ===== Task E0.1：重构指标与相关 ID =====
+        # 1) 追加型指标事件表：只存计数 / ID / 原因码（无任何正文列）
+        """
+        CREATE TABLE IF NOT EXISTS refactor_metric_events (
+            id UUID PRIMARY KEY,
+            tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+            correlation_id VARCHAR(64),
+            pipeline_version VARCHAR(32) NOT NULL DEFAULT 'legacy-v1',
+            stage VARCHAR(24) NOT NULL,
+            event_type VARCHAR(48) NOT NULL,
+            reason_code VARCHAR(48),
+            counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+            refs JSONB NOT NULL DEFAULT '{}'::jsonb,
+            dedup_key VARCHAR(160),
+            created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now(),
+            CONSTRAINT uq_refactor_metric_events_id_tenant UNIQUE (id, tenant_id)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_refactor_metric_events_tenant_id ON refactor_metric_events (tenant_id);",
+        "CREATE INDEX IF NOT EXISTS ix_refactor_metric_events_correlation_id ON refactor_metric_events (correlation_id);",
+        "CREATE INDEX IF NOT EXISTS ix_refactor_metric_events_stage ON refactor_metric_events (stage);",
+        "CREATE INDEX IF NOT EXISTS ix_refactor_metric_events_event_type ON refactor_metric_events (event_type);",
+        "CREATE INDEX IF NOT EXISTS ix_refactor_metric_events_created_at ON refactor_metric_events (created_at);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_refactor_metric_events_dedup ON refactor_metric_events (tenant_id, dedup_key) WHERE dedup_key IS NOT NULL;",
+        # 2) 任务链路三列：相关 ID、流水线版本、启动时的开关快照
+        #    （均带 server_default：旧写入路径省略新列也能插入）
+        "ALTER TABLE rule_import_runs ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(64);",
+        "ALTER TABLE rule_import_runs ADD COLUMN IF NOT EXISTS pipeline_version VARCHAR(32) NOT NULL DEFAULT 'legacy-v1';",
+        "ALTER TABLE rule_import_runs ADD COLUMN IF NOT EXISTS feature_flags_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;",
+        "ALTER TABLE ocr_tasks ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(64);",
+        "ALTER TABLE ocr_tasks ADD COLUMN IF NOT EXISTS pipeline_version VARCHAR(32) NOT NULL DEFAULT 'legacy-v1';",
+        "ALTER TABLE ocr_tasks ADD COLUMN IF NOT EXISTS feature_flags_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;",
+        "ALTER TABLE review_tasks ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(64);",
+        "ALTER TABLE review_tasks ADD COLUMN IF NOT EXISTS pipeline_version VARCHAR(32) NOT NULL DEFAULT 'legacy-v1';",
+        "ALTER TABLE review_tasks ADD COLUMN IF NOT EXISTS feature_flags_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;",
+        "CREATE INDEX IF NOT EXISTS ix_rule_import_runs_correlation_id ON rule_import_runs (correlation_id);",
+        "CREATE INDEX IF NOT EXISTS ix_ocr_tasks_correlation_id ON ocr_tasks (correlation_id);",
+        "CREATE INDEX IF NOT EXISTS ix_review_tasks_correlation_id ON review_tasks (correlation_id);",
     ]
     with engine.begin() as conn:
         for sql in migrations:

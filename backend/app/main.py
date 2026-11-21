@@ -36,6 +36,7 @@ from .observability import (
     bind_principal,
     bind_request,
     clear_context,
+    normalize_correlation_id,
     normalize_request_id,
 )
 from .routers import (
@@ -60,8 +61,8 @@ logging.basicConfig(
     level=logging.INFO,
     format=(
         "%(asctime)s [%(levelname)s] %(name)s "
-        "[request_id=%(request_id)s user_id=%(user_id)s "
-        "tenant_id=%(tenant_id)s]: %(message)s"
+        "[request_id=%(request_id)s correlation_id=%(correlation_id)s "
+        "user_id=%(user_id)s tenant_id=%(tenant_id)s]: %(message)s"
     ),
 )
 for _handler in logging.getLogger().handlers:
@@ -187,14 +188,23 @@ async def csrf_protection(request: Request, call_next):
 
 @app.middleware("http")
 async def request_correlation(request: Request, call_next):
-    """Attach a safe request ID and record authenticated access denials."""
+    """Attach a safe request ID and correlation ID; record authenticated access denials.
+
+    相关 ID（X-Correlation-ID）可跨服务透传：调用方给了合法值就沿用，
+    否则回落到 request_id；后台任务把该值带进线程，串起导入→图谱→OCR→审查→人工修正。
+    """
     supplied = normalize_request_id(request.headers.get("x-request-id"))
     request_id = supplied or uuid.uuid4().hex
-    bind_request(request_id, client_ip(request))
+    correlation_id = bind_request(
+        request_id,
+        client_ip(request),
+        correlation_id=normalize_correlation_id(request.headers.get("x-correlation-id")),
+    )
     started = time.perf_counter()
     try:
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
+        response.headers["X-Correlation-ID"] = correlation_id
 
         if response.status_code in {403, 404} and request.url.path.startswith("/api/"):
             from .services import audit_service

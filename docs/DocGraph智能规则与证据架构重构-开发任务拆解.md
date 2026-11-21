@@ -1,0 +1,1370 @@
+# DocGraph 智能规则与证据架构重构：开发任务拆解
+
+> **状态**：开发准备版 v1.0（2026-11-21）  
+> **适用对象**：后续开发智能体、代码审查智能体、测试智能体  
+> **前置约束**：必须先阅读 `AGENTS.md` 与 `docs/项目基线-智能优先原则.md`  
+> **工作方式**：按 Epic → Task 顺序执行；每个 Task 都必须测试先行、独立评审、独立提交。禁止把整份计划一次性交给一个智能体直接“大爆炸重写”。
+
+## 0. 目标、非目标与一句话架构
+
+### 0.1 总目标
+
+把 DocGraph 从“规则导入后直接写入 live rules、人工逐条确认、字段模板先行 OCR、手工构图”的松耦合流水线，重构为：
+
+```text
+自然语言规则文档
+→ 多轮 LLM 规则编译（拆分/批判/修复/冲突/可执行性验证）
+→ 候选规则与 Finding
+→ 人工只处理最终无法自动解决的 Finding
+→ 不可变 RuleSetVersion 原子发布
+→ 版本化知识图谱与执行计划
+→ 无损页面证据层
+→ 规则驱动的证据检索/定向多模态重读
+→ LLM 带引用判定 + Python 领域中立验证
+→ 人工修正形成知识候选，经评测后自动复用
+```
+
+### 0.2 必须实现的系统能力
+
+1. 任意自然语言规则文档可以直接导入；新增客户、场景、单据、检查意图不要求人改 Python/YAML/关键词表。
+2. 每条发布规则是可独立判定的最小原子规则，具有主对象、比较对象/要求、条件、例外、证据需求和来源。
+3. 规则歧义、冲突、重复、指代不明、不可执行等问题先由 LLM 自检、自修复和聚类；只有最终无法决定的 Finding 才升级给人。
+4. 人工一次决策可以处理同一语义簇，并沉淀为结构化知识；拒绝也必须沉淀为负知识。
+5. 发布版本不可变，可完整重建图谱和执行计划；审查任务固定使用同一版本的规则、图谱和提示词配置。
+6. OCR 不再以预定义字段清单为信息上限。系统先保存全量可检索基础证据，再按规则动态抽取事实。
+7. 每个判定可回链到原始文件页码、文本 span、表格单元格或 bbox；无证据不得给出确定性结论。
+8. 保留确定性规则引擎，但规则数据由 LLM 产出和维护；Python 只实现领域中立执行与验证原语。
+
+### 0.3 本轮非目标
+
+- 不开发 DSH 插件，不把 Harness 作为生产兜底。
+- 不以降低 Token 为设计目标；允许多轮 LLM 调用换取质量。
+- 不在第一阶段删除所有历史代码；先 shadow-run、双写、对比，再切换和退役。
+- 不要求把全部案件事实永久写入 Neo4j；案件实例子图可按审查任务动态生成和缓存。
+- 不允许借重构新增客户专用、单据专用、规则专用代码分支。
+
+### 0.4 目标架构
+
+```mermaid
+flowchart TD
+    A[SourceArtifact 原始规则材料] --> B[Rule Compiler]
+    B --> B1[Parser]
+    B1 --> B2[Atomic Splitter]
+    B2 --> B3[Independent Critic]
+    B3 --> B4[Ontology Resolver]
+    B4 --> B5[Dedup & Conflict]
+    B5 --> B6[Executability Validator]
+    B6 --> C[CandidateRuleRevision]
+    C --> D{是否仍有 blocking Finding}
+    D -- 否 --> E[RuleSetVersion 原子发布]
+    D -- 是 --> F[Exception Inbox]
+    F --> G[Resolution + Revalidation]
+    G --> D
+    E --> H[Versioned Graph Projection]
+    E --> I[Execution Plan]
+    J[Original Documents] --> K[Page/Evidence/OCR Span]
+    H --> L[Review Context Planner]
+    I --> L
+    K --> L
+    L --> M[Targeted Retrieval / VLM Reread]
+    M --> N[Fact Candidates + Citations]
+    N --> O[LLM Judge]
+    O --> P[Python Verification Gate]
+    P --> Q[Verdict / Escalation]
+    Q --> R[Correction Knowledge Lifecycle]
+    R --> B
+    R --> L
+```
+
+---
+
+## 1. 全局开发约束
+
+### 1.1 LLM-First 红线
+
+每个 Task 的 PR/提交说明必须回答：
+
+- Q1：新增规则/分支是 LLM 产出的数据，还是人手写代码？
+- Q2：新增第 462 条规则、换客户、新单据是否需要改代码/配置？
+- Q3：人工是否只处理 LLM 和验证门最终无法处理的异常？结果是否沉淀？
+- Q4：确定性代码是否仅承担可复现的执行/验证原语？
+- Q5：本次人工知识能否让同类问题下次不再出现？
+- Q6：LLM 的理解、冲突检测、证据规划、语义判定职责是否被保留或增强？
+
+结尾必须写：
+
+```text
+基线自审：通过
+```
+
+或明确写违规理由、退出计划与截止条件。
+
+### 1.2 任务粒度与提交规范
+
+- 一个 Task 应能由一个开发智能体在一个上下文中完成并自测。
+- 原则上一个 Task 修改不超过 8 个生产文件；超过时必须拆成子任务。
+- 数据模型/迁移、服务、API、前端分别提交，避免一个提交同时改动所有层。
+- 每个 Task 的顺序固定：
+  1. 阅读相关实现和测试；
+  2. 写失败测试；
+  3. 实现最小通用能力；
+  4. 运行局部测试；
+  5. 运行受影响回归；
+  6. 写基线自审；
+  7. 交独立审查智能体复核 diff；
+  8. 再提交。
+- 禁止在没有迁移回滚/兼容读取方案时删除列、表、旧接口。
+- 禁止使用 `DB_RESET_ON_STARTUP=true` 完成任何升级。
+
+### 1.3 Feature Flags 与渐进切换
+
+主要能力不使用简单布尔开关，而统一使用四态模式：
+
+```text
+off → shadow → canary → on
+```
+
+- `off`：只运行旧链路；
+- `shadow`：新链路运行并写专用影子数据，但对生产结果、人工队列和知识资产零副作用；
+- `canary`：仅对稳定分配的租户/规则集读取新结果；
+- `on`：新路径为默认，旧路径只保留 Kill Switch，达到退出条件后删除。
+
+建议配置键：
+
+| Key | 用途 |
+| --- | --- |
+| `rules.lifecycle_v2_mode` | 规则候选、Finding 与不可变发布生命周期 |
+| `rules.parser_v2_mode` | 多轮 Rule Compiler V2 |
+| `rules.publish_v2_mode` | 从候选发布 RuleSetVersion |
+| `graph.projection_v2_mode` | 从 RuleSetVersion 构建版本化图谱 |
+| `review.version_pinned_mode` | 审查任务固定使用发布版本 |
+| `evidence.v2_mode` | 页面/span/fact 无损证据层 |
+| `review.evidence_plan_v2_mode` | 规则驱动 ExtractionPlan 与定向重读 |
+| `review.evidence_bundle_v2_mode` | 判定引用不可变 span/fact |
+| `exceptions.inbox_v2_mode` | 统一例外收件箱 |
+| `learning.knowledge_promotion_v2_mode` | 修正知识评测与晋升 |
+
+所有模式必须：
+
+- 默认 `off`，首次部署最多进入 `shadow`；
+- 支持租户 allowlist、规则集 allowlist、稳定 canary 分配和全局 Kill Switch；
+- 有读取失败的安全行为；
+- 后台任务启动时捕获配置版本与完整快照，运行中不得漂移；
+- 写入运行摘要，能够复现当次任务配置；
+- 有关闭后的兼容路径；
+- 不得长期维持两套业务逻辑，每个模式需写明切换与退役条件。
+
+Shadow 硬约束：不得修改 live Rule、`active_version_id`、正式 Neo4j graph、旧 OCR 字段、正式审查结果、字段别名、正式 correction 计数、用户通知或人工队列。Shadow 失败只写影子运行状态和告警，不能影响旧主链路。
+
+### 1.4 全局 Definition of Done
+
+任一 Epic 只有同时满足下列条件才算完成：
+
+- 新增模型具有租户隔离、唯一约束、索引和审计时间字段；
+- 数据迁移幂等，重复执行无副作用；
+- 后台任务失败可恢复，不能留下可执行的半批次数据；
+- 单元测试不依赖真实 LLM；真实模型验收单独标记；
+- API 有权限和跨租户测试；
+- 前端有 loading/empty/error/permission 状态；
+- 可观察指标写入任务 summary 或运行记录；
+- 旧链路回归通过；
+- 文档和配置样例同步更新；
+- 基线自审通过。
+
+---
+
+## 2. 交付路线与依赖
+
+| Epic | 主题 | 前置依赖 | 可并行性 | 退出标准 |
+| --- | --- | --- | --- | --- |
+| E0 | 黄金集、指标、开关与相关 ID | 无 | 可立即开始 | 能量化新旧链路差异 |
+| E1 | 不可变规则生命周期数据底座 | E0 | 与 E4 部分并行 | 候选/发布版本可存储和回放 |
+| E2 | Rule Compiler V2 | E1 | 与 E4 并行 | 自然语言→候选+Finding 可 shadow-run |
+| E3 | 版本化图谱与版本固定审查 | E1、E2 | 后半与 E4 并行 | 规则/图谱/审查同版本 |
+| E4 | 无损证据层 | E0 | 与 E1/E2 并行 | 页面/span/run 可追溯 |
+| E5 | 规则驱动证据规划与统一判定接入 | E2、E3、E4 | 否 | 缺字段能触发检索/重读 |
+| E6 | 例外收件箱与人工决策 UX | E1、E2，部分依赖 E5 | 部分并行 | 人只处理 escalated Finding |
+| E7 | 修正知识生命周期 | E6 | 否 | 修正可聚类、验证、晋升、监测 |
+| E8 | 切流、历史硬编码退役与最终验收 | E3–E7 | 否 | V2 成为主链路，旧逻辑退出 |
+
+推荐同时开启两条基础工作流：
+
+- **规则流**：E0 → E1 → E2 → E3；
+- **证据流**：E0 → E4；
+
+两条流在 E5 汇合。不要先做漂亮的例外收件箱，再补底层 Finding/Version；也不要先删除旧引擎，再证明新链路质量。
+
+---
+
+# Epic E0：质量基线、开关与可观察性
+
+## Task E0.1：冻结补丁并建立重构指标
+
+**目标**：在重构前能回答“新链路是否减少人工、提高覆盖、减少错误”。
+
+**主要文件**：
+
+- Modify: `backend/app/observability.py`
+- Modify: `backend/app/models/rule_import_run.py`
+- Modify: `backend/app/models/review_task.py`
+- Modify: `backend/app/models/ocr_task.py`
+- Create: `backend/app/services/refactor_metrics.py`
+- Create: `tests/test_refactor_metrics.py`
+
+**实现步骤**：
+
+- [ ] 定义导入指标：源条款数、候选数、原子规则数、来源覆盖率、blocking Finding 数、自修复数、升级数、自动接受数。
+- [ ] 定义审查指标：evidence need 总数、找到/不存在/不可辨认/冲突/未处理数、定向重读次数、verified/retried/escalated。
+- [ ] 定义人工指标：每 100 条规则人工触达数、聚类压缩比、同类修正复发数。
+- [ ] 指标只存计数、ID 和原因码，不把完整规则/OCR 正文写日志。
+- [ ] 为现有导入/OCR/审查任务增加 `pipeline_version`、`correlation_id`、`feature_flags_snapshot`。
+- [ ] 增加单测，验证各类事件可聚合且租户隔离。
+
+**验收**：旧功能不变；任一任务可通过 correlation_id 串起导入、图谱、OCR、审查和人工修正。
+
+**回滚**：新增字段/表只增不删；关闭指标写入不影响主流程。
+
+## Task E0.2：建立三类黄金集
+
+**目标**：没有黄金集不得切换主链路。
+
+**主要文件**：
+
+- Create: `tests/golden/rules/`
+- Create: `tests/golden/evidence/`
+- Create: `tests/golden/review/`
+- Create: `tests/golden/manifest.yaml`
+- Create: `tests/test_golden_manifest.py`
+- Modify: `tests/README.md`
+
+**数据集至少包含**：
+
+- 贸易单证 4 条真实勾稽规则；
+- 费用报销条件签字、审批层级、时限规则；
+- 一个此前未内置的新业务场景；
+- 歧义、冲突、重复、跨段引用、OR/AND/至少 N 项；
+- 增值税发票备注栏“共计美元”；
+- 文本 PDF、扫描 PDF、图片、DOCX、多页表格；
+- 正确、缺材料、低清晰度、互相矛盾证据。
+
+**实现步骤**：
+
+- [ ] manifest 记录样本 hash、来源、许可、预期规则、预期 Finding、预期事实与判定。
+- [ ] 敏感样本脱敏；禁止把客户机密直接提交仓库。
+- [ ] 为规则集定义 source coverage、atomic rule、subject/object、condition/exception 预期。
+- [ ] 为证据定义 page/span/raw/normalized/currency/unit/status 预期。
+- [ ] 为审查定义 pass/fail/unverifiable/escalated 与 citation 预期。
+- [ ] 测试 manifest 完整性、文件 hash、唯一 case id。
+
+**验收**：黄金集可离线跑结构测试；真实 LLM/VLM 用例有显式 `--live` 开关。
+
+## Task E0.3：增加 Feature Flag 与运行快照
+
+**目标**：所有新链路可 shadow-run 和安全关闭。
+
+**主要文件**：
+
+- Modify: `backend/app/services/settings_service.py`
+- Modify: `backend/app/prompt_templates.py`（仅元数据，不加入业务分支）
+- Modify: `frontend/src/pages/settings/RuntimeSettingsTab.tsx`
+- Create: `tests/test_refactor_feature_flags.py`
+
+**实现步骤**：
+
+- [ ] 注册第 1.3 节的所有开关及说明。
+- [ ] 提供统一 `get_pipeline_flags(db, tenant_id)`，一次读取并生成不可变快照。
+- [ ] 后台线程启动前捕获快照，运行中不受设置变化影响。
+- [ ] UI 将实验性开关独立分组并显示风险提示。
+- [ ] 测试默认关闭、租户覆盖、运行中快照不变化。
+
+**退出标准**：E1–E7 的所有新入口都必须受明确开关控制，且开关状态进入运行记录。
+
+---
+
+# Epic E1：不可变规则生命周期数据底座
+
+## Task E1.1：定义生命周期模型与迁移
+
+**目标**：把“原始材料、编译运行、候选、Finding、Resolution、不可变规则修订、发布版本”从 mutable Rule 中拆开。
+
+**新增模型建议**：
+
+1. `RuleSourceArtifact`
+   - `rule_set_id/source_type/file_name/content_hash/storage_ref/extractor_version/metadata`
+2. `RuleCompilationRun`
+   - `source_artifact_id/status/model_snapshot/prompt_snapshot/skill_snapshot/flags_snapshot/stats/error/parent_run_id`
+3. `CandidateRuleRevision`
+   - `run_id/candidate_no/schema_version/canonical_ast/source_refs/fingerprint/status`
+4. `RuleFinding`
+   - `run_id/candidate_id/type/severity/status/fingerprint/evidence/proposals/recommended_action/impact`
+5. `FindingResolution`
+   - `finding_id/action/patch/rationale/applicability/resolver_type/resolver_id/validation_status`
+6. `RuleIdentity`
+   - 稳定业务 ID，不保存可变语义
+7. `RuleRevision`
+   - `rule_identity_id/revision_no/canonical_ast/content_hash/created_from_candidate_id`
+8. `RuleGroupRevision`
+   - `logic=all|any|at_least/threshold/provenance`
+9. `RuleGroupRevisionItem`
+   - 关联原子 RuleRevision
+10. `RuleSetVersion`
+    - `rule_set_id/version_no/parent_version_id/content_hash/status/published_at/published_by/publish_run_id`
+11. `RuleSetVersionItem`
+    - 关联 RuleRevision/RuleGroupRevision、顺序和 enabled 状态
+
+**主要文件**：
+
+- Create: `backend/app/models/rule_lifecycle.py`
+- Modify: `backend/app/models/__init__.py`
+- Create: `backend/app/migrations/rule_lifecycle_v2.py`
+- Modify: `backend/app/database.py`
+- Create: `tests/test_rule_lifecycle_models.py`
+- Create: `tests/test_rule_lifecycle_migration.py`
+
+**关键约束**：
+
+- 所有业务表租户隔离。
+- `RuleRevision` 和已发布 `RuleSetVersion` 不允许 UPDATE/DELETE；修订只能新增。
+- `RuleSetVersion(rule_set_id, version_no)` 唯一。
+- content hash 基于规范化 AST 和有序成员计算。
+- Finding 用稳定 fingerprint 去重和 reopen。
+- 模型输出只保存结构化 rationale/evidence，不保存或要求模型输出隐藏思维链。
+
+**测试先行**：
+
+- [ ] 跨租户不可见。
+- [ ] 已发布版本不能修改。
+- [ ] 相同 AST 得到相同 hash。
+- [ ] 不同顺序但语义声明有序时 hash 行为明确。
+- [ ] 同 Finding 再检出执行 reopen 而非重复新增。
+- [ ] 迁移重复执行幂等。
+
+**验收**：仅新增模型，不改变现有规则导入和审查行为。
+
+## Task E1.2：实现生命周期仓储与状态机
+
+**目标**：所有状态变化经过服务层，不允许路由直接修改字段。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_lifecycle_service.py`
+- Create: `backend/app/schemas/rule_lifecycle.py`
+- Create: `tests/test_rule_lifecycle_state_machine.py`
+
+**状态机**：
+
+```text
+CompilationRun: pending → parsing → validating → resolving → ready_to_publish
+                                    ↘ failed / cancelled
+Candidate: parsed → validating → self_repairing → accepted | escalated | rejected
+Finding: open → auto_repairing → verified_resolved
+                 ↘ escalated → human_resolved | waived | rejected
+RuleSetVersion: draft → publishing → published | failed → superseded
+```
+
+**实现步骤**：
+
+- [ ] 为每种状态定义允许转换和原因码。
+- [ ] blocking Finding 未关闭或未 waiver 时禁止 run ready_to_publish。
+- [ ] `waived` 必须有理由、适用范围、操作者和影响快照。
+- [ ] 状态变化写审计日志。
+- [ ] 并发状态更新使用版本号或 compare-and-set，避免重复发布。
+- [ ] 提供运行统计重算函数，不信任客户端计数。
+
+**验收**：非法状态转换均失败；异常不能让候选直接进入 published。
+
+## Task E1.3：旧导入 shadow 写入 SourceArtifact/Run/Candidate
+
+**目标**：不改变旧结果，同时积累 V2 数据用于比较。
+
+**主要文件**：
+
+- Modify: `backend/app/services/rule_document_import_service.py`
+- Modify: `backend/app/services/rule_import_service.py`
+- Create: `backend/app/services/rule_shadow_adapter.py`
+- Create: `tests/test_rule_lifecycle_shadow_write.py`
+
+**实现步骤**：
+
+- [ ] 在原始文件提取完成后保存 SourceArtifact hash 和提取元数据。
+- [ ] 在开关开启时创建 CompilationRun。
+- [ ] 将旧 `raw_rules + defects + ontology + provenance` 适配为 Candidate/Finding；不改变 live Rule 写入。
+- [ ] 整批 shadow 写入使用一个事务；失败只标 run failed，不影响旧导入。
+- [ ] 幂等键为 tenant + rule_set + source hash + compiler config hash。
+- [ ] 记录旧 live rule 与 candidate 的映射，供差异比较。
+
+**验收**：开关关闭零行为变化；开启后旧导入结果完全一致，V2 可查询且失败可见。
+
+## Task E1.4：存量规则回填 legacy v0 版本
+
+**目标**：为现有规则集建立兼容基线，而不是把旧数据伪装成高质量 V2。
+
+**主要文件**：
+
+- Create: `backend/app/migrations/backfill_rule_versions_v0.py`
+- Create: `backend/app/services/rule_version_backfill.py`
+- Create: `tests/test_rule_version_backfill.py`
+
+**实现步骤**：
+
+- [ ] 每个规则集将当前 confirmed+enabled 规则生成 `legacy_v0` RuleSetVersion。
+- [ ] 尽可能复制完整 `structure/scope/intents/provenance/scenario/tolerance`。
+- [ ] 无法构成 Canonical AST 的规则标 `legacy_uncompiled=true`，不得伪造主对象和字段。
+- [ ] 保存来源为 `legacy_backfill`，不改变原 Rule。
+- [ ] 重复运行不新增版本。
+
+**回滚**：删除仅限尚未被 ReviewTask 引用的 backfill 版本；禁止删除已引用版本。
+
+---
+
+# Epic E2：Rule Compiler V2
+
+## Task E2.1：定义 Canonical Rule AST v2 与领域中立校验器
+
+**目标**：建立唯一结构契约，替代 check_category 分派。
+
+**主要文件**：
+
+- Create: `backend/app/rule_ir/__init__.py`
+- Create: `backend/app/rule_ir/schema.py`
+- Create: `backend/app/rule_ir/validators.py`
+- Create: `backend/app/rule_ir/canonicalize.py`
+- Create: `tests/rule_ir/test_schema.py`
+- Create: `tests/rule_ir/test_validators.py`
+
+**AST 最低字段**：
+
+```text
+schema_version
+statement
+subject: {object_type, field?, role?}
+obligation: compare | require | prohibit | exist | complete | semantic
+predicate/operator
+object: {object_type?, field?, literal?, role?}
+condition[]
+exceptions[]
+quantifier: one | all | any | at_least
+aggregate
+currency/unit/tolerance
+evidence_requirements[]
+intents[]
+provenance[]
+execution_hint: deterministic | semantic | hybrid
+```
+
+**领域中立验证**：
+
+- [ ] subject 必须存在。
+- [ ] 单个原子规则只能有一个主 obligation。
+- [ ] compare 必须有可比较的两侧，禁止金额与签字等类型不相容比较。
+- [ ] condition/exception 不得丢失原文来源。
+- [ ] any/all/at_least 的组合必须由 RuleGroup 表达，不复制为多条无条件强制规则。
+- [ ] operator 属于通用 registry 或显式 semantic。
+- [ ] tolerance/currency/unit 类型合法。
+- [ ] evidence requirement 可映射到 subject/object/condition。
+- [ ] 所有字段保留 provenance。
+
+**验收**：校验器不包含贸易、报销、客户、单据名称等业务字面量。
+
+## Task E2.2：实现文档级 Clause Map 与来源覆盖门
+
+**目标**：解决 2000 字符独立 chunk 导致的跨段丢失和无法证明完整覆盖。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_clause_mapper.py`
+- Create: `backend/app/schemas/rule_clause.py`
+- Create: `tests/test_rule_clause_mapper.py`
+
+**实现步骤**：
+
+- [ ] 将提取结果统一成 `SourceBlock(id,page/sheet,row,text,parent,order)`。
+- [ ] 第一次 LLM 只做 block 分类：rule_candidate/context/non_rule/definition/example。
+- [ ] 建立 clause → source blocks 多对多映射，允许跨 block 条款。
+- [ ] 每个 source block 必须有最终去向；未覆盖生成 `source_uncovered` Finding。
+- [ ] 定义来源覆盖率，目标发布门为 100%。
+- [ ] PDF 表格与页面文本重复时按位置/文本/hash 形成 duplicate source block，不直接静默丢弃。
+- [ ] 测试跨页、跨 chunk、合并单元格、重复表格、非规则说明。
+
+## Task E2.3：实现 Parser → Atomic Splitter → Critic → Self Repair 编排
+
+**目标**：把一次 LLM 生成升级为可验证多轮编译。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_compiler.py`
+- Create: `backend/app/services/rule_compiler_prompts.py`
+- Create: `backend/app/services/rule_compiler_stages.py`
+- Create: `tests/test_rule_compiler_orchestration.py`
+- Create: `tests/test_rule_compiler_failures.py`
+
+**阶段契约**：
+
+1. Parser：clauses → 初始 AST；
+2. Atomic Splitter：一个独立判定一条，组合关系建 RuleGroup；
+3. Critic：检查语义保真、原子性、主对象、条件、例外、来源；
+4. Deterministic Validator：执行 E2.1 校验；
+5. Self Repair：携带错误码修复，最多配置次数；
+6. 不通过时生成 Finding，不得自动发布。
+
+**实现要求**：
+
+- [ ] 每阶段输入/输出持久化到 CompilationRun stage records，便于复现。
+- [ ] prompt/model/version/temperature/max_tokens 全部快照。
+- [ ] LLM 失败、JSON 异常、输出缺项要区分原因码。
+- [ ] 置信度不采用单次模型自评分；综合 critic agreement、校验通过、来源覆盖、稳定性形成 calibrated score。
+- [ ] 相同请求可幂等重试。
+- [ ] 不保存隐藏思维链；只保存结构化缺陷、证据引用和简短 rationale。
+
+**测试**：LLM stub 覆盖首次通过、自修复成功、重试耗尽、部分 clause 失败、组合规则。
+
+## Task E2.4：执行 Skill validations 并把人工 Skill 降级为兼容输入
+
+**目标**：修复 validations 编译但不执行，同时停止把人工 Skill 当新场景主要扩展手段。
+
+**主要文件**：
+
+- Modify: `backend/app/services/rule_parse_engine.py`
+- Create: `backend/app/services/rule_validation_engine.py`
+- Modify: `backend/app/services/rule_compiler.py`
+- Create: `tests/test_rule_validation_engine.py`
+
+**实现步骤**：
+
+- [ ] 将现有 validations 转成安全的声明式验证，不执行任意代码/表达式。
+- [ ] validation 失败生成 Finding，而不是只改 confidence。
+- [ ] 通用验证迁入领域中立 validator；场景包只作为迁移期上下文。
+- [ ] 记录哪些候选依赖人工 Skill/mapping/default，形成 legacy dependency 指标。
+- [ ] 禁止新增人工 `field_mappings/term_normalization/regex`；新知识必须走 ontology/correction 数据。
+
+**退出条件**：存量 Skill 兼容，但新场景黄金集不依赖新增 YAML 或人工 Skill。
+
+## Task E2.5：实现语义去重与冲突候选检索
+
+**目标**：替代字符 Jaccard 和仅按 doc_type 分组的漏检方式。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_semantic_index.py`
+- Create: `backend/app/services/rule_dedup_v2.py`
+- Modify: `backend/app/services/rule_conflict_detector.py`
+- Create: `tests/test_rule_semantic_dedup.py`
+- Create: `tests/test_rule_conflict_v2.py`
+
+**实现步骤**：
+
+- [ ] 先按 AST subject/predicate/object/condition/exception 建结构索引。
+- [ ] 再用语义向量/LLM 找候选，不做全量两两比较。
+- [ ] LLM 只裁决候选对：duplicate/overlap/conflict/distinct。
+- [ ] 跨 scope 但可能同时适用的规则必须能成为候选。
+- [ ] 未限定 scope 规则与具体对象规则必须有检查路径。
+- [ ] 超限不能静默截断；必须分页/分层检测并在 incomplete 时阻止发布。
+- [ ] 重复规则不立即物理合并；生成 proposal 和影响分析。
+
+**验收**：黄金集中同句式异字段不误合并；跨分组冲突可检出；检测失败不会清旧 Finding。
+
+## Task E2.6：实现本体自动解析、负知识与 provisional 状态
+
+**目标**：新文档类型/检查意图/字段不再一律逐条 pending_review。
+
+**主要文件**：
+
+- Create: `backend/app/models/ontology_candidate.py`
+- Create: `backend/app/services/ontology_resolver.py`
+- Modify: `backend/app/services/check_intent_service.py`
+- Modify: `backend/app/services/doc_normalizer.py`
+- Create: `tests/test_ontology_resolver.py`
+
+**状态**：
+
+```text
+observed → matched_existing(auto alias)
+observed → provisional_active → active
+observed → escalated_collision → merged | new | rejected_tombstone
+```
+
+**实现步骤**：
+
+- [ ] 候选召回结合名称、描述、来源上下文、字段邻域和历史负知识。
+- [ ] 唯一高置信且无冲突时自动匹配并沉淀 alias。
+- [ ] 新概念可 provisional_active，不阻塞规则编译；高风险执行前仍需验证门。
+- [ ] 多候选接近或覆盖冲突时生成 Finding。
+- [ ] reject 保留 tombstone、来源和理由，防止同类再次升级。
+- [ ] 人工不可直接维护全局别名表；人工选择写成 Resolution，由服务生成数据变更。
+
+## Task E2.7：实现原子发布服务与版本 API
+
+**目标**：完整候选批次一次性发布，禁止逐条 commit live rules。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_publish_service.py`
+- Create: `backend/app/routers/rule_versions.py`
+- Modify: `backend/app/main.py`
+- Create: `tests/test_rule_publish.py`
+- Create: `tests/tenant/test_rule_version_isolation.py`
+
+**API 建议**：
+
+- `POST /api/rule-sets/{id}/compilations`
+- `GET /api/rule-compilations/{run_id}`
+- `GET /api/rule-compilations/{run_id}/findings`
+- `POST /api/rule-findings/{finding_id}/resolve`
+- `POST /api/rule-compilations/{run_id}/revalidate`
+- `POST /api/rule-compilations/{run_id}/publish`
+- `GET /api/rule-sets/{id}/versions`
+- `GET /api/rule-set-versions/{version_id}`
+- `GET /api/rule-set-versions/{a}/diff/{b}`
+
+**发布不变量**：
+
+- source coverage 100%；
+- 无 open blocking Finding；
+- 每条规则通过 AST 校验；
+- 每个 ontology ref 已解决或安全 provisional；
+- 每条规则有 execution route：deterministic/semantic/hybrid；
+- 发布事务创建 RuleRevision、RuleSetVersion、items、完整快照与 hash；
+- 任一失败整体回滚；
+- 发布后兼容投影到现有 Rule 表，但投影不可反向成为事实源。
+
+---
+
+# Epic E3：版本化图谱与版本固定审查
+
+## Task E3.1：实现数据驱动 Rule Compiler → Graph/Execution Plan
+
+**目标**：删除新路径对 check_category 的业务分派。
+
+**主要文件**：
+
+- Create: `backend/app/services/rule_execution_compiler.py`
+- Create: `backend/app/services/rule_graph_projector.py`
+- Create: `backend/app/models/execution_plan.py`
+- Create: `tests/test_rule_execution_compiler.py`
+
+**通用执行原语**：
+
+- compare、exists、absent、complete、require、prohibit；
+- lt/le/gt/ge/eq/ne/contains/in；
+- sum/count/min/max/first/any/all；
+- date_diff、currency/unit normalization；
+- condition、exception、quantifier、tolerance；
+- semantic/hybrid 作为显式计划，不伪造成 COMPARE_TO。
+
+**要求**：
+
+- [ ] AST 到计划是纯函数、可重放、无 LLM。
+- [ ] 未支持的结构输出 `semantic` 或 `non_executable` Finding，不添加业务专用 Python 分支。
+- [ ] 图谱关系可用通用 `HAS_SUBJECT/HAS_OBJECT/HAS_CONDITION/HAS_EXCEPTION/REQUIRES_EVIDENCE/COMPILES_TO`，执行原语作为数据属性。
+- [ ] 保留现有图谱关系兼容投影，直到 E8 退役。
+
+## Task E3.2：版本化图谱投影与可重建性
+
+**目标**：图谱由 RuleSetVersion 唯一确定，禁止构图时决定规则状态。
+
+**主要文件**：
+
+- Modify: `backend/app/neo4j_client.py`
+- Create: `backend/app/services/versioned_graph_service.py`
+- Create: `tests/test_versioned_graph_projection.py`
+
+**实现步骤**：
+
+- [ ] graph_id 包含或关联 rule_set_version_id 和 content hash。
+- [ ] 同一版本重复构建幂等，节点/边/hash 一致。
+- [ ] 不再在构建新图后删除历史图。
+- [ ] 构建失败保留上一 active graph，并将新 projection 标 failed。
+- [ ] 图谱节点/边保存 rule_revision_id、version_id、schema_version。
+- [ ] 图谱编辑入口对 V2 图只读；修改必须回到 Finding/Resolution/新版本。
+
+**验收**：从数据库完整版本可重建相同图；历史版本仍可查询。
+
+## Task E3.3：ReviewTask 固定 RuleSetVersion
+
+**目标**：消除“旧图 + 当前 enabled rules”的版本撕裂。
+
+**主要文件**：
+
+- Modify: `backend/app/models/review_task.py`
+- Modify: `backend/app/services/review_service.py`
+- Modify: `backend/app/routers/reviews.py`
+- Create: `tests/test_review_version_pinning.py`
+
+**实现步骤**：
+
+- [ ] 新增 `rule_set_version_id`、`graph_projection_id`、`pipeline_snapshot`。
+- [ ] 启动审查时解析 active published version 并固定；运行中规则发布不影响任务。
+- [ ] 规则、图谱、review intents、prompt/flags 全部从任务快照读取。
+- [ ] 历史任务可重放；找不到版本/图谱时明确失败或从版本重建，不能静默使用当前规则。
+- [ ] 兼容旧 task 的 snapshot_id，标 `legacy_version_mode`。
+
+## Task E3.4：双图 shadow 对比与切换
+
+**目标**：证明新图谱没有漏规则再切流。
+
+**主要文件**：
+
+- Create: `backend/app/services/graph_projection_compare.py`
+- Create: `tests/test_graph_projection_compare.py`
+
+**对比指标**：
+
+- 规则覆盖数；
+- subject/object/field/condition/exception 节点覆盖；
+- execution plan 数；
+- 无计划/semantic 数；
+- 同一黄金集判定差异；
+- 旧图空转换与低置信边。
+
+**切换门**：所有黄金集关键规则覆盖 100%，结论差异均有解释且经确认；否则开关不得默认开启。
+
+---
+
+# Epic E4：无损文档证据层
+
+## Task E4.1：定义页面、OCR Run、Span、Table Cell 与 Fact 模型
+
+**目标**：把 `documents.extracted_fields + ocr_text` 从唯一事实源降级为兼容投影。
+
+**新增模型建议**：
+
+1. `DocumentRevision`：content hash、MIME、页数、原文件引用；
+2. `DocumentPage`：page_no、image_ref、width/height/rotation/quality；
+3. `OcrRun`：engine/model/prompt/config/parent_run/status；
+4. `EvidenceSpan`：page、bbox、text、confidence、kind=line|word|cell；
+5. `TableRegion/TableCell`：行列、合并、bbox、原文；
+6. `ExtractionPlan`：rule_set_version、review_task、requirements、status；
+7. `ExtractionNeed`：semantic query、对象/字段、风险、终态；
+8. `FactCandidate`：raw/normalized/type/currency/unit/status/confidence/source_span_ids/run_id；
+9. `CanonicalFact`：被验证选中的事实及转换链。
+
+**主要文件**：
+
+- Create: `backend/app/models/evidence.py`
+- Create: `backend/app/migrations/evidence_v2.py`
+- Modify: `backend/app/models/__init__.py`
+- Create: `tests/test_evidence_models.py`
+- Create: `tests/test_evidence_migration.py`
+
+**Fact 状态**：`present | absent | not_found | illegible | truncated | conflicting | unprocessed`。
+
+**验收**：同一字段多页多值可并存，不再最后一个值无留痕覆盖。
+
+## Task E4.2：实现页级基础证据采集
+
+**目标**：每页都有处理状态和可恢复 checkpoint。
+
+**主要文件**：
+
+- Modify: `backend/app/services/ocr_service.py`
+- Modify: `backend/app/services/ocr_layout_service.py`
+- Modify: `backend/app/services/ocr_task_service.py`
+- Create: `backend/app/services/evidence_ingest_service.py`
+- Create: `tests/test_page_evidence_ingest.py`
+
+**实现步骤**：
+
+- [ ] PDF/DOCX/图片统一生成 DocumentRevision 与页面记录。
+- [ ] 文本 PDF 优先保存原生文本位置；扫描页保存渲染图和本地 OCR span。
+- [ ] 修复 `pages[].lines` 与证据读取结构不一致。
+- [ ] OCR task 按页记录 pending/running/done/failed/partial。
+- [ ] 任一页未处理时文档不得标完整 done。
+- [ ] 中断后只重跑未完成页。
+- [ ] OcrRun 保存模型、prompt key/version/hash、参数和 feature flags。
+
+**回滚**：将 `evidence.v2_mode` 切回 `off` 时继续写旧字段；`shadow` 模式下 V2 写失败不覆盖旧结果，但必须记录 shadow failure。
+
+## Task E4.3：基础 OCR 覆盖与质量门
+
+**目标**：发现“本地 OCR 看到了共计美元，但结构字段/VLM 没返回”的异常。
+
+**主要文件**：
+
+- Create: `backend/app/services/evidence_quality_gate.py`
+- Create: `tests/test_evidence_quality_gate.py`
+
+**质量门**：
+
+- [ ] 页数/渲染完整性。
+- [ ] 空白区域和文本覆盖异常。
+- [ ] 本地 OCR 与 VLM 对关键数字、日期、币种 token 的差异。
+- [ ] 输出截断、未处理区域、低置信区域。
+- [ ] 多页同字段冲突。
+- [ ] 产生通用 anomaly，不手写“备注栏/美元/某单据”分支。
+
+## Task E4.4：存量文档证据回填
+
+**目标**：旧任务可查看，但不伪造不存在的坐标和置信度。
+
+**主要文件**：
+
+- Create: `backend/app/services/evidence_backfill.py`
+- Create: `tests/test_evidence_backfill.py`
+
+**实现步骤**：
+
+- [ ] `ocr_text` 按行生成 legacy span，未知 bbox 为 null。
+- [ ] `extracted_fields` 生成 legacy FactCandidate，source 标 `legacy_projection`。
+- [ ] 不把整体 ocr_confidence 伪造成字段级置信度。
+- [ ] 支持按合同批量回填、断点续跑、幂等。
+
+---
+
+# Epic E5：规则驱动证据规划与判定接入
+
+## Task E5.1：从 RuleSetVersion 编译 ExtractionPlan
+
+**目标**：由规则决定找什么信息，而不是人工字段模板。
+
+**主要文件**：
+
+- Create: `backend/app/services/evidence_planner.py`
+- Create: `backend/app/schemas/evidence_plan.py`
+- Create: `tests/test_evidence_planner.py`
+
+**实现步骤**：
+
+- [ ] 汇总 active RuleRevision 的 evidence_requirements。
+- [ ] 结合本体生成语义查询、候选文档类型、字段概念、币种/单位、聚合口径。
+- [ ] 条件字段也进入计划，不能只找断言字段。
+- [ ] 合并相同 need，但保留引用它的 rule ids。
+- [ ] 为每个 need 定义完成条件和风险等级。
+- [ ] 无法规划的规则生成 `evidence_plan_unresolved` Finding。
+
+## Task E5.2：实现基础证据检索与定向多模态重读
+
+**目标**：先检索已有证据，只有缺失/低置信/冲突时才重读原图。
+
+**主要文件**：
+
+- Create: `backend/app/services/evidence_retriever.py`
+- Create: `backend/app/services/targeted_vision_reader.py`
+- Create: `tests/test_evidence_retriever.py`
+- Create: `tests/test_targeted_vision_reader.py`
+
+**检索层次**：
+
+1. 精确/别名/规范字段；
+2. 原文关键词与表格结构；
+3. 语义召回；
+4. 锚点邻域；
+5. 高分辨率区域 VLM；
+6. 逐页全量语义读取；
+7. 最后才 escalated。
+
+**实现要求**：
+
+- [ ] 重读产生新的 OcrRun/FactCandidate，不覆盖旧证据。
+- [ ] 每次升级记录触发原因和成本。
+- [ ] 对长文分页，不截断到前 4000 字后静默结束。
+- [ ] `USD 1,234.50` 拆成 amount/currency，同时保留 raw。
+- [ ] `not_found` 与 `absent` 必须区分；没有 JSON key 不能等价于票面不存在。
+
+## Task E5.3：Evidence Bundle V2 与不可变 Citation
+
+**目标**：判定引用 fact/span ID，而不是模糊字段名包含匹配。
+
+**主要文件**：
+
+- Modify: `backend/app/services/review_evidence.py`
+- Modify: `backend/app/services/review_judge.py`
+- Create: `tests/test_review_evidence_v2.py`
+
+**V2 citation**：
+
+```json
+{
+  "fact_id": "...",
+  "span_ids": ["..."],
+  "document_revision_id": "...",
+  "page": 2,
+  "bbox": [0.1, 0.2, 0.8, 0.3],
+  "raw": "共计美元 USD 1,234.50",
+  "normalized": {"amount": 1234.50, "currency": "USD"}
+}
+```
+
+**验证门**：
+
+- [ ] fact/span/document revision 必须存在且属于当前案件。
+- [ ] normalized value 可从 raw + conversion chain 重放。
+- [ ] 数值/日期/聚合 checks 用 CanonicalFact 重算。
+- [ ] 不允许字段名包含关系成为最终审计证据；只能用于候选召回。
+- [ ] 旧 bundle 在开关关闭时继续兼容。
+
+## Task E5.4：证据缺口闭环，晚于重读再判 unverifiable
+
+**目标**：把“字段缺失→无法核验”改为“缺口→检索/重读→终态”。
+
+**主要文件**：
+
+- Modify: `backend/app/services/review_intent.py`
+- Modify: `backend/app/services/review_service.py`
+- Create: `backend/app/services/evidence_gap_resolver.py`
+- Create: `tests/test_evidence_gap_resolution.py`
+
+**流程**：
+
+```text
+intent 需要证据
+→ plan need 未完成
+→ retrieve/reread
+→ quality gate
+→ evidence ready / awaiting_evidence / escalated
+→ 才进入 judge
+```
+
+**要求**：
+
+- [ ] 缺材料进入 `awaiting_evidence`，不要求人替模型直接判 pass/fail。
+- [ ] OCR/provider 故障不能产生错误确定性结论。
+- [ ] 已有确定性结论在 LLM 验证失败时仍按现有护栏保留并标复核。
+
+## Task E5.5：“共计美元”专项黄金验收
+
+**目标**：证明新架构解决通用问题，而不是增加专用字段。
+
+**禁止**：为发票备注栏、共计美元、某客户增加专用 Python 分支、关键词表或固定字段。
+
+**测试场景**：
+
+- [ ] 规则要求检查共计美元，但 DocumentType 未预设该字段。
+- [ ] 基础 OCR 包含该文本，旧 extracted_fields 不包含。
+- [ ] planner 生成金额+币种 need。
+- [ ] retriever 或 targeted VLM 找到事实。
+- [ ] citation 指向正确页/span/bbox。
+- [ ] 金额与币种规范化正确。
+- [ ] 最终判断正确。
+- [ ] 修改字段清单不会导致原有关键字段回归。
+
+---
+
+# Epic E6：统一例外收件箱与人工决策 UX
+
+## Task E6.1：统一 Exception Work Item 后端投影
+
+**目标**：前端只面对真正 escalated 的问题，不分别轮询规则、类型、检查项、绑定和审查结果。
+
+**主要文件**：
+
+- Create: `backend/app/services/exception_inbox_service.py`
+- Create: `backend/app/schemas/exception_inbox.py`
+- Create: `backend/app/routers/exceptions.py`
+- Create: `tests/test_exception_inbox.py`
+
+**Work Item 来源**：
+
+- RuleFinding escalated；
+- ontology collision；
+- field binding conflict；
+- evidence conflicting/illegible；
+- review manual_review_required；
+- knowledge promotion failure。
+
+**每项必须包含**：原因码、已尝试次数、来源/证据、候选、置信差、影响范围、推荐动作、是否可批量、风险等级。
+
+**API**：列表、详情、cluster、resolve、bulk resolve、revalidate、audit history。
+
+## Task E6.2：实现规则 Finding 聚类与差异确认页面
+
+**目标**：把“逐条看规则”改为“同类问题一次决策”。
+
+**主要文件**：
+
+- Create: `frontend/src/pages/ExceptionInboxPage.tsx`
+- Create: `frontend/src/components/RuleFindingDiff.tsx`
+- Modify: `frontend/src/api/client.ts`
+- Modify: `frontend/src/App.tsx`
+- Create: `frontend/src/pages/ExceptionInboxPage.test.tsx`
+
+**UI 要求**：
+
+- [ ] 顶部只显示需人决策数，自动处理显示摘要。
+- [ ] 按语义簇显示“37 条同类，只需决策一次”。
+- [ ] 展示原文↔候选 AST 差异、失败验证点，不要求通读全部 JSON。
+- [ ] 动作：采纳自动修复、退回重编译、提供术语解释、编辑原文、风险豁免、拒绝。
+- [ ] bulk action 仅允许同 cluster、同推荐动作、同风险等级；可排除个例。
+- [ ] 操作后自动 revalidate；验证失败不能进入 accepted。
+- [ ] 支持撤销尚未发布的 Resolution。
+
+## Task E6.3：本体冲突、拒绝负知识与字段绑定治理
+
+**目标**：合并文档类型/检查意图/字段绑定，但不让人维护别名表。
+
+**主要文件**：
+
+- Modify: `frontend/src/pages/DocTypesPage.tsx`
+- Modify: `frontend/src/pages/CheckIntentsPage.tsx`
+- Create: `frontend/src/components/OntologyResolutionCard.tsx`
+- Modify: `backend/app/services/field_binding_service.py`
+- Create: `tests/test_ontology_resolution_feedback.py`
+
+**动作**：
+
+- 合并为推荐概念；
+- 作为新概念 provisional；
+- 拒绝并保留 tombstone；
+- 请求补样例；
+- 冲突字段绑定选择适用范围/例外。
+
+人工动作写 Resolution，服务生成 alias/binding 数据；UI 不提供裸别名表编辑作为主流程。
+
+## Task E6.4：拆开规则内容、执行态、缺陷和 waiver
+
+**目标**：删除“确认即全部缺陷 resolved”的风险语义。
+
+**主要文件**：
+
+- Modify: `backend/app/services/rule_service.py`
+- Modify: `backend/app/services/rule_defects.py`
+- Modify: `frontend/src/pages/RulesPage.tsx`
+- Create: `tests/test_rule_confirmation_axes.py`
+
+**规则**：
+
+- 接受内容：候选语义正确；
+- 启用执行：必须属于 published version；
+- 缺陷关闭：必须 verified_resolved；
+- waiver：必须有理由、范围、操作者、有效期/退出条件；
+- blocking Finding 不得由普通确认关闭。
+
+**兼容**：旧接口先标 deprecated；开关关闭保持旧行为，V2 页面不再调用旧批量确认。
+
+## Task E6.5：产品化 review escalation 与 awaiting_evidence
+
+**目标**：只向人显示真正需要决策的审查项。
+
+**主要文件**：
+
+- Modify: `frontend/src/pages/ResultsPage.tsx`
+- Modify: `backend/app/services/review_service.py`
+- Create: `frontend/src/components/ReviewEscalationCard.tsx`
+- Create: `tests/test_review_escalation_projection.py`
+
+**UI 分类**：
+
+- `awaiting_evidence`：补材料/重跑；
+- `evidence_conflict`：选择/解释证据；
+- `judge_verification_failed`：查看验证失败和模型原输出；
+- `human_override_required`：改判并填写适用范围；
+- 普通 verified 结果不进入人工队列。
+
+业务问题状态 `open/acknowledged/fixed/verified_closed` 与判定 verdict 分轴展示。
+
+---
+
+# Epic E7：修正知识生命周期
+
+## Task E7.1：升级 Correction Event 数据模型
+
+**目标**：解决 before/after 方向相同但业务原因不同被粗粒度合并的问题。
+
+**主要文件**：
+
+- Create: `backend/app/models/correction_knowledge.py`
+- Create: `backend/app/migrations/correction_knowledge_v2.py`
+- Modify: `backend/app/services/correction_ledger.py`
+- Create: `tests/test_correction_knowledge_models.py`
+
+**字段建议**：
+
+- source event、rule_set_version、rule revision、doc type、subject/predicate/object；
+- before/after；
+- context/evidence refs；
+- applicability：本条/同规则/同类型/同语义簇/租户；
+- exceptions/counterexamples；
+- human rationale；
+- semantic fingerprint；
+- status：captured/clustered/candidate/validated/active/monitored/effective/ineffective/retired。
+
+**要求**：旧 LlmCorrection 保留兼容读取，不直接迁移成 active knowledge。
+
+## Task E7.2：LLM 聚类与知识候选生成
+
+**目标**：人工只作业务决定，LLM 把决定泛化为可复用知识候选。
+
+**主要文件**：
+
+- Create: `backend/app/services/correction_clusterer.py`
+- Create: `backend/app/services/knowledge_candidate_service.py`
+- Create: `tests/test_correction_clustering.py`
+
+**流程**：
+
+- [ ] 先按结构 fingerprint/适用范围候选聚类。
+- [ ] LLM 判断同类/不同类，生成 applicability、例外、反例和建议知识类型。
+- [ ] 知识类型：ontology alias、field binding、parser instruction data、evidence query pattern、rule correction example、judge precedent。
+- [ ] 不允许 LLM 自动生成 Python 代码分支。
+- [ ] 人工原决策不被覆盖；泛化失败保留原 event。
+
+## Task E7.3：黄金集验证与知识晋升
+
+**目标**：修正知识先评测，再生效；避免错误修正污染全租户。
+
+**主要文件**：
+
+- Create: `backend/app/services/knowledge_evaluator.py`
+- Create: `backend/app/services/knowledge_promotion.py`
+- Create: `tests/test_knowledge_promotion.py`
+
+**晋升门**：
+
+- 相关历史样本变好；
+- 既有关键样本不退化；
+- 无 alias/binding 冲突；
+- 适用范围明确；
+- 高风险知识需人工批准；
+- 发布版本可回滚。
+
+**监测**：同类修正再次发生时增加 recurrence，不是简单 hit_count；触发“知识 ineffective”告警。
+
+## Task E7.4：关闭重复的人工作业入口
+
+**目标**：一个修正只需做一次。
+
+**主要文件**：
+
+- Modify: `frontend/src/pages/RulesPage.tsx`
+- Modify: `frontend/src/pages/SkillTab.tsx`
+- Modify: `frontend/src/pages/DocTypesPage.tsx`
+- Modify: `frontend/src/pages/ResultsPage.tsx`
+
+**实现步骤**：
+
+- [ ] 规则保存后不再二次询问“是否写入 Skill”；自动 captured。
+- [ ] Skill 管理降级为兼容/只读或高级诊断入口。
+- [ ] 别名、OCR 增强点、检查项编辑不再作为新场景必经流程。
+- [ ] 所有修正显示知识生命周期和生效范围。
+
+---
+
+# Epic E8：切流、历史硬编码退役与最终验收
+
+## Task E8.1：增加 legacy 分支命中观测与退出清单
+
+**目标**：知道哪些历史分支仍在使用，不能凭感觉删除。
+
+**主要文件**：
+
+- Modify: `backend/app/services/graph_review_service.py`
+- Modify: `backend/app/services/review_service.py`
+- Modify: `backend/app/services/file_classifier.py`
+- Modify: `backend/app/services/doc_normalizer.py`
+- Modify: `backend/app/services/seed_rules.py`
+- Create: `tests/test_legacy_branch_metrics.py`
+
+**要求**：只加通用计数和原因码，不新增业务分支。记录：旧 fallback、关键词分类、constants alias、seed rule、check_category dispatch 命中。
+
+## Task E8.2：将分类、别名和历史规则迁到 LLM 维护的数据
+
+**目标**：历史规则从代码搬进数据，并有 LLM 维护通道。
+
+**实现顺序**：
+
+1. 文件分类：基础 OCR/文件内容 → LLM 类型候选 → ontology resolver；文件名只作弱证据。
+2. 别名：迁移为 ontology alias/binding，并记录来源 `legacy_seed`。
+3. seed rules：迁移成系统内置 RuleSourceArtifact + published RuleSetVersion，不再从 Python 定义。
+4. suggestion 模板：LLM 失败只给领域中立提示，不保留贸易专用建议分支。
+5. check_category dispatch：新发布版本完全不使用；旧版本只读兼容。
+
+每迁移一个文件，必须新增黄金集覆盖并证明新路径通过后再删旧字面量。
+
+## Task E8.3：主链路切换与回滚演练
+
+**切换前硬门**：
+
+- [ ] 新场景不新增 Python/YAML/关键词/人工别名。
+- [ ] 规则来源覆盖 100%。
+- [ ] 所有黄金集 atomicity/subject/condition/exception 正确。
+- [ ] 发布版本可重建同 hash 图谱。
+- [ ] ReviewTask 规则与图谱版本一致率 100%。
+- [ ] 非空 CanonicalFact 的 citation 可解析率 100%。
+- [ ] “共计美元”无预设字段通过。
+- [ ] 黄金集错误 pass 数为 0。
+- [ ] 同类人工修正复发率相对基线显著下降。
+- [ ] shadow failure、projection diff、manual escalation 原因均可查看。
+
+**切换步骤**：
+
+1. 单租户白名单开启 publish/evidence/review V2；
+2. 双跑但只展示旧结论；
+3. 对比无阻断差异后展示 V2、旧结果留审计；
+4. V2 成为主结果，旧链路只 shadow；
+5. 观察一个完整发布周期；
+6. 关闭旧写入；
+7. 再观察一个周期后删除旧业务分支。
+
+**回滚**：关闭 V2 入口，恢复最近 published legacy-compatible version；不删除 V2 数据，不回滚数据库 schema。
+
+## Task E8.4：删除旧事实源与兼容代码
+
+只有满足以下条件才执行：
+
+- 旧分支连续两个发布周期零业务命中；
+- 无历史任务需要其可执行代码，或历史任务已有封存运行镜像/可重放替代；
+- 所有 API 客户端切换完成；
+- 数据导出和审计需求已确认。
+
+删除对象包括：
+
+- 导入直接写 mutable live rules；
+- 普通确认批量关闭缺陷；
+- 构图时自动确认/清旧图；
+- 旧四类 review fallback；
+- 人工维护关键词/别名/场景分支的主入口；
+- 图谱直接编辑作为规则维护方式。
+
+## Task E8.5：最终端到端验收与文档
+
+**测试命令基线**：
+
+```bash
+backend/.venv/bin/python -m pytest tests -q
+npm --prefix frontend test -- --run
+npm --prefix frontend run build
+```
+
+涉及真实服务时单独运行：
+
+```bash
+backend/.venv/bin/python tests/rule_loop_live.py
+backend/.venv/bin/python tests/expense_golden.py --live
+backend/.venv/bin/python tests/run_graph_rule_tests.py
+```
+
+**最终交付文档**：
+
+- 架构和数据字典；
+- Rule AST schema；
+- 生命周期状态机；
+- Feature Flag 与退役记录；
+- 迁移、回滚和灾难恢复；
+- 黄金集维护规范；
+- 例外收件箱操作说明；
+- 版本重放与审计说明；
+- LLM-First 基线趋势报告。
+
+---
+
+## 3. 每个开发 Task 的标准验收模板
+
+后续开发智能体完成任一 Task 时，必须按以下格式报告：
+
+```markdown
+## Task Ex.y 完成报告
+
+### 实现
+- 改了什么
+- 为什么是通用解
+- 哪些旧行为保持兼容
+
+### 数据与接口
+- 新增/修改模型
+- 迁移是否幂等
+- API/事件契约
+- Feature Flag
+
+### 测试
+- 新增失败测试
+- 局部测试命令与结果
+- 回归测试命令与结果
+- 未运行项及原因
+
+### 观察与回滚
+- 新指标
+- 回滚方式
+- 旧路径退役条件
+
+### 风险
+- 已知限制
+- 后续依赖
+
+基线自审：通过
+```
+
+代码审查智能体必须额外检查：
+
+- 是否新增了客户/单据/规则专用字面量；
+- 是否把人工确认当正常流程；
+- 是否把无 key 错当不存在；
+- 是否在新图成功前删除旧图；
+- 是否混用当前规则和旧版本图谱；
+- 是否把模型自评分当唯一质量门；
+- 是否没有 provenance/citation；
+- 是否绕过租户过滤；
+- 是否迁移不可重复或不能回滚；
+- 是否为了省 Token 减少必要的 LLM 语义判断。
+
+---
+
+## 4. 建议的智能体执行方式
+
+不建议把本文一次性喂给一个“超级开发智能体”连续改完整个仓库。推荐采用比传统 superpowers 单计划更稳妥的四角色循环：
+
+1. **Planner**：只领取一个 Task，读取实际代码后补充该 Task 的精确文件和测试计划；不改代码。
+2. **Implementer**：按测试先行实施；只完成该 Task，不顺手扩范围。
+3. **Reviewer**：独立检查 diff、基线、迁移、并发、租户隔离、回滚和测试遗漏。
+4. **Verifier**：在干净环境运行局部测试、相关回归和必要的黄金集，确认可观察指标。
+
+推荐执行单位：
+
+```text
+一个 Task
+→ Planner 子计划
+→ Implementer
+→ Reviewer 修正
+→ Verifier
+→ 独立 commit
+→ 更新本文 checkbox/完成记录
+```
+
+并行规则：
+
+- 可并行：E1 规则数据底座与 E4 证据数据底座；后端模型设计完成后，测试夹具和只读 UI 可并行。
+- 不可并行：同一迁移文件、`models/__init__.py`、`database.py`、`review_service.py`、`RulesPage.tsx` 的并发修改。
+- E5 不得早于 E2/E3/E4 的最低可用版本。
+- E8 删除任务必须最后执行，且需要项目所有者明确确认切换指标。
+
+---
+
+## 5. 总体成功指标
+
+### 规则智能化
+
+- 新场景接入时人工新增 Python/YAML/关键词/别名数量：0。
+- 来源 block 最终归类覆盖率：100%。
+- 发布原子规则可执行或显式 semantic 的比例：100%。
+- open blocking Finding 发布数：0。
+- 语义重复误合并、跨 scope 冲突漏检：黄金集 0。
+
+### 证据与审查质量
+
+- 页面处理完整率：100%。
+- 每个 evidence need 终态覆盖率：100%。
+- 非空事实具备 document revision + page + span/bbox + run id：100%。
+- 判定 citation 解析成功率：100%。
+- 黄金集错误 pass：0。
+- provider 故障时错误确定性结论：0。
+- “共计美元”无需预设字段即可正确判定。
+
+### 人工负担与学习闭环
+
+- 每 100 条规则/本体/判定的人工触达数持续下降。
+- 同语义簇批量决策覆盖率持续上升。
+- `escalated` 中真正改变系统推荐的比例可观测。
+- 同类修正第二次出现率持续下降。
+- reject/merge/override/waiver/correction 进入知识生命周期比例：100%。
+- 人手写业务规则和字面量只减不增。
+
+---
+
+## 6. 基线自审
+
+- Q1：规则、别名、本体、抽取计划和修正知识由 LLM 产出并数据化；Python 只实现领域中立原语。
+- Q2：新增第 462 条规则、新客户、新单据、新场景不要求改代码或人工配置。
+- Q3：人工仅处理多轮自修复与验证后仍无法决定的 Finding；所有决定沉淀。
+- Q4：确定性引擎保留并加强验证，不通过削减 LLM 换速度。
+- Q5：reject、merge、override、waiver 和 correction 都进入版本化知识闭环。
+- Q6：LLM 职责扩大到条款识别、原子拆分、本体归一、冲突检测、证据规划、语义判定和知识演进。
+
+**基线自审：通过**
