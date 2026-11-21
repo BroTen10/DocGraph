@@ -63,7 +63,14 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse fixture 由 p
 )
 
 _TRIGGER_NAMES = {trigger for _, trigger, _, _ in TRIGGER_SPECS}
-_DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(reversed(RULE_LIFECYCLE_TABLES))
+#: E3.1：``rule_execution_plans`` 以 NO ACTION DEFERRED 复合外键引用 ``rule_revisions``
+#: （计划是不可变事实，不允许悬挂引用），drop 顺序必须**先它后 12 张表**；
+#: 触发器断言也把它算进来（``TRIGGER_SPECS`` 9 个）。
+_PLAN_TABLE = "rule_execution_plans"
+_TRIGGER_TABLES = (*RULE_LIFECYCLE_TABLES, _PLAN_TABLE)
+_DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(
+    (_PLAN_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
+)
 
 
 def _structure_snapshot(conn) -> dict[str, list[tuple]]:
@@ -130,7 +137,7 @@ def _trigger_names(conn) -> set[str]:
                 WHERE NOT t.tgisinternal AND c.relname = ANY(:tables)
                 """
             ),
-            {"tables": list(RULE_LIFECYCLE_TABLES)},
+            {"tables": list(_TRIGGER_TABLES)},
         )
     }
 
@@ -230,7 +237,7 @@ def test_init_db_twice_schema_contract(world: World) -> None:
 
 
 def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
-    """S1（纯 create_all）== S2（迁移重建），且只有 S2 带 8 个触发器。"""
+    """S1（纯 create_all）== S2（迁移重建），且只有 S2 带 9 个触发器。"""
 
     tables = [Base.metadata.tables[name] for name in RULE_LIFECYCLE_TABLES]
 
@@ -240,13 +247,17 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
             # --- S2：逆依赖序 drop 这 11 张表后"只跑迁移" ---
             conn.execute(text(_DROP_TABLES_SQL))
             ensure_rule_lifecycle_tables(conn)
+            # 计划表不属那 12 张表（表由 create_all 建），这里补建后才能装它的触发器
+            Base.metadata.create_all(bind=conn, tables=[Base.metadata.tables[_PLAN_TABLE]])
             install_rule_lifecycle_triggers(conn)
             snapshot_s2 = _structure_snapshot(conn)
             triggers_s2 = _trigger_names(conn)
 
             # --- S1：再 drop，纯 create_all（不装触发器） ---
             conn.execute(text(_DROP_TABLES_SQL))
-            Base.metadata.create_all(bind=conn, tables=tables)
+            Base.metadata.create_all(
+                bind=conn, tables=[*tables, Base.metadata.tables[_PLAN_TABLE]]
+            )
             snapshot_s1 = _structure_snapshot(conn)
             triggers_s1 = _trigger_names(conn)
 
@@ -1088,10 +1099,16 @@ def test_partial_unique_and_check_constraints_enforced(world: World) -> None:
 
 
 def test_migration_installs_stage_trigger_and_partial_indexes(world: World) -> None:
-    """TRIGGER_SPECS 7 → 8；阶段表带不可变触发器与两个部分唯一索引。"""
+    """TRIGGER_SPECS 7 → 8 → 9；阶段表与执行计划表共用同一个不可变触发器函数。"""
 
     assert len(RULE_LIFECYCLE_TABLES) == 12
-    assert len(TRIGGER_SPECS) == 8
+    assert len(TRIGGER_SPECS) == 9
+    assert (
+        "rule_execution_plans",
+        "trg_rule_execution_plans_immutable",
+        "rule_lifecycle_immutable_guard",
+        "UPDATE OR DELETE",
+    ) in TRIGGER_SPECS
     assert (
         "rule_compilation_stages",
         "trg_rule_compilation_stages_immutable",

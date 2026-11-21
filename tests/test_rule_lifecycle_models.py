@@ -151,6 +151,9 @@ def test_lifecycle_tables_have_tenant_unique_and_audit_columns(world: World) -> 
         "rule_group_revisions",
         "rule_group_revision_items",
         "rule_compilation_stages",
+        # E3.1（Q2）：执行计划行追加型、无 updated_at（表由 create_all 建，
+        # 因此不在 RULE_LIFECYCLE_TABLES / RULE_LIFECYCLE_MODELS 里）
+        "rule_execution_plans",
     }
 
     for model in RULE_LIFECYCLE_MODELS:

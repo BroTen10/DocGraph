@@ -5,13 +5,14 @@ D1 裁决：**不在 ``_run_migrations()`` 手写 12 张表的 DDL**。表结构
 ``models/rule_lifecycle.py`` 的 ``__table_args__``；本模块只做两件事：
 
 1. ``Base.metadata.create_all(tables=[...12 张...])``（幂等，只建缺失的表）；
-2. 安装 3 个 plpgsql 函数 + **8 个触发器**，作为 ORM 守卫之外的 **DB 层兜底**
+2. 安装 3 个 plpgsql 函数 + **9 个触发器**，作为 ORM 守卫之外的 **DB 层兜底**
    （绕过 ORM 的 raw SQL 也拦得住）。
 
 触发器语义（计划 §4；INSERT 部分见下方"发布两步法"）：
 
 - ``rule_revisions`` / ``rule_group_revisions`` / ``rule_group_revision_items`` /
-  ``rule_compilation_stages``：UPDATE 永不放行；DELETE 仅当①维护上下文 ``app.rule_lifecycle_maintenance = 'on'``
+  ``rule_compilation_stages`` / ``rule_execution_plans``（E3.1）：UPDATE 永不放行；
+  DELETE 仅当①维护上下文 ``app.rule_lifecycle_maintenance = 'on'``
   ②父 ``rule_sets`` 行已不存在（级联清理中）。
 - ``rule_set_versions``：**INSERT 只允许 ``status='draft'``**（其余状态只能由 UPDATE
   到达）；``draft/publishing`` 可改；``published/superseded`` 只允许
@@ -61,7 +62,7 @@ IMMUTABLE_GUARD_FUNCTION = "rule_lifecycle_immutable_guard"
 VERSION_GUARD_FUNCTION = "rule_lifecycle_version_guard"
 VERSION_ITEM_GUARD_FUNCTION = "rule_lifecycle_version_item_guard"
 
-#: 8 个触发器：``(表名, 触发器名, 函数名, 事件)``（安装顺序无关）。
+#: 9 个触发器：``(表名, 触发器名, 函数名, 事件)``（安装顺序无关）。
 TRIGGER_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("rule_revisions", "trg_rule_revisions_immutable", IMMUTABLE_GUARD_FUNCTION, "UPDATE OR DELETE"),
     (
@@ -95,6 +96,16 @@ TRIGGER_SPECS: tuple[tuple[str, str, str, str], ...] = (
     (
         "rule_compilation_stages",
         "trg_rule_compilation_stages_immutable",
+        IMMUTABLE_GUARD_FUNCTION,
+        "UPDATE OR DELETE",
+    ),
+    # E3.1（Q2）：执行计划行复用同一个不可变触发器函数（**不新增函数**，触发器 8 → 9）。
+    # 表由 ``create_all`` 建（模型 ``models/execution_plan``），本迁移只装触发器；
+    # ``apply_rule_lifecycle_v2_migration`` 在 ``init_db`` 里位于 create_all 之后，
+    # 因此建表先于装触发器。
+    (
+        "rule_execution_plans",
+        "trg_rule_execution_plans_immutable",
         IMMUTABLE_GUARD_FUNCTION,
         "UPDATE OR DELETE",
     ),
@@ -325,7 +336,7 @@ def rule_lifecycle_trigger_installed(
 
 
 def install_rule_lifecycle_triggers(conn: Connection) -> None:
-    """幂等安装 3 个函数 + 7 个触发器（``CREATE OR REPLACE`` + ``DROP TRIGGER IF EXISTS``）。"""
+    """幂等安装 3 个函数 + 9 个触发器（``CREATE OR REPLACE`` + ``DROP TRIGGER IF EXISTS``）。"""
 
     for _, sql in TRIGGER_FUNCTION_SQL:
         conn.execute(text(sql))
@@ -369,7 +380,11 @@ def rule_lifecycle_maintenance(conn: Connection) -> Iterator[Connection]:
 
 
 def apply_rule_lifecycle_v2_migration(engine: Engine) -> None:
-    """入口：确保 12 张表存在 + 安装不可变性触发器（可重复执行）。"""
+    """入口：确保 12 张表存在 + 安装不可变性触发器（可重复执行）。
+
+    触发器覆盖的表 = 12 张生命周期表 ∪ ``TRIGGER_SPECS`` 里登记的其它不可变表
+    （E3.1 的 ``rule_execution_plans`` 由 ``create_all`` 建，装触发器时已存在）。
+    """
 
     ensure_rule_lifecycle_tables(engine)
     with engine.begin() as conn:

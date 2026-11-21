@@ -15,10 +15,11 @@
 3. ``rule_set_version_items``：父版本为 ``draft/publishing`` 时可变；父版本行已不存在
    （级联清理）时放行 DELETE。
 
-外加"不保存隐藏思维链"（D8）：12 张表的所有 JSONB 列递归校验键黑名单，命中即
+外加"不保存隐藏思维链"（D8）：受护表（12 张生命周期表 + E3.1 的
+``rule_execution_plans``）的所有 JSONB 列递归校验键黑名单，命中即
 :class:`ChainOfThoughtPayloadError`。
 
-**性能与兼容**：两个 ``before_flush`` 监听器只筛 12 个生命周期模型，其它对象立即 return，
+**性能与兼容**：两个 ``before_flush`` 监听器只筛受护模型集合，其它对象立即 return，
 对既有导入 / 审查链路零影响。维护逃生口是会话级上下文（``rule_lifecycle_maintenance``），
 DB 侧对应 ``SET LOCAL app.rule_lifecycle_maintenance = 'on'``（仅当前事务有效）。
 """
@@ -47,6 +48,7 @@ from .rule_lifecycle import (
     RuleSetVersion,
     RuleSetVersionItem,
 )
+from .execution_plan import RuleExecutionPlan
 from .rule_set import RuleSet
 
 #: 会话级维护逃生口（D13：E1.4 回滚必须显式开启）。
@@ -63,6 +65,7 @@ IMMUTABLE_MODELS: tuple[type, ...] = (
     RuleGroupRevision,
     RuleGroupRevisionItem,
     RuleCompilationStage,  # E2.3：阶段行单次写入即终态（Q1 / R2）
+    RuleExecutionPlan,  # E3.1（Q2）：计划行单次 INSERT 即终态（换语义必须发新修订）
 )
 
 #: 思维链键黑名单（D8）。匹配前先做**通用归一化**：NFKC + 只保留字母数字 + casefold，
@@ -99,6 +102,11 @@ def is_chain_of_thought_key(key: str) -> bool:
     return normalize_key(key) in CHAIN_OF_THOUGHT_KEYS
 
 _LIFECYCLE_MODEL_SET = frozenset(RULE_LIFECYCLE_MODELS)
+
+#: 两个 ``before_flush`` 监听器真正要检查的模型集合 = 12 张生命周期模型 ∪ 不可变模型。
+#: E3.1 的 ``rule_execution_plans`` 不属那 12 张表（表由 create_all 建），但同样要求
+#: "永不 UPDATE / JSONB 无思维链键"，因此按**并集**取，避免第二处手工维护的类清单。
+_GUARDED_MODEL_SET = _LIFECYCLE_MODEL_SET | frozenset(IMMUTABLE_MODELS)
 
 
 class ImmutableLifecycleError(RuntimeError):
@@ -175,14 +183,14 @@ _JSONB_ATTRS: dict[type, tuple[str, ...]] | None = None
 def _jsonb_attr_map() -> dict[type, tuple[str, ...]]:
     global _JSONB_ATTRS
     if _JSONB_ATTRS is None:
-        _JSONB_ATTRS = {model: _jsonb_attr_keys(model) for model in RULE_LIFECYCLE_MODELS}
+        _JSONB_ATTRS = {model: _jsonb_attr_keys(model) for model in _GUARDED_MODEL_SET}
     return _JSONB_ATTRS
 
 
 def _lifecycle_members(
     session: Session, *, include_new: bool, include_dirty: bool
 ):
-    """会话中待处理的 12 张生命周期表对象（其它对象零成本跳过）。
+    """会话中待处理的受护表对象（其它对象零成本跳过）。
 
     产出 ``(obj, is_new)``：新增对象只受"思维链键"约束（INSERT 不在不可变性
     规则表内），不可变性执法只针对 dirty（既行修改）。
@@ -190,11 +198,11 @@ def _lifecycle_members(
 
     if include_new:
         for obj in session.new:
-            if type(obj) in _LIFECYCLE_MODEL_SET:
+            if type(obj) in _GUARDED_MODEL_SET:
                 yield obj, True
     if include_dirty:
         for obj in session.dirty:
-            if type(obj) in _LIFECYCLE_MODEL_SET:
+            if type(obj) in _GUARDED_MODEL_SET:
                 yield obj, False
 
 
@@ -347,7 +355,7 @@ def _check_delete(session: Session, obj: Any) -> None:
 
 
 def immutability_watcher(session: Session, flush_context, instances) -> None:
-    """``before_flush`` 监听器：只筛 12 个生命周期模型。"""
+    """``before_flush`` 监听器：只筛受护模型集合（生命周期 ∪ 不可变）。"""
 
     for obj, _is_new in _lifecycle_members(
         session, include_new=False, include_dirty=True
@@ -357,7 +365,7 @@ def immutability_watcher(session: Session, flush_context, instances) -> None:
             _check_update(session, obj, changes)
 
     for obj in session.deleted:
-        if type(obj) in _LIFECYCLE_MODEL_SET:
+        if type(obj) in _GUARDED_MODEL_SET:
             _check_delete(session, obj)
 
 
@@ -386,7 +394,7 @@ def find_chain_of_thought_key(payload: Any, *, path: str = "$") -> str | None:
 
 
 def jsonb_policy_watcher(session: Session, flush_context, instances) -> None:
-    """``before_flush`` 监听器：12 张表的 JSONB 列递归拒绝思维链键。"""
+    """``before_flush`` 监听器：受护表的 JSONB 列递归拒绝思维链键。"""
 
     payloads = [
         (obj, is_new)

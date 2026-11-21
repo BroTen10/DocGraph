@@ -5,6 +5,14 @@ from .auth_session import AuthSession, AuthToken
 from .check_intent import CheckIntent
 from .contract import Contract
 from .document import Document
+from .execution_plan import (
+    COMPILER_VERSION,
+    EXECUTION_PLAN_INDEXES,
+    EXECUTION_PLAN_INDEX_NAMES,
+    PLAN_SCHEMA_VERSION,
+    PLAN_STATUSES,
+    RuleExecutionPlan,
+)
 from .ocr_task import OcrTask
 from .ontology_candidate import (
     ONTOLOGY_CANDIDATE_STATUSES,
@@ -53,11 +61,14 @@ __all__ = [
     "AuditLog",
     "AuthSession",
     "AuthToken",
+    "COMPILER_VERSION",
     "CandidateRuleRevision",
     "CheckIntent",
     "Contract",
     "Document",
     "DocumentType",
+    "EXECUTION_PLAN_INDEXES",
+    "EXECUTION_PLAN_INDEX_NAMES",
     "FieldBinding",
     "FindingResolution",
     "LlmCorrection",
@@ -67,6 +78,8 @@ __all__ = [
     "ONTOLOGY_CANDIDATE_TABLE",
     "ONTOLOGY_SOURCE_KINDS",
     "OntologyCandidate",
+    "PLAN_SCHEMA_VERSION",
+    "PLAN_STATUSES",
     "RULE_LIFECYCLE_MODELS",
     "RULE_LIFECYCLE_TABLES",
     "RefactorMetricEvent",
@@ -75,6 +88,7 @@ __all__ = [
     "Rule",
     "RuleCompilationRun",
     "RuleCompilationStage",
+    "RuleExecutionPlan",
     "RuleFinding",
     "RuleGroupRevision",
     "RuleGroupRevisionItem",

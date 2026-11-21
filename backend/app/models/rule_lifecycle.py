@@ -224,6 +224,9 @@ APPEND_ONLY_TABLES: tuple[str, ...] = (
     "rule_group_revisions",
     "rule_group_revision_items",
     "rule_compilation_stages",
+    # E3.1（Q2）：执行计划行单次 INSERT 即终态；表由 create_all 建（模型在
+    # ``models/execution_plan``），此处只登记"追加型 / 无 updated_at"这一语义。
+    "rule_execution_plans",
 )
 
 #: 不可 UPDATE 的表（触发器永不放行）。
@@ -232,6 +235,8 @@ IMMUTABLE_TABLES: tuple[str, ...] = (
     "rule_group_revisions",
     "rule_group_revision_items",
     "rule_compilation_stages",
+    # E3.1（Q2）：复用同一个 ``rule_lifecycle_immutable_guard`` 函数（函数数不变）。
+    "rule_execution_plans",
 )
 
 JSONB_DEFAULT_OBJECT = text("'{}'::jsonb")
