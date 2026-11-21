@@ -22,6 +22,16 @@
 旧形状（E1.3/E1.4 投影出来的 legacy 规则）原样保留，canonical 形状落 ``{}`` 并把丢了
 哪些键记进 ``provenance.projection.dropped_tolerance_keys``。**不写"金额→amount_percent"
 这类人手映射表**——那正是基线禁止的硬编码。
+
+**E3.1 增强（§0-F 真实缺口的修复，登记 E8.4 退役）**：``to_legacy_structure`` 的
+``assertion.operator`` 从"canonical 算子原样搬运"改为**查已登记别名表归一**
+（:func:`legacy_operator_of`：数值域 ↔ :data:`~app.services.rule_execution_compiler.
+LEGACY_OPERATOR_ALIASES`，日期域 ↔ ``LEGACY_DATE_OPERATOR_ALIASES``；日期与否由
+``resolve_side_type`` 的值域判定，**不是字段名关键词**）。此前投影产物会让旧图谱引擎
+（``graph_builder_service`` → ``COMPARE_TO`` → ``graph_review_service._dispatch_compare``）
+把每条 V2 compare 规则判成 ``unverifiable / unsupported_operator``：查表替换修掉了这个
+真实缺口；查不到的算子**原样保留**并记进 ``provenance.projection.operator_unnormalized``
+（绝不静默改写、绝不抛）。表退役（E8.4）时本函数随之退场。
 """
 
 from __future__ import annotations
@@ -42,7 +52,13 @@ from ..models.rule_lifecycle import (
     RuleSetVersion,
     RuleSetVersionItem,
 )
+from ..rule_ir.operators import operator_spec, resolve_side_type
 from ..rule_ir.schema import EXECUTION_HINTS
+from .rule_execution_compiler import (
+    LEGACY_DATE_OPERATOR_ALIASES,
+    LEGACY_DATE_VALUE_TYPES,
+    LEGACY_OPERATOR_ALIASES,
+)
 from .rule_lifecycle_service import LifecycleValidationError
 
 __all__ = [
@@ -62,6 +78,7 @@ __all__ = [
     "detect_projection_drift",
     "execution_route_of",
     "is_projected_row",
+    "legacy_operator_of",
     "legacy_tolerance_view",
     "project_version",
     "projection_documents",
@@ -159,6 +176,53 @@ def _doc_type_of(side: Mapping[str, Any]) -> str | None:
     return _text(side.get("object_type") or side.get("doc_type")) or None
 
 
+def legacy_operator_of(ast: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """canonical ``operator`` → ``(写进旧结构的算子, 未归一的 canonical 算子)``。
+
+    **§0-F 真实缺口的修复**（E3.1 登记，E8.4 退役）：canonical 算子（``le`` / ``ge`` / …）
+    与旧引擎 ``_dispatch_compare`` 认识的 9 个中文分支**不是同一套词**；不归一的投影会让
+    旧图谱引擎把每条 V2 compare 规则判成 ``unverifiable / unsupported_operator``。
+
+    实现纪律（**只查表、零业务分支**）：
+
+    - 表就是编译器里**已登记**的 :data:`LEGACY_OPERATOR_ALIASES` /
+      :data:`LEGACY_DATE_OPERATOR_ALIASES`（keys 与 ``doc_normalizer`` 对账，见
+      ``tests/test_rule_execution_compiler.py``）；本模块**不新增别名、不做值域猜测**；
+    - 日期域与数值域**分开**：值域由 :func:`resolve_side_type` 判定（与编译器同一条
+      文档化顺序），任一侧是 ``date`` / ``datetime`` ⇒ 走日期细化表（``le`` ⇒ 时间不晚于），
+      否则走通用表（``le`` ⇒ 不大于）；日期细化表未登记该算子时回落通用表（与编译器同序）；
+    - **查不到 ⇒ 原样返回**（第二个返回值即"未归一"的 canonical 算子），由调用方
+      记进 ``provenance.projection.operator_unnormalized``：绝不静默改写、绝不抛。
+    """
+
+    if not isinstance(ast, Mapping):
+        return None, None
+    operator = _text(ast.get("operator")) or None
+    if operator is None:
+        return None, None
+    spec = operator_spec(operator)
+    currency = _text(ast.get("currency")) or None
+    subject_type = resolve_side_type(
+        ast.get("subject") if isinstance(ast.get("subject"), Mapping) else None,
+        currency=currency,
+        operator=spec,
+    ).value_type
+    object_type = resolve_side_type(
+        ast.get("object") if isinstance(ast.get("object"), Mapping) else None,
+        currency=currency,
+        operator=spec,
+    ).value_type
+    is_date = (
+        subject_type in LEGACY_DATE_VALUE_TYPES or object_type in LEGACY_DATE_VALUE_TYPES
+    )
+    if is_date and operator in LEGACY_DATE_OPERATOR_ALIASES:
+        return LEGACY_DATE_OPERATOR_ALIASES[operator], None
+    alias = LEGACY_OPERATOR_ALIASES.get(operator)
+    if alias is None:
+        return operator, operator
+    return alias, None
+
+
 def execution_route_of(ast: Mapping[str, Any]) -> str | None:
     """``execution_hint`` → 静态路由标签；非法/缺失 ⇒ ``None``（不猜、不回落）。"""
 
@@ -235,6 +299,9 @@ def to_legacy_structure(
     - ``assertion.source/target`` 读 ``doc_type`` / ``field``：``doc_type`` 是
       ``object_type`` 的**已登记 legacy 别名**（E2.1：compiler 模式告警，E8.4 后退场），
       这里做的是 1:1 结构别名，不是业务映射；
+    - ``assertion.operator`` 经 :func:`legacy_operator_of` **查表归一**为旧引擎
+      ``_dispatch_compare`` 认识的拼写（E3.1 增强；查不到原样保留并由调用方记进
+      ``provenance.projection.operator_unnormalized``）；
     - ``assertion.tolerance`` 是旧链路的**标量**口径（取 ``amount_percent``）；
     - ``requirement.items`` 读 ``doc_type`` / ``field`` / ``must``；
     - 任何一侧都凑不出内容时返回 ``None``：旧链路据此走 ``rule_text`` 兼容路径，
@@ -268,7 +335,8 @@ def to_legacy_structure(
             target["field"] = _text(obj.get("field"))
         operator = _text(ast.get("operator"))
         if operator:
-            assertion["operator"] = operator
+            legacy_operator, _unnormalized = legacy_operator_of(ast)
+            assertion["operator"] = legacy_operator or operator
         if source:
             assertion["source"] = source
         if target:
@@ -445,6 +513,9 @@ def build_projection_row(
                 "priority_preserved": existing is not None,
                 "dropped_tolerance_keys": list(tolerance_view.dropped_keys),
                 "canonical_tolerance_unmapped": bool(tolerance_view.canonical_unmapped),
+                # §0-F 修复的可审计面：canonical 算子**没能**查到已登记 legacy 别名时，
+                # 这里原样记下它（``structure.assertion.operator`` 也保持原样）。
+                "operator_unnormalized": legacy_operator_of(ast)[1],
             },
         }
 

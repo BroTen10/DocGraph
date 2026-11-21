@@ -26,6 +26,35 @@ _RESERVED_GRAPH_IDENTITY_PROPERTIES = frozenset(
     {"name", "graph_id", "tenant_id", "source", "target", "type", "id"}
 )
 
+#: 允许写入的图谱关系类型（写入前白名单校验，防注入）。
+#:
+#: - 4 个 legacy 执行层类型：``COMPARE_TO`` / ``REQUIRED`` / ``MUST_STAMP`` / ``MUST_EXIST``
+#:   （旧消费者按类型发查询，**逐字**不能改）；
+#: - 4 个 legacy 本体层类型：``APPLIES_TO`` / ``CHECKS`` / ``INVOLVES`` / ``HAS_FIELD``；
+#: - 7 个通用层类型（E3.1 / C3，Q6b）：``COMPILES_TO`` / ``HAS_SUBJECT`` / ``HAS_OBJECT`` /
+#:   ``HAS_CONDITION`` / ``HAS_EXCEPTION`` / ``REQUIRES_EVIDENCE`` / ``HAS_CHILD``。
+#:
+#: **为什么必须一起扩**（Q6b 的隐藏炸弹）：未知类型会被下面的分支**静默降级成
+#: ``COMPARE_TO``**——通用层的 ``HAS_SUBJECT`` 变字段比对会直接污染旧消费者。
+_ALLOWED_REL_TYPES: tuple[str, ...] = (
+    "COMPARE_TO",
+    "REQUIRED",
+    "MUST_STAMP",
+    "MUST_EXIST",  # P3：存在性/齐备要求（签字、盖章、必备材料）
+    "APPLIES_TO",
+    "CHECKS",
+    "INVOLVES",
+    "HAS_FIELD",
+    # E3.1（Q6b）：计划通用层 7 型（E3.2 的版本化图谱与 E3.4 的对比都用它们）
+    "COMPILES_TO",
+    "HAS_SUBJECT",
+    "HAS_OBJECT",
+    "HAS_CONDITION",
+    "HAS_EXCEPTION",
+    "REQUIRES_EVIDENCE",
+    "HAS_CHILD",
+)
+
 
 class Neo4jClient:
     """Neo4j 连接池管理与查询执行。"""
@@ -173,17 +202,7 @@ class Neo4jClient:
                 check_string_values=False,
             )
         # 写关系（尊重 rel.type，不再硬编码 COMPARE_TO）
-        # 批次 10 Phase D：本体层边（APPLIES_TO/CHECKS/INVOLVES/HAS_FIELD）加入白名单
-        _ALLOWED_REL_TYPES = (
-            "COMPARE_TO",
-            "REQUIRED",
-            "MUST_STAMP",
-            "MUST_EXIST",  # P3：存在性/齐备要求（签字、盖章、必备材料）
-            "APPLIES_TO",
-            "CHECKS",
-            "INVOLVES",
-            "HAS_FIELD",
-        )
+        # 白名单是模块级常量 ``_ALLOWED_REL_TYPES``（legacy 8 型 + E3.1 通用 7 型）
         for rel in relationships:
             attrs = rel.get("attributes", {}) or {}
             attrs = {**attrs, "graph_id": graph_id, "tenant_id": tenant}

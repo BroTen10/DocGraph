@@ -26,7 +26,9 @@
 from __future__ import annotations
 
 import ast as py_ast
+import sys
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,8 +52,12 @@ from rule_lifecycle_world import (  # noqa: F401  (world / autouse 夹具由 pyt
     world,
 )
 
-BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
+TEST_DIR = Path(__file__).resolve().parent
+BACKEND_DIR = TEST_DIR.parent / "backend"
 SERVICES_DIR = BACKEND_DIR / "app" / "services"
+RULE_IR_DIR = TEST_DIR / "rule_ir"
+if str(RULE_IR_DIR) not in sys.path:  # 黄金集（E3.1 §0-F 对账用）
+    sys.path.insert(0, str(RULE_IR_DIR))
 
 
 # ============================================================================
@@ -225,7 +231,8 @@ def test_projection_row_maps_every_declared_column() -> None:
         "doc_type": "alpha_contract",
         "field": "alpha_amount",
     }
-    assert columns["structure"]["assertion"]["operator"] == "le"
+    # E3.1 增强（§0-F 修复）：canonical `le` 必须**查表归一**成旧引擎认识的拼写
+    assert columns["structure"]["assertion"]["operator"] == "不大于"
     assert columns["structure"]["assertion"]["tolerance"] == 5
     assert columns["structure"]["condition"] == [{"text": "若为国内运输"}]
     assert columns["structure"]["exceptions"] == [{"text": "经审批的例外"}]
@@ -315,6 +322,160 @@ def test_execution_route_mapping_is_total_for_the_vocabulary() -> None:
     # 非法/缺失不猜、不回落
     assert proj.execution_route_of({"execution_hint": "guess"}) is None
     assert proj.execution_route_of({}) is None
+
+
+# ============================================================================
+# §0-F 回归：`to_legacy_structure` 的算子归一 + 喂**真** `_dispatch_compare`
+# ============================================================================
+
+
+def date_compare_ast(operator: str = "le", **overrides) -> dict:
+    """日期值域（``value_type=date``）的 compare AST（旧侧无值域细化 ⇒ 必须走日期表）。"""
+
+    ast = compare_ast(
+        operator=operator,
+        subject={"object_type": "alpha_invoice", "field": "alpha_issue_date", "value_type": "date"},
+        object={"object_type": "alpha_contract", "field": "alpha_due_date", "value_type": "date"},
+        tolerance={"time_days": 3},
+    )
+    ast.update(overrides)
+    return ast
+
+
+def dispatch_through_legacy_structure(ast: dict):
+    """照**旧写入侧**的口径把结构喂给真 ``_dispatch_compare``（``graph_builder_service`` 同形）。
+
+    旧链路取 ``structure.assertion.{operator,source,target,tolerance,aggregate}`` 与
+    ``rules.tolerance``（= 投影的 tolerance 列 = ``legacy_tolerance_view``）。
+    """
+
+    from app.services.graph_review_service import _dispatch_compare
+
+    view = proj.legacy_tolerance_view(ast)
+    structure = proj.to_legacy_structure(ast, tolerance=view)
+    assertion = (structure or {}).get("assertion") or {}
+    source = assertion.get("source") or {}
+    target = assertion.get("target") or {}
+    return _dispatch_compare(
+        operator=assertion["operator"],
+        src_doc_type=source.get("doc_type"),
+        src_field=source.get("field"),
+        tgt_doc_type=target.get("doc_type"),
+        tgt_field=target.get("field"),
+        docs=[],
+        tolerance=float(assertion.get("tolerance") or 0),
+        tolerance_params=dict(view.tolerance),
+        aggregate=assertion.get("aggregate"),
+    )
+
+
+def test_legacy_structure_numeric_operator_is_dispatchable() -> None:
+    """数值域：``le`` ⇒ ``不大于``；产物喂真 ``_dispatch_compare`` 不再是 unsupported。"""
+
+    result, _issue, detail = dispatch_through_legacy_structure(compare_ast())
+    assert detail.get("reason") != "unsupported_operator", detail
+    assert result in ("pass", "fail", "unverifiable")
+
+
+def test_legacy_structure_date_operator_is_dispatchable() -> None:
+    """日期域：``le`` ⇒ ``时间不晚于``（**不是** ``不大于``）；``lt/gt/ge`` 同理。"""
+
+    expected = {"le": "时间不晚于", "lt": "时间早于", "gt": "时间晚于", "ge": "时间不早于"}
+    for canonical, legacy in expected.items():
+        ast = date_compare_ast(canonical)
+        assert proj.legacy_operator_of(ast)[0] == legacy
+        result, _issue, detail = dispatch_through_legacy_structure(ast)
+        assert detail.get("reason") != "unsupported_operator", (canonical, detail)
+        assert result in ("pass", "fail", "unverifiable")
+    # 数值域同一算子不得走日期表（值域分治是可判定的）
+    assert proj.legacy_operator_of(compare_ast(operator="le"))[0] == "不大于"
+    assert proj.legacy_operator_of(compare_ast(operator="ge"))[0] == "不小于"
+
+
+def test_legacy_structure_normalization_matches_compiler_alias_for_golden_set() -> None:
+    """对账：投影的算子归一结果与计划里的 ``legacy.operator_alias`` **逐条相同**。"""
+
+    import rule_ir_world as irw
+
+    from app.services.rule_execution_compiler import compile_execution_plan
+
+    checked = 0
+    for atomic in [*irw.golden_atomic_asts(), date_compare_ast("le")]:
+        plan = compile_execution_plan(atomic)
+        alias = plan.legacy.get("operator_alias")
+        projected = proj.legacy_operator_of(atomic)
+        if isinstance(alias, Mapping) and alias.get("legacy"):
+            assert projected[0] == alias["legacy"], atomic.get("atomic_id")
+            assert projected[1] is None
+            checked += 1
+        else:
+            # 计划没有别名（非 compare / 未登记算子）⇒ 投影原样保留并记为未归一
+            assert projected[0] == (atomic.get("operator") or None)
+            assert projected[1] == (atomic.get("operator") or None)
+    assert checked >= 4, checked  # 黄金集里的 compare 规则都必须被对账到
+
+
+def test_unregistered_operator_is_preserved_and_recorded_in_provenance() -> None:
+    """查不到别名 ⇒ **原样保留**（绝不静默改写、绝不抛），并记进 provenance。"""
+
+    ast = compare_ast(operator="count_ge")
+    structure = proj.to_legacy_structure(ast)
+    assert structure["assertion"]["operator"] == "count_ge"
+    assert proj.legacy_operator_of(ast) == ("count_ge", "count_ge")
+    row = proj.build_projection_row(
+        ast,
+        rule_no=1,
+        rule_key="v2.x",
+        revision_id=uuid.uuid4(),
+        version=RuleSetVersion(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            rule_set_id=uuid.uuid4(),
+            version_no=1,
+            content_hash="0" * 64,
+            status="draft",
+        ),
+    )
+    marker = row.provenance[proj.PROJECTION_KEY]
+    assert marker["operator_unnormalized"] == "count_ge"
+    # 归一成功时该键为 None（可机械区分"改写过"与"没改写"）
+    ok_row = proj.build_projection_row(
+        compare_ast(),
+        rule_no=2,
+        rule_key="v2.y",
+        revision_id=uuid.uuid4(),
+        version=RuleSetVersion(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            rule_set_id=uuid.uuid4(),
+            version_no=1,
+            content_hash="0" * 64,
+            status="draft",
+        ),
+    )
+    assert ok_row.provenance[proj.PROJECTION_KEY]["operator_unnormalized"] is None
+
+
+def test_all_projected_compare_operators_are_known_to_the_legacy_engine() -> None:
+    """黄金集 + 日期域全量：投影出的 ``assertion.operator`` 全在旧引擎的 9 个分支里。"""
+
+    import inspect
+
+    import rule_ir_world as irw
+
+    from app.services import graph_review_service as grs
+
+    source = inspect.getsource(grs._dispatch_compare)
+    seen: set[str] = set()
+    for atomic in [*irw.golden_atomic_asts(), date_compare_ast("le"), date_compare_ast("ge")]:
+        structure = proj.to_legacy_structure(atomic)
+        assertion = (structure or {}).get("assertion")
+        if not assertion:
+            continue
+        operator = assertion["operator"]
+        seen.add(operator)
+        assert f'op == "{operator}"' in source, (atomic.get("atomic_id"), operator)
+    assert "不大于" in seen and "时间不晚于" in seen
 
 
 # ============================================================================
