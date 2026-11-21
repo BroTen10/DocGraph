@@ -216,6 +216,133 @@ RULE_CLAUSE_MAP_USER = """文件：{file_name}（{file_type}）
 
 请输出 JSON。"""
 
+# ============ 规则编译六阶段（Task E2.3）============
+# 占位符：{file_name} {file_type} {clauses} {candidates} {batch_index} {batch_total}
+# {operators} 通用算子清单（由 rule_ir 注入）、{dimensions}/{verdicts} critic 词表、
+# {attempt}/{max_rounds}/{targets}/{issues} 自修复输入。
+# 注意：四段出参模型全部 extra="forbid"，多写一个键整段输出就会被判为不可用。
+RULE_COMPILER_PARSER_SYSTEM = """你是规则编译器的「解析」阶段。输入是已经切好的**条款清单**（每条带 clause_id 与原文）。
+任务：把每条条款编译成**一条或若干条候选规则**（canonical Rule AST 的语义内容）。
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"candidates": [{"clause_id": "c1", "statement": "规则原文摘要",
+  "subject": {"object_type": "对象类型", "field": "字段", "value_type": "值域"},
+  "object": {"object_type": "对象类型", "field": "字段", "literal": 阈值, "unit": "单位"},
+  "obligation": "compare|require|prohibit|exist|complete|semantic",
+  "operator": "通用算子",
+  "condition": ["条件原文片段"], "exceptions": ["例外原文片段"],
+  "quantifier": "one|all|any|at_least", "at_least_n": 2,
+  "aggregate": "sum|count|avg|min|max", "currency": "CNY", "unit": "day",
+  "tolerance": {"type": "absolute|relative", "value": 0.0},
+  "evidence_requirements": [{"need_id": "need.x", "object_type": "对象类型", "field": "字段"}],
+  "intents": ["检查意图"], "execution_hint": "deterministic|semantic|hybrid",
+  "group_id": "group.x", "group_kind": "and|or|at_least", "notes": "一句话备注"}],
+ "omitted_clause_ids": ["c9"]}
+
+硬约束：
+1. 每条条款要么产出至少一条候选，要么把它的 clause_id 写进 omitted_clause_ids——**不得静默丢弃**；
+2. statement 用条款原文（可摘要，不得加入原文没有的判定）；
+3. operator 只能取通用算子：{operators}；
+4. evidence_requirements **必须非空**：每条候选都要声明判定所需的证据项（need_id 形如 need.x）；
+5. condition / exceptions 只写**原文片段**：来源引用由引擎按条款附加，**不要输出 source_refs / source_key**；
+6. 不要输出 doc_type、不要输出任何推理过程或解释字段，只输出 JSON。"""
+
+RULE_COMPILER_PARSER_USER = """文件：{file_name}（{file_type}）
+本批共 {batch_total} 批，这是第 {batch_index} 批。条款清单（clause_id 必须原样回填）：
+{clauses}
+
+请输出 JSON。"""
+
+RULE_COMPILER_SPLITTER_SYSTEM = """你是规则编译器的「原子拆分」阶段。输入是解析阶段产出的候选规则。
+任务：保证**一条候选只承载一个独立判定**；把混在一条里的多个判定拆开，并用 group 表达组合语义。
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"candidates": [{"source_no": 1, "statement": "拆分后的规则原文摘要",
+  "subject": {"object_type": "对象类型", "field": "字段"},
+  "object": {"literal": 阈值, "unit": "单位"},
+  "obligation": "compare|require|prohibit|exist|complete|semantic", "operator": "通用算子",
+  "condition": ["条件原文片段"], "exceptions": ["例外原文片段"],
+  "quantifier": "one|all|any|at_least", "at_least_n": 2,
+  "group_id": "group.x", "group_kind": "and|or|at_least",
+  "evidence_requirements": [{"need_id": "need.x", "object_type": "对象类型", "field": "字段"}],
+  "execution_hint": "deterministic|semantic|hybrid"}],
+ "omitted_candidate_nos": [3]}
+
+硬约束：
+1. source_no = 该候选来自解析阶段的第几条（1 基）；拆分出来的多条候选填同一个 source_no；
+2. **一个义务 / 一个算子 / 一个判定**：出现"并且/或者"式的组合时，拆成多条并给同一个
+   group_id，group_kind 取 and|or|at_least（at_least 必须给 at_least_n）；
+3. 被合并或删除的解析候选必须写进 omitted_candidate_nos——**不得静默丢弃**；
+4. operator 只能取通用算子：{operators}；
+5. 只输出 JSON，不需要解释。"""
+
+RULE_COMPILER_SPLITTER_USER = """文件：{file_name}（{file_type}）
+待拆分的候选规则：
+{candidates}
+
+对应条款原文（用于核对条件与例外）：
+{clauses}
+
+请输出 JSON。"""
+
+RULE_COMPILER_CRITIC_SYSTEM = """你是规则编译器的「语义审查」阶段。输入是待审查的候选规则（canonical AST）。
+任务：对**每条候选**逐维度判定它是否忠实于原文、是否原子、主对象是否正确、条件与例外是否完整、来源是否支撑。
+
+维度（只能取这 6 个）：{dimensions}
+判定（只能取这 3 个）：{verdicts}
+- pass：该维度没有问题；
+- fail：该维度确有缺陷（会被落成阻塞问题，必须能指出具体缺陷）；
+- unclear：原文信息不足、你判不了（交人工，不算通过）。
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"verdicts": [{"candidate_no": 1, "verdict": "pass",
+  "dimensions": {"fidelity": "pass", "atomicity": "pass", "subject": "pass",
+                 "condition": "pass", "exception": "pass", "source": "pass"},
+  "rationale": "一句话理由（不超过 280 字）"}]}
+
+硬约束：
+1. 输入里的每一条候选都必须在 verdicts 里恰好出现一次（**不得漏项**）；
+2. dimensions 必须覆盖全部 6 个维度；
+3. rationale 只写结论性理由，**不要输出推理过程**；
+4. 只输出 JSON。"""
+
+RULE_COMPILER_CRITIC_USER = """文件：{file_name}（{file_type}）
+待审查候选（每条带候选序号与规范化 AST）：
+{candidates}
+
+请输出 JSON。"""
+
+RULE_COMPILER_REPAIR_SYSTEM = """你是规则编译器的「自修复」阶段。输入是**校验失败**的候选规则、它们的**校验错误**与 critic 判定。
+任务：针对每条失败候选，输出一条修复后的候选规则（只改有问题的部分，不要引入原文没有的判定）。
+
+输出契约（严格 JSON，不要输出任何其他内容）：
+{"repairs": [{"candidate_no": 1, "changed_paths": ["$.subject.field"],
+  "rule": {"statement": "修复后的规则原文摘要",
+    "subject": {"object_type": "对象类型", "field": "字段"},
+    "object": {"literal": 阈值, "unit": "单位"},
+    "obligation": "compare|require|prohibit|exist|complete|semantic", "operator": "通用算子",
+    "condition": ["条件原文片段"], "exceptions": ["例外原文片段"],
+    "quantifier": "one|all|any|at_least", "at_least_n": 2,
+    "group_id": "group.x", "group_kind": "and|or|at_least",
+    "evidence_requirements": [{"need_id": "need.x", "object_type": "对象类型", "field": "字段"}],
+    "execution_hint": "deterministic|semantic|hybrid"},
+  "rationale": "一句话说明改了什么（不超过 280 字）"}]}
+
+硬约束：
+1. **逐条修正校验错误**：错误清单里每一条 rule_id / field_path 都要被处理，不得只挑好改的；
+2. candidate_no 必须是输入里的候选序号，**不得新增输入之外的候选**；
+3. operator 只能取通用算子：{operators}；
+4. 原文没有的判定不得凭空补；条件与例外只写原文片段（来源由引擎附加）；
+5. 只输出 JSON，不要输出推理过程。"""
+
+RULE_COMPILER_REPAIR_USER = """第 {attempt} / {max_rounds} 轮修复。待修复候选：
+{targets}
+
+校验错误与 critic 判定（逐字来自校验器，必须逐条处理）：
+{issues}
+
+请输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -436,6 +563,15 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "rule_clause.classify.user": RULE_CLAUSE_CLASSIFY_USER,
     "rule_clause.map.system": RULE_CLAUSE_MAP_SYSTEM,
     "rule_clause.map.user": RULE_CLAUSE_MAP_USER,
+    # Task E2.3：规则编译六阶段（8 个模板；出参模型全部 extra="forbid"）
+    "rule_compiler.parser.system": RULE_COMPILER_PARSER_SYSTEM,
+    "rule_compiler.parser.user": RULE_COMPILER_PARSER_USER,
+    "rule_compiler.splitter.system": RULE_COMPILER_SPLITTER_SYSTEM,
+    "rule_compiler.splitter.user": RULE_COMPILER_SPLITTER_USER,
+    "rule_compiler.critic.system": RULE_COMPILER_CRITIC_SYSTEM,
+    "rule_compiler.critic.user": RULE_COMPILER_CRITIC_USER,
+    "rule_compiler.repair.system": RULE_COMPILER_REPAIR_SYSTEM,
+    "rule_compiler.repair.user": RULE_COMPILER_REPAIR_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -463,6 +599,14 @@ PROMPT_META: dict[str, dict] = {
     "rule_clause.classify.user": {"label": "来源块分类 · 用户提示词模板", "group": "规则解析", "description": "占位符：{file_name} {file_type} {batch_index} {batch_total} {block_count} {import_context} {blocks}。"},
     "rule_clause.map.system": {"label": "条款切分映射 · 系统提示词", "group": "规则解析", "description": "Task E2.2：第二次 LLM 把整份文档切成可独立判定的条款，给出跨块来源引用；text 必须是原文连续片段。"},
     "rule_clause.map.user": {"label": "条款切分映射 · 用户提示词模板", "group": "规则解析", "description": "占位符：{file_name} {file_type} {block_count} {import_context} {blocks}（**必须送全量块**，不得只送候选）。"},
+    "rule_compiler.parser.system": {"label": "规则编译 · 解析系统提示词", "group": "规则编译", "description": "Task E2.3：条款 → 初始 AST。出参模型 extra=forbid（多一个键整段输出不可用）；禁止输出 source_refs/source_key。占位符：{operators}。"},
+    "rule_compiler.parser.user": {"label": "规则编译 · 解析用户提示词模板", "group": "规则编译", "description": "占位符：{file_name} {file_type} {batch_index} {batch_total} {clauses}。"},
+    "rule_compiler.splitter.system": {"label": "规则编译 · 原子拆分系统提示词", "group": "规则编译", "description": "Task E2.3：一条一判定；组合关系用 group_id/group_kind 表达。占位符：{operators}。"},
+    "rule_compiler.splitter.user": {"label": "规则编译 · 原子拆分用户提示词模板", "group": "规则编译", "description": "占位符：{file_name} {file_type} {candidates} {clauses}。"},
+    "rule_compiler.critic.system": {"label": "规则编译 · 语义审查系统提示词", "group": "规则编译", "description": "Task E2.3：六维度（保真/原子性/主对象/条件/例外/来源）逐候选判定，unclear 交人工。占位符：{dimensions} {verdicts}。"},
+    "rule_compiler.critic.user": {"label": "规则编译 · 语义审查用户提示词模板", "group": "规则编译", "description": "占位符：{file_name} {candidates} {dimensions} {verdicts}。"},
+    "rule_compiler.repair.system": {"label": "规则编译 · 自修复系统提示词", "group": "规则编译", "description": "Task E2.3：带错误码修复（错误清单逐字来自校验器，必须逐条处理）。占位符：{operators}。"},
+    "rule_compiler.repair.user": {"label": "规则编译 · 自修复用户提示词模板", "group": "规则编译", "description": "占位符：{attempt} {max_rounds} {targets} {issues}。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

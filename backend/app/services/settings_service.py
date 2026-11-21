@@ -427,6 +427,36 @@ KNOBS: dict[str, dict] = {
         "kind": "boolean",
         "default": False,
     },
+    # ===== Task E2.3：规则编译器（两个 KNOB **参与编译配置哈希**，改动即换幂等键）=====
+    "rules.compiler_min_confidence": {
+        "label": "编译候选最低置信度",
+        "group": "规则编译",
+        "description": (
+            "综合 critic 一致度、校验通过率、来源覆盖与稳定性得到的校准置信度低于该阈值时，"
+            "候选升级为 escalated（原因码 low_confidence）并生成阻塞 Finding，交人工处理；"
+            "绝不因为降低该值而跳过 critic 判定（critic 不可用时置信度硬上限 0.60）。"
+            "改该值会改变编译配置哈希，因此不会命中旧配置编译出的缓存运行。"
+        ),
+        "kind": "number",
+        "default": 0.70,
+        "min": 0,
+        "max": 1,
+        "step": 0.05,
+    },
+    "rules.compiler_repair_max_rounds": {
+        "label": "编译自修复最大轮数",
+        "group": "规则编译",
+        "description": (
+            "校验失败的候选最多携带错误码自动修复几轮（0 = 不修复，直接升级人工）。"
+            "停止判据：收敛 / 无进展 / 回环 / 预算耗尽 / 修复调用失败，任一命中即停并生成 Finding。"
+            "改该值会改变编译配置哈希，因此不会命中旧预算编译出的缓存运行。"
+        ),
+        "kind": "number",
+        "default": 2,
+        "min": 0,
+        "max": 5,
+        "step": 1,
+    },
     # ===== Task E0.3：实验特性（十个四态开关 + 横切配置 + 规则集名单） =====
     **MODE_KNOBS,
     **PIPELINE_KNOBS,
