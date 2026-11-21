@@ -36,11 +36,19 @@ for _candidate in (_TEST_DIR, _BACKEND_DIR):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 
+# 安全闸门：必须早于任何 app.* 导入——独立脚本入口若只导出了 PG_PASSWORD 而没有
+# DATABASE_URL，Settings 会回落到 backend/.env 的 PG_DB（本地开发库），随后的
+# DROP SCHEMA 会直接抹掉开发数据（真实事故）。
+from db_safety import bind_test_database, require_test_database  # noqa: E402
+
+bind_test_database()
+
 from app.database import SessionLocal, bind_tenant, engine, init_db  # noqa: E402
 from app.models import (  # noqa: E402
     CandidateRuleRevision,
     FindingResolution,
     RuleCompilationRun,
+    RuleCompilationStage,
     RuleFinding,
     RuleGroupRevision,
     RuleGroupRevisionItem,
@@ -68,6 +76,7 @@ class World:
 def world() -> World:
     """本模块独占 *_test 库：重建 schema 一次并准备两租户 + 各一个规则集。"""
 
+    require_test_database(engine)  # 库名不以 _test 结尾一律拒绝重建（数据事故防护）
     engine.dispose()
     with engine.begin() as conn:
         conn.execute(text("DROP SCHEMA public CASCADE"))
@@ -403,12 +412,42 @@ def make_resolution(db, rule_set: RuleSet, finding: RuleFinding, **kwargs):
     return resolution
 
 
+def make_stage(
+    db,
+    rule_set: RuleSet,
+    run: RuleCompilationRun,
+    *,
+    stage: str = "parser",
+    attempt: int = 1,
+    status: str = "ok",
+    candidate_id: uuid.UUID | None = None,
+    **kwargs,
+):
+    """E2.3：一条阶段记录（追加型；``candidate_id=None`` 表示批级行）。"""
+
+    row = RuleCompilationStage(
+        tenant_id=rule_set.tenant_id,
+        rule_set_id=rule_set.id,
+        run_id=run.id,
+        candidate_id=candidate_id,
+        stage=stage,
+        attempt=attempt,
+        status=status,
+        input_digest=kwargs.pop("input_digest", digest("stage-input", uuid.uuid4().hex)),
+        **kwargs,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
 def make_full_lifecycle_graph(db, rule_set: RuleSet) -> dict[str, uuid.UUID]:
-    """把 11 张表全部填一行（含已发布版本），返回 ``表名 -> 行 id``。"""
+    """把 12 张表全部填一行（含已发布版本），返回 ``表名 -> 行 id``。"""
 
     artifact = make_artifact(db, rule_set)
     run = make_run(db, rule_set, artifact)
     candidate = make_candidate(db, rule_set, run)
+    stage = make_stage(db, rule_set, run)
     finding = make_finding(db, rule_set, run, candidate_id=candidate.id)
     resolution = make_resolution(db, rule_set, finding)
     identity = make_identity(db, rule_set)
@@ -430,6 +469,7 @@ def make_full_lifecycle_graph(db, rule_set: RuleSet) -> dict[str, uuid.UUID]:
     return {
         "rule_source_artifacts": artifact.id,
         "rule_compilation_runs": run.id,
+        "rule_compilation_stages": stage.id,
         "candidate_rule_revisions": candidate.id,
         "rule_findings": finding.id,
         "finding_resolutions": resolution.id,

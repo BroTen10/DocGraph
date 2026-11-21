@@ -38,6 +38,11 @@ for _candidate in (_TEST_DIR, _BACKEND_DIR):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 
+# 安全闸门：必须在任何 app.* 导入之前与本模块的 DROP SCHEMA 之前（详见 db_safety 说明）。
+from db_safety import bind_test_database, require_test_database  # noqa: E402
+
+bind_test_database()
+
 from app.database import SessionLocal, bind_tenant, engine, init_db  # noqa: E402
 from app.models import Contract, Document, RuleSet, Tenant  # noqa: E402
 from app.observability import PIPELINE_VERSION_LEGACY  # noqa: E402
@@ -62,6 +67,7 @@ def world() -> World:
     只跑一次初始化是为了把几十秒的迁移开销摊薄；用例之间用独立 correlation_id /
     独立行隔离，不做全表断言。
     """
+    require_test_database(engine)  # 库名不以 _test 结尾一律拒绝重建（数据事故防护）
     engine.dispose()
     with engine.begin() as conn:
         conn.execute(text("DROP SCHEMA public CASCADE"))

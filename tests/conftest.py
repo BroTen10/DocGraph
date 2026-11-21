@@ -27,6 +27,8 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(_BACKEND_DIR))
 os.chdir(_BACKEND_DIR)
 
+from db_safety import require_test_database  # noqa: E402  (tests/ 在 pytest 的 sys.path 上)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -61,6 +63,8 @@ def initialized_database() -> None:
     # 重建 schema 是 DDL：必须先丢弃连接池中的旧连接。
     # 否则池中仍持有 DROP 之前元数据快照的连接会被 create_all 的"表已存在"检查复用，
     # 建表被整体跳过，表现为后续迁移报 relation "..." does not exist。
+    # 安全闸门（与独立脚本入口共用，见 tests/db_safety.py）：库名不以 _test 结尾一律拒绝重建。
+    require_test_database(engine)
     engine.dispose()
     with engine.begin() as conn:
         conn.execute(text("DROP SCHEMA public CASCADE"))
