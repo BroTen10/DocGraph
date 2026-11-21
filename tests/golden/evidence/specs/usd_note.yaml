@@ -1,0 +1,38 @@
+# E5.5 专项：「共计美元」增值税发票（备注栏含金额 + 币种）
+#
+# 场景要点（见 Task E5.5）：DocumentType **未预设** remarks_amount 字段，
+# 但基础文本层里确实存在"共计美元 USD 1,234.50"，需要 planner 生成
+# 金额 + 币种 need、retriever/VLM 找到事实、citation 指向正确页/span/bbox。
+#
+# 文本层用 PyMuPDF 内置 CJK 字体（china-s）渲染，无需外部字体 ⇒ 无字体依赖。
+spec_version: '1.0'
+docs:
+  - id: invoice_usd_note
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      font_size: 11
+      line_height: 18
+    blocks:
+      - id: title
+        kind: heading
+        text: 增值税专用发票（示例）
+      - id: meta
+        kind: key_value
+        rows:
+          - ['发票代码', '011002100311']
+          - ['发票号码', '88990011']
+          - ['开票日期', '2026-04-06']
+          - ['购买方', '华东机电（示例）']
+      - id: items
+        kind: table
+        headers: ['货物或应税劳务名称', '数量', '单价', '金额']
+        body:
+          - ['技术服务费', '1', '1,234.50', '1,234.50']
+      - id: remark
+        kind: paragraph
+        text: 备注：共计美元 USD 1,234.50

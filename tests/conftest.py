@@ -32,6 +32,25 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+# ---- live 用例门禁（E0.2）：显式 --live + 能力门，未就绪一律 SKIP ----
+def pytest_addoption(parser) -> None:
+    parser.addoption(
+        "--live",
+        action="store_true",
+        default=False,
+        help="运行需要真实 LLM/VLM 的 live 用例（默认关闭；能力未就绪时仍会 SKIP）",
+    )
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    if config.getoption("--live", False):
+        return
+    skip_live = pytest.mark.skip(reason="live 用例默认跳过：需显式 --live 才执行真实模型调用")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip_live)
+
+
 @pytest.fixture
 def initialized_database() -> None:
     from app import models  # noqa: F401

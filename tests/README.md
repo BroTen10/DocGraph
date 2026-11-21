@@ -162,3 +162,36 @@ backend\.venv\Scripts\python.exe tests\test_version.py
 ```
 
 退出码：0 = 全部通过，1 = 存在失败断言。
+
+## 黄金集（tests/golden/，Task E0.2）
+
+三类黄金集（规则 / 证据 / 审查）的**唯一预期真相源**是 `tests/golden/manifest.yaml`：
+规则文档、文档 spec、案卷 spec 只放**输入**，全部"预期"（来源覆盖、原子规则 AST、
+Finding、Fact 状态、四态判定与 citation）内联在 manifest。
+
+- 样本**全部合成**，二进制**不入库**：PDF/DOCX/XLSX/图片由
+  `tests/golden/generate_samples.py` 确定性生成到 `tests/golden/.generated/`（已 gitignore），
+  manifest 记录内容 hash / 参数 hash / 产物 hash；
+- 数据资产维护规范（新增 case、改 hash、字体、live 门禁、PII 红线）见
+  [`tests/golden/README.md`](golden/README.md)；
+- 离线结构测试是**唯一离线入口**，零 DB / 零网络 / 零 LLM：
+
+```bash
+backend/.venv/bin/python tests/test_golden_manifest.py
+backend/.venv/bin/python -m pytest tests/test_golden_manifest.py -q
+backend/.venv/bin/python tests/golden/generate_samples.py --check
+backend/.venv/bin/python -m pytest tests/test_golden_live.py -q      # 默认全部 skipped
+```
+
+`--live` 是新增的显式开关（`tests/conftest.py` 注册；`pytest.ini` 注册 `live` marker）：
+未加 `--live` 时所有标记 `live` 的用例统一 skip；加了 `--live` 但
+`case.live.requires_capabilities` 声明的能力未就绪（`GOLDEN_LIVE_CAPABILITIES` 默认空集）时，
+仍然 **SKIP 而非 FAIL**——E0.2 早于 E2/E4/E5，这是黄金集在重构期能存在的前提。
+
+当前规模（数字来源：`tests/test_golden_manifest.py` 的 `[GOLDEN] passed=…` 与
+`generate_samples.py --check` 的 `sources=…` 输出）：13 个 case（规则 4 / 证据 4 / 审查 5）、
+27 条来源声明、42 个覆盖维度、**32 条**离线结构用例（含 15 类"校验器必须有牙齿"的反例注入 +
+6 类"内容门必须有牙齿"的注入：span 文本 / bbox 平移 / bbox 越界 / table rows / fact span_text / citation 文本）。
+
+`--check` 退出码：`0` 全过；`1` 存在差异（内容或 hash 不一致）；`2` 生成环境与 manifest 记录不一致
+或存在 SKIP（字节门未完全执行）——**`2` 不是通过**。

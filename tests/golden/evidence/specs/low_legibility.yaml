@@ -1,0 +1,35 @@
+# 低清晰度扫描件（质量门 / escalated 场景输入）
+#
+# 参数刻意设置成"能看到有字但读不准"：缩放 0.55 + 高斯模糊 1.6 + 低质量 JPEG q32 +
+# 固定种子噪点。噪声用 random.Random(20260101) 生成 ⇒ 逐字节可复现。
+spec_version: '1.0'
+docs:
+  - id: invoice_low_quality
+    render: scanned_image
+    media_type: application/pdf
+    pages: 1
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      render_font_size: 22
+      scale: 0.55
+      blur_radius: 1.6
+      image_format: JPEG
+      jpeg_quality: 32
+      noise_amount: 0.05
+      noise_seed: 20260101
+    blocks:
+      - id: title
+        kind: heading
+        text: 增值税普通发票（低清晰度扫描件，示例）
+      - id: meta
+        kind: key_value
+        rows:
+          - ['发票代码', '011002100399']
+          - ['开票日期', '2026-04-11']
+          - ['价税合计', 'CNY 6,912.00']
+          - ['财务负责人签字', '（字迹不清）']
+      - id: remark
+        kind: paragraph
+        text: 备注：本次扫描清晰度较低，部分文字不可辨认。

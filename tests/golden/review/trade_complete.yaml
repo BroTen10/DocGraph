@@ -1,0 +1,61 @@
+# 审查案件输入：贸易单证齐全（应为 pass）
+#
+# 四份单证齐全、金额一致（CNY 860,000.00）、日期有序（签订 03-02 ≤ 申报 03-05）、
+# 代理协议双方签章齐全 ⇒ rule.trade.reconcile 的 4 条勾稽规则应全部 pass。
+spec_version: '1.0'
+docs:
+  - id: entrustment_order
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 出口货物委托单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['委托单编号', 'WT-2026-0101']
+          - ['委托方', '华东机电（示例）']
+          - ['签订日期', '2026-03-02']
+          - ['金额', 'CNY 860,000.00']
+
+  - id: customs_declaration
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 出口货物报关单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['报关单编号', '223120260301']
+          - ['申报日期', '2026-03-05']
+          - ['总价', 'CNY 860,000.00']
+
+  - id: agency_agreement
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 代理协议（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['协议编号', 'DL-2026-0088']
+          - ['委托方签章', '已签章']
+          - ['代理方签章', '已签章']
+
+  - id: packing_list
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 装箱单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['箱数', '20']
+          - ['总净重', '900.0 kg']

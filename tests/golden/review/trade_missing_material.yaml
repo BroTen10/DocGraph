@@ -1,0 +1,47 @@
+# 审查案件输入：缺少代理协议（缺材料 → unverifiable + material_missing）
+#
+# 代理协议**未到件**（materialized: false）：链路应进入 awaiting_evidence，
+# 而不是让人替模型直接判 pass/fail（Task E5.4）。
+spec_version: '1.0'
+docs:
+  - id: entrustment_order
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 出口货物委托单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['委托单编号', 'WT-2026-0114']
+          - ['签订日期', '2026-03-11']
+          - ['金额', 'CNY 512,000.00']
+
+  - id: customs_declaration
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 出口货物报关单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['报关单编号', '223120260318']
+          - ['申报日期', '2026-03-13']
+          - ['总价', 'CNY 512,000.00']
+
+  - id: agency_agreement_missing
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 代理协议（示例，暂未到件）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['协议编号', 'DL-2026-0102']
+          - ['委托方签章', '（未到件）']
+          - ['代理方签章', '（未到件）']

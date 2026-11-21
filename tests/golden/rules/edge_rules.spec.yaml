@@ -1,0 +1,50 @@
+# 边界情形规则的表格变体（规则源输入，committed）
+#
+# 用途（E2.2）：验证规则源以 xlsx 形态出现时的 SourceBlock 语义：
+#   - 多级表头（第 2/3 行合并）；
+#   - 纵向/横向合并单元格；
+#   - sheet 维度 locator（sheet/row）；
+#   - 重复表格（"规则副本" sheet 与 "规则清单" 前 4 行内容相同）→ duplicate source block。
+#
+# 本文件是 rules/edge_rules.xlsx 的**唯一内容真相**；
+# xlsx 由 generate_samples.py 确定性生成（openpyxl + 固定时间戳 rezip），
+# 产物 tests/golden/rules/edge_rules.xlsx 提交入库，hash 由 manifest 记录。
+spec_version: '1.0'
+docs:
+  - id: edge_rules_table
+    render: xlsx
+    media_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+    pages: 2
+    params:
+      title_fill: DDEBF7
+      header_fill: F2F2F2
+      column_widths: [8, 42, 18, 24]
+    sheets:
+      - id: rules
+        title: 规则清单
+        header_rows:
+          - ['边界情形规则清单（多级表头 + 合并单元格）', null, null, null]
+          - ['序号', '规则内容', null, '例外']
+          - [null, '条款', '阈值/对象', null]
+        merges: ['A1:D1', 'A2:A3', 'B2:C2', 'D2:D3']
+        rows:
+          - {id: r4, cells: [1, '相关单证应在合理期限内提交', '期限未量化', '']}
+          - {id: r5, cells: [2, '发票开票日期至报销提交日期的间隔不得超过 30 天', '30 天', '']}
+          - {id: r6, cells: [3, '发票开票日期至报销提交日期的间隔不得超过 45 天', '45 天', '']}
+          - {id: r7, cells: [4, '发票开票日期至报销提交日期的间隔不得超过 30 天', '30 天', '']}
+          - {id: r8, cells: [5, '前条所述时限条款中的单据编号应与本单据编号一致', '跨条引用', '']}
+          - {id: r9, cells: [6, '报关随附单证须提供发票或装箱单其中之一', '择一', '']}
+          - {id: r10, cells: [7, '运输合同与装箱单须同时提交', '同时', '']}
+          - {id: r11, cells: [8, '随附单证须至少提供发票、装箱单、合同中的两项', '至少 2 项', '']}
+      - id: duplicate
+        title: 规则副本
+        header_rows:
+          - ['规则副本（与"规则清单"前 4 行重复的表格）', null, null, null]
+          - ['序号', '规则内容', null, '例外']
+          - [null, '条款', '阈值/对象', null]
+        merges: ['A1:D1', 'A2:A3', 'B2:C2', 'D2:D3']
+        rows:
+          - {id: r4, cells: [1, '相关单证应在合理期限内提交', '期限未量化', '']}
+          - {id: r5, cells: [2, '发票开票日期至报销提交日期的间隔不得超过 30 天', '30 天', '']}
+          - {id: r6, cells: [3, '发票开票日期至报销提交日期的间隔不得超过 45 天', '45 天', '']}
+          - {id: r7, cells: [4, '发票开票日期至报销提交日期的间隔不得超过 30 天', '30 天', '']}

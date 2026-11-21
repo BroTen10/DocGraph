@@ -1,0 +1,24 @@
+# 审查案件输入：互相矛盾的证据（escalated）
+#
+# 委托单金额在两页出现两个不同值；冲突证据应升级人工，且 citation 指向冲突 span。
+spec_version: '1.0'
+docs:
+  - id: entrustment_order_conflicting
+    render: native_text
+    media_type: application/pdf
+    pages: 2
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 出口货物委托单（示例）}
+      - id: page1
+        kind: key_value
+        rows:
+          - ['委托单编号', 'WT-2026-0121']
+          - ['签订日期', '2026-03-16']
+          - ['金额', 'CNY 860,000.00']
+      - {id: page2_title, kind: heading, text: 附页：金额更正, page_break: true}
+      - id: page2
+        kind: key_value
+        rows:
+          - ['金额（更正后）', 'CNY 905,000.00']
+          - ['更正日期', '2026-03-18']

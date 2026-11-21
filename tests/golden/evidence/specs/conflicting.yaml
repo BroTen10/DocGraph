@@ -1,0 +1,35 @@
+# 同一字段多页多值（冲突证据场景输入）
+#
+# 第 1 页给出申报总价，第 2 页（更正附页）给出不同数值。
+# E4.1 要求"同一字段多页多值可并存"，E4.3 要求产出通用 anomaly（不写死"报关单/总价"分支）。
+spec_version: '1.0'
+docs:
+  - id: statement_conflicting
+    render: native_text
+    media_type: application/pdf
+    pages: 2
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      font_size: 11
+      line_height: 18
+    blocks:
+      - id: title
+        kind: heading
+        text: 出口货物报关单（示例）
+      - id: page1
+        kind: key_value
+        rows:
+          - ['报关单编号', '223120260401']
+          - ['申报日期', '2026-03-05']
+          - ['申报总价', 'CNY 120,000.00']
+      - id: page2_title
+        kind: heading
+        text: 附页：更正说明
+        page_break: true
+      - id: page2
+        kind: key_value
+        rows:
+          - ['申报总价（更正后）', 'CNY 132,000.00']
+          - ['更正日期', '2026-03-09']

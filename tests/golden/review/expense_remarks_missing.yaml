@@ -1,0 +1,36 @@
+# 审查案件输入：外币发票备注栏未注明"共计美元"（fail + citation.required）
+#
+# E5.5 反例：规则要求备注栏给出"共计美元"金额与币种，实际备注只有一句无关说明。
+# 该 fail 必须带不可为空的 citation（指向实际观测到的备注行）。
+spec_version: '1.0'
+docs:
+  - id: expense_form
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 费用报销单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['报销单编号', 'BX-2026-0601']
+          - ['报销金额', 'CNY 8,600.00']
+          - ['部门负责人签字', '已签字']
+          - ['财务负责人签字', '已签字']
+          - ['提交日期', '2026-04-20']
+
+  - id: invoice_usd_remark_absent
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 增值税专用发票（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['发票代码', '011002100388']
+          - ['开票日期', '2026-04-16']
+          - ['价税合计', 'USD 1,234.50']
+      - {id: remark, kind: paragraph, text: 备注：合计金额见明细清单}

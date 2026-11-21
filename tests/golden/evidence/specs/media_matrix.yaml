@@ -1,0 +1,201 @@
+# 介质矩阵：文本 PDF / 扫描 PDF / 图片 / DOCX / 多页表格（多页网格线文本 PDF + 双 sheet XLSX）
+#
+# 用途（E0.2 / E4.x）：
+#   - 证明黄金集覆盖全部介质，且每种介质的页面/span/表格预期可校验；
+#   - 扫描件与图片用真实 CJK 字体渲染（requires.fonts=[cjk]），
+#     找不到字体时相关 case SKIP（见 tests/golden/fonts.py）。
+spec_version: '1.0'
+docs:
+  - id: contract_text_pdf
+    render: native_text
+    media_type: application/pdf
+    pages: 2
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      font_size: 11
+      line_height: 18
+    blocks:
+      - id: title
+        kind: heading
+        text: 出口货物运输合同（示例）
+      - id: meta
+        kind: key_value
+        rows:
+          - ['合同编号', 'HT-2026-0311']
+          - ['签订日期', '2026-03-02']
+          - ['合同金额', 'CNY 860,000.00']
+      - id: terms
+        kind: paragraph
+        text: 承运方应按约定航线运输，装箱单随附于本合同之后。
+      - id: page2_title
+        kind: heading
+        text: 附页：双方签章
+        page_break: true
+      - id: seals
+        kind: key_value
+        rows:
+          - ['委托方签章', '已签章']
+          - ['承运方签章', '已签章']
+
+  - id: packing_list_multipage
+    render: native_text
+    media_type: application/pdf
+    pages: 2
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      font_size: 10
+      line_height: 16
+      grid_lines: true
+      rows_per_page: 12
+    blocks:
+      - id: title
+        kind: heading
+        text: 装箱单（多页表格，示例）
+      - id: table
+        kind: table
+        headers: ['序号', '箱号', '品名', '数量', '净重(kg)']
+        body:
+          - ['1', 'PL-0001', '轴承', '20', '25.4']
+          - ['2', 'PL-0002', '轴承', '20', '25.4']
+          - ['3', 'PL-0003', '齿轮', '10', '32.0']
+          - ['4', 'PL-0004', '齿轮', '10', '32.0']
+          - ['5', 'PL-0005', '联轴器', '8', '18.6']
+          - ['6', 'PL-0006', '联轴器', '8', '18.6']
+          - ['7', 'PL-0007', '密封件', '50', '6.2']
+          - ['8', 'PL-0008', '密封件', '50', '6.2']
+          - ['9', 'PL-0009', '液压泵', '4', '46.8']
+          - ['10', 'PL-0010', '液压泵', '4', '46.8']
+          - ['11', 'PL-0011', '电机', '2', '88.0']
+          - ['12', 'PL-0012', '电机', '2', '88.0']
+          - ['13', 'PL-0013', '减速机', '3', '64.5']
+          - ['14', 'PL-0014', '减速机', '3', '64.5']
+          - ['15', 'PL-0015', '控制柜', '1', '120.0']
+          - ['16', 'PL-0016', '控制柜', '1', '120.0']
+          - ['17', 'PL-0017', '电缆', '30', '42.3']
+          - ['18', 'PL-0018', '电缆', '30', '42.3']
+          - ['19', 'PL-0019', '法兰', '40', '15.7']
+          - ['20', 'PL-0020', '法兰', '40', '15.7']
+      - id: remark
+        kind: paragraph
+        text: 备注：本页以下内容因版面限制未完整显示
+
+  - id: invoice_scan
+    render: scanned_image
+    media_type: application/pdf
+    pages: 1
+    params:
+      page_width: 595
+      page_height: 842
+      margin: 48
+      render_font_size: 22
+      scale: 1.0
+      blur_radius: 0.4
+      image_format: JPEG
+      jpeg_quality: 70
+      noise_amount: 0.0
+      noise_seed: 20260101
+    blocks:
+      - id: title
+        kind: heading
+        text: 增值税普通发票（扫描件，示例）
+      - id: meta
+        kind: key_value
+        rows:
+          - ['发票代码', '011002100322']
+          - ['开票日期', '2026-04-08']
+          - ['价税合计', 'CNY 3,456.00']
+
+  - id: receipt_image
+    render: image
+    media_type: image/png
+    pages: 1
+    params:
+      width: 900
+      height: 560
+      render_font_size: 24
+      format: PNG
+      blur_radius: 0.0
+      noise_amount: 0.0
+      noise_seed: 20260101
+    blocks:
+      - id: title
+        kind: heading
+        text: 收款收据（图片，示例）
+      - id: meta
+        kind: key_value
+        rows:
+          - ['收据编号', 'SJ-2026-0071']
+          - ['金额', 'CNY 1,200.00']
+          - ['收款日期', '2026-04-09']
+
+  - id: order_docx
+    render: docx
+    media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+    pages: 1
+    params:
+      table_style: Table Grid
+    blocks:
+      - id: title
+        kind: heading
+        text: 采购订单（DOCX，示例）
+      - id: body
+        kind: paragraph
+        text: 本订单经双方确认后生效，交货地点为上海港。
+      - id: meta
+        kind: key_value
+        rows:
+          - ['订单编号', 'CG-2026-0102']
+          - ['订单金额', 'CNY 128,000.00']
+          - ['交货日期', '2026-04-20']
+
+  - id: delivery_docx_table
+    render: docx_table
+    media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+    pages: 1
+    params:
+      table_style: Table Grid
+    blocks:
+      - id: title
+        kind: heading
+        text: 送货单（DOCX 表格，示例）
+      - id: table
+        kind: table
+        headers: ['序号', '物料', '数量']
+        body:
+          - ['1', '轴承', '40']
+          - ['2', '齿轮', '20']
+          - ['3', '联轴器', '16']
+
+  - id: ledger_two_sheets
+    render: xlsx
+    media_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+    pages: 2
+    params:
+      title_fill: DDEBF7
+      header_fill: F2F2F2
+      column_widths: [10, 20, 16, 16]
+    sheets:
+      - id: ledger
+        title: 台账
+        header_rows:
+          - ['应付台账（合并表头）', null, null, null]
+          - ['序号', '供应商', null, '金额']
+          - [null, null, '币种', null]
+        merges: ['A1:D1', 'A2:A3', 'B2:C2', 'D2:D3']
+        rows:
+          - {id: r4, cells: [1, '华东机电（示例）', 'CNY', '860,000.00']}
+          - {id: r5, cells: [2, '江南物流（示例）', 'CNY', '42,000.00']}
+          - {id: r6, cells: [3, '远洋代理（示例）', 'USD', '18,600.00']}
+          - {id: r7, cells: [4, '北方仓储（示例）', 'CNY', '7,300.00']}
+      - id: summary
+        title: 汇总
+        header_rows:
+          - ['汇总（合并单元格）', null]
+        merges: ['A1:B1']
+        rows:
+          - {id: r2, cells: ['合计笔数', '4']}
+          - {id: r3, cells: ['合计金额（CNY）', '909,300.00']}

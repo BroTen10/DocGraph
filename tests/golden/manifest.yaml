@@ -1,0 +1,1611 @@
+# ============================================================================
+# DocGraph 黄金集 manifest（E0.2 / D3：唯一预期真相源）
+# ----------------------------------------------------------------------------
+# - 规则 / 证据 / 审查的**全部预期**都内联在本文件；
+#   rules/ 与 evidence/specs/ 与 review/ 只放**输入**（规则文档、文档内容 spec）。
+# - 二进制样本不入库（D2）：由 generate_samples.py 确定性生成到 .generated/；
+#   本文件记录内容 hash、参数 hash、产物 hash 与 block hash。
+# - 任何 hash 字段为 null 时，用 `generate_samples.py --update-manifest` 填充；
+#   该命令产物必须独立提交并附 diff 说明（见 README.md）。
+# - 业务预期的维护方式是改**数据**；不得为此新增 Python 业务分支
+#   （docs/项目基线-智能优先原则.md §5 Q2）。
+# ============================================================================
+schema_version: '1.0'
+generator_version: 1.0.0
+
+policy:
+  origin_default: synthetic
+  license_default: Synthetic-Internal-1.0
+  contains_pii_allowed: false
+  redaction_required_for_real: true
+
+coverage:
+  # E0.2 必含项清单本身也是数据：这里列出"必须有维度覆盖"的 key。
+  required_keys:
+    - kind.rule
+    - kind.evidence
+    - kind.review
+    - render.markdown
+    - render.native_text
+    - render.scanned_image
+    - render.image
+    - render.docx
+    - render.docx_table
+    - render.xlsx
+    - media.pdf
+    - media.image
+    - media.docx
+    - media.xlsx
+    - verdict.pass
+    - verdict.fail
+    - verdict.unverifiable
+    - verdict.escalated
+    - fact_status.present
+    - fact_status.absent
+    - fact_status.not_found
+    - fact_status.illegible
+    - fact_status.truncated
+    - fact_status.conflicting
+    - fact_status.unprocessed
+    - scenario.trade
+    - scenario.expense
+    - scenario.new_business
+    - edge.rule_structures
+    - edge.cross_block_source
+    - edge.group_quantifier
+    - gate.source_coverage
+    - media.multipage_table
+    - e5_5.usd_note
+    - e5_5.legacy_field_absent
+    - e5_3.citation_resolvable
+    - quality.low_legibility
+    - quality.conflicting
+    - quality.missing_material
+    - money.normalization
+    - unit.normalization
+    - bbox.expected
+  dimensions:
+    - key: kind.rule
+      requirement: 规则类黄金集（规则源 + 原子规则 AST + 冲突/去重预期）
+      min_count: 4
+      match: {kind: rule}
+      covered_by: [rule.dg_transport.policy, rule.edge.cases, rule.expense.policy, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E0.2
+    - key: kind.evidence
+      requirement: 证据类黄金集（页面/span/fact/表格/质量异常预期）
+      min_count: 4
+      match: {kind: evidence}
+      covered_by: [evidence.docs.media_matrix, evidence.invoice.usd_note, evidence.quality.conflicting, evidence.quality.low_legibility]
+      allow_empty: false
+      owner_task: E0.2
+    - key: kind.review
+      requirement: 审查类黄金集（四态判定 + citation 预期）
+      min_count: 5
+      match: {kind: review}
+      covered_by: [review.evidence.conflicting, review.expense.low_legibility, review.expense.remarks_missing, review.trade.complete, review.trade.missing_material]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.markdown
+      requirement: 规则文档以 markdown 形态作为输入
+      min_count: 4
+      match: {render: markdown}
+      covered_by: [rule.dg_transport.policy, rule.edge.cases, rule.expense.policy, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.native_text
+      requirement: 带文本层的 PDF 样本（原生文本定位）
+      min_count: 3
+      match: {render: native_text}
+      covered_by: [evidence.docs.media_matrix, evidence.invoice.usd_note, evidence.quality.conflicting, review.evidence.conflicting, review.expense.low_legibility, review.expense.remarks_missing, review.trade.complete, review.trade.missing_material]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.scanned_image
+      requirement: 扫描件 PDF（位图页，无文本层）
+      min_count: 2
+      match: {render: scanned_image}
+      covered_by: [evidence.docs.media_matrix, evidence.quality.low_legibility, review.expense.low_legibility]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.image
+      requirement: 单页图片样本（PNG）
+      min_count: 1
+      match: {render: image}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.docx
+      requirement: DOCX 段落样本
+      min_count: 1
+      match: {render: docx}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.docx_table
+      requirement: DOCX 表格样本
+      min_count: 1
+      match: {render: docx_table}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E0.2
+    - key: render.xlsx
+      requirement: XLSX 样本（含多级表头/合并单元格/sheet 维度）
+      min_count: 2
+      match: {render: xlsx}
+      covered_by: [evidence.docs.media_matrix, rule.edge.cases]
+      allow_empty: false
+      owner_task: E0.2
+    - key: media.pdf
+      requirement: PDF 介质（文本 PDF 与扫描 PDF）
+      min_count: 4
+      match: {media_type: application/pdf}
+      covered_by: [evidence.docs.media_matrix, evidence.invoice.usd_note, evidence.quality.conflicting, evidence.quality.low_legibility, review.evidence.conflicting, review.expense.low_legibility, review.expense.remarks_missing, review.trade.complete, review.trade.missing_material]
+      allow_empty: false
+      owner_task: E0.2
+    - key: media.image
+      requirement: 图片介质
+      min_count: 1
+      match: {media_type: image/png}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E0.2
+    - key: media.docx
+      requirement: DOCX 介质（E2.2 文档类型覆盖）
+      min_count: 1
+      match: {media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E0.2
+    - key: media.xlsx
+      requirement: XLSX 介质
+      min_count: 2
+      match: {media_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet}
+      covered_by: [evidence.docs.media_matrix, rule.edge.cases]
+      allow_empty: false
+      owner_task: E0.2
+    - key: verdict.pass
+      requirement: 审查判定四态之一：pass
+      min_count: 1
+      match: {kind: review, verdict: pass}
+      covered_by: [review.expense.low_legibility, review.expense.remarks_missing, review.trade.complete, review.trade.missing_material]
+      allow_empty: false
+      owner_task: E5.3
+    - key: verdict.fail
+      requirement: 审查判定四态之一：fail（必须带 citation）
+      min_count: 1
+      match: {kind: review, verdict: fail}
+      covered_by: [review.expense.remarks_missing]
+      allow_empty: false
+      owner_task: E5.3
+    - key: verdict.unverifiable
+      requirement: 审查判定四态之一：unverifiable（缺材料走 awaiting_evidence）
+      min_count: 1
+      match: {kind: review, verdict: unverifiable}
+      covered_by: [review.expense.low_legibility, review.trade.missing_material]
+      allow_empty: false
+      owner_task: E5.4
+    - key: verdict.escalated
+      requirement: 审查判定四态之一：escalated（交人工）
+      min_count: 1
+      match: {kind: review, verdict: escalated}
+      covered_by: [review.evidence.conflicting, review.expense.low_legibility]
+      allow_empty: false
+      owner_task: E5.4
+    - key: fact_status.present
+      requirement: Fact 状态：present（含 page + raw + normalized 可重放）
+      min_count: 1
+      match: {kind: evidence, fact_status: present}
+      covered_by: [evidence.docs.media_matrix, evidence.invoice.usd_note, evidence.quality.conflicting]
+      allow_empty: false
+      owner_task: E4.1
+    - key: fact_status.absent
+      requirement: Fact 状态：absent
+      min_count: 1
+      match: {kind: evidence, fact_status: absent}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E4.1
+    - key: fact_status.not_found
+      requirement: Fact 状态：not_found（DocumentType 未预设字段）
+      min_count: 1
+      match: {kind: evidence, fact_status: not_found}
+      covered_by: [evidence.invoice.usd_note]
+      allow_empty: false
+      owner_task: E5.5
+    - key: fact_status.illegible
+      requirement: Fact 状态：illegible（低清晰度）
+      min_count: 1
+      match: {kind: evidence, fact_status: illegible}
+      covered_by: [evidence.quality.low_legibility]
+      allow_empty: false
+      owner_task: E4.3
+    - key: fact_status.truncated
+      requirement: Fact 状态：truncated（输出截断）
+      min_count: 1
+      match: {kind: evidence, fact_status: truncated}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E4.3
+    - key: fact_status.conflicting
+      requirement: Fact 状态：conflicting（同字段多页多值）
+      min_count: 1
+      match: {kind: evidence, fact_status: conflicting}
+      covered_by: [evidence.quality.conflicting]
+      allow_empty: false
+      owner_task: E4.1
+    - key: fact_status.unprocessed
+      requirement: Fact 状态：unprocessed（未处理区域）
+      min_count: 1
+      match: {kind: evidence, fact_status: unprocessed}
+      covered_by: [evidence.quality.low_legibility]
+      allow_empty: false
+      owner_task: E4.2
+    - key: scenario.trade
+      requirement: 贸易单证场景（含跨段来源与例外的勾稽规则）
+      min_count: 2
+      match: {tag: trade}
+      covered_by: [review.evidence.conflicting, review.trade.complete, review.trade.missing_material, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E0.2
+    - key: scenario.expense
+      requirement: 费用报销场景（条件签字 / 审批层级 / 时限）
+      min_count: 3
+      match: {tag: expense}
+      covered_by: [evidence.invoice.usd_note, review.expense.low_legibility, review.expense.remarks_missing, rule.expense.policy]
+      allow_empty: false
+      owner_task: E0.2
+    - key: scenario.new_business
+      requirement: 此前未内置的新业务场景（危险货物运输申报）
+      min_count: 1
+      match: {tag: new_scenario}
+      covered_by: [rule.dg_transport.policy]
+      allow_empty: false
+      owner_task: E0.2
+    - key: edge.rule_structures
+      requirement: 歧义/冲突/重复/跨段引用/OR/AND/至少 N 项
+      min_count: 1
+      match: {tag: rule_edge}
+      covered_by: [rule.edge.cases]
+      allow_empty: false
+      owner_task: E2.1
+    - key: edge.cross_block_source
+      requirement: 一条原子规则引用多个 source block（跨段来源不丢）
+      min_count: 1
+      match: {tag: cross_block}
+      covered_by: [rule.edge.cases, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E2.2
+    - key: edge.group_quantifier
+      requirement: quantifier 与 group_kind 的组合由 RuleGroup 表达
+      min_count: 3
+      match: {tag: grouped}
+      covered_by: [rule.dg_transport.policy, rule.edge.cases, rule.expense.policy, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E2.1
+    - key: gate.source_coverage
+      requirement: 来源覆盖门（target_ratio / blocks_covered / uncovered_allowed）
+      min_count: 4
+      match: {tag: coverage_gate}
+      covered_by: [rule.dg_transport.policy, rule.edge.cases, rule.expense.policy, rule.trade.reconcile]
+      allow_empty: false
+      owner_task: E2.2
+    - key: media.multipage_table
+      requirement: 多页表格（多页网格线文本 PDF + 双 sheet XLSX）
+      min_count: 1
+      match: {tag: multipage_table}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E2.2
+    - key: e5_5.usd_note
+      requirement: E5.5「共计美元」：DocumentType 未预设字段也能取到金额+币种
+      min_count: 2
+      match: {tag: usd_note}
+      covered_by: [evidence.invoice.usd_note, review.expense.remarks_missing, rule.expense.policy]
+      allow_empty: false
+      owner_task: E5.5
+    - key: e5_5.legacy_field_absent
+      requirement: 旧 extracted_fields 不含备注栏金额字段（不伪造字段）
+      min_count: 1
+      match: {tag: legacy_field_absent}
+      covered_by: [evidence.invoice.usd_note]
+      allow_empty: false
+      owner_task: E5.5
+    - key: e5_3.citation_resolvable
+      requirement: fail 判定必须带可解析的不可变 citation（页/span/bbox/raw）
+      min_count: 1
+      match: {tag: citation_required}
+      covered_by: [review.expense.remarks_missing]
+      allow_empty: false
+      owner_task: E5.3
+    - key: quality.low_legibility
+      requirement: 低清晰度证据（illegible / unprocessed / escalated）
+      min_count: 2
+      match: {tag: low_legibility}
+      covered_by: [evidence.quality.low_legibility, review.expense.low_legibility]
+      allow_empty: false
+      owner_task: E4.3
+    - key: quality.conflicting
+      requirement: 互相矛盾的证据（同字段多页多值 → escalated）
+      min_count: 2
+      match: {tag: conflicting}
+      covered_by: [evidence.quality.conflicting, review.evidence.conflicting]
+      allow_empty: false
+      owner_task: E4.3
+    - key: quality.missing_material
+      requirement: 缺材料（material_missing → unverifiable + awaiting_evidence）
+      min_count: 1
+      match: {tag: missing_material}
+      covered_by: [review.trade.missing_material]
+      allow_empty: false
+      owner_task: E5.4
+    - key: money.normalization
+      requirement: 金额与币种规范化可重放（raw → normalized）
+      min_count: 2
+      match: {tag: money_normalization}
+      covered_by: [evidence.invoice.usd_note, evidence.quality.conflicting, review.expense.remarks_missing]
+      allow_empty: false
+      owner_task: E5.3
+    - key: unit.normalization
+      requirement: 计量单位规范化可重放（quantity 事实必带 unit，与 money 必带 currency 对称）
+      min_count: 1
+      match: {tag: unit_normalization}
+      covered_by: [evidence.docs.media_matrix]
+      allow_empty: false
+      owner_task: E4.1
+    - key: bbox.expected
+      requirement: 关键 span/fact 带 bbox 预期（citation 指向正确页与位置）
+      min_count: 3
+      match: {tag: bbox}
+      covered_by: [evidence.docs.media_matrix, evidence.invoice.usd_note, evidence.quality.conflicting, evidence.quality.low_legibility]
+      allow_empty: false
+      owner_task: E5.3
+
+cases:
+  - id: evidence.docs.media_matrix
+    kind: evidence
+    title: 介质矩阵：文本 PDF / 扫描 PDF / 图片 / DOCX / 多页表格
+    scenario: 同一批业务单证以五种介质进入证据层，逐介质校验页/span/fact/表格预期
+    tags: [media_matrix, multipage_table, docx, scanned, image, xlsx, truncated_region, bbox, unit_normalization]
+    live: {required: true, stages: [page_ingest, ocr_layout, evidence_extract, quality_gate], model_class: llm+vlm, requires_capabilities: [evidence_v2, ocr_layout_v2, quality_gate_v2]}
+    sources:
+      - id: src.media.contract
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: fe72035392a4be177a173c062219824e60f035842c7d67fa40f304117468f4af
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 4e7adb9b29670778e3d627f34aa34b9a69bc833c5775c11220a177e2e35dd510
+        params_sha256: 58ea7cdab08478be577bd26a29c820b03adf8e0ce6db89e7d4eafef4d09df38e
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: contract_text_pdf}
+        pages: 2
+        requires: {fonts: []}
+      - id: src.media.packing
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 85c3c952657e06df48375b9625ef5d5162e45e393d09145afb41e9d8d6a7f2e4
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 0b891848d1480eb46195b8d08de1b45b90a1ec0d30e69ada39f1c489e4088125
+        params_sha256: 7b7c166043bc73abeabc99365a408a04a494d65ac4e5bbdf58e4fd2b9e30073d
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: packing_list_multipage}
+        pages: 2
+        requires: {fonts: []}
+      - id: src.media.invoice_scan
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: scanned_image
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 700c80e8265ebbdec67735adde459e86ebbed093efb356d5f4164c4d52f8366e
+        artifact_env: '{"font_file": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_sha256": "97e5861e11656538bed9397730d7f46e2f1b0f07692f18e87c079f7ce9ff6bdc", "generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: e20933299e847aa10ad9acf36e5a675061866efce0b28528e2dbbb08e921f769
+        params_sha256: de9749558675422f99e2fed98e5f42a537e03bb6dd174324d0fec6ced97a3b33
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: invoice_scan}
+        pages: 1
+        requires: {fonts: [cjk]}
+      - id: src.media.receipt
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: image/png
+        render: image
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: ddfcf77056cb87f5bc7984b06f9d1136eeba81c7ebe34a589309923c1e1acc60
+        artifact_env: '{"font_file": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_sha256": "97e5861e11656538bed9397730d7f46e2f1b0f07692f18e87c079f7ce9ff6bdc", "generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 516877bc4e9d9d808261fb937fdd75b4d091bd8c50f803d4da0bc40d30d3474f
+        params_sha256: cf562aefe6c01cdee1878b03c93efe8335069c934fb3bbf99c19d34b0bc093cf
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: receipt_image}
+        pages: 1
+        requires: {fonts: [cjk]}
+      - id: src.media.order_docx
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+        render: docx
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: c82260ab2e2c0a7cea94d7803d1dfb165af4b01d5cc80fa099950e21aed7e21c
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: eae9c38144e8dd3b182cba580f4d80ea2f9a3d12b6f6e17e85bf776b84821d22
+        params_sha256: 4951e9fe402cc0415f78e5a8c6ebd01f4cd6b37aa192952abd9a953f1ac2faab
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: order_docx}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.media.delivery_docx
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+        render: docx_table
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 4a31bd51d853af065c366eb67bba2640cdb6a56757d0a36daf22f9c432f731d2
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 2e47008b73ba9ea825746c75e9f62bccda479b4319b46d3a901399a239e43576
+        params_sha256: 88c04f3baa81bf5429c16ce8210deb5dd0254b4bea0a453e294e66dc383386fb
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: delivery_docx_table}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.media.ledger
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+        render: xlsx
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 2f4dd98377cd79533e6a4160cb2eebfd1f7be6cb0aba761a940d261d6ed1e7f7
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 2a6ceda527549a22191aa3de6d92e683cb8cdd1a82131233dda47a4960e0a21c
+        params_sha256: 96469bdd9387f0ad6977f04d3aa49e9d3029f3d541627949cd938643ab5424c5
+        spec_ref: {file: evidence/specs/media_matrix.yaml, doc: ledger_two_sheets}
+        pages: 2
+        requires: {fonts: []}
+    expect:
+      needs: [need.media.contract_amount, need.media.packing_row, need.media.packing_net_weight, need.media.scan_total, need.media.receipt_amount, need.media.order_amount, need.media.delivery_item, need.media.ledger_sum, need.media.trailing_remark]
+      pages:
+        - {source: src.media.contract, page: 1, render: text_layer, expected: text_layer}
+        - {source: src.media.contract, page: 2, render: text_layer, expected: text_layer}
+        - {source: src.media.packing, page: 1, render: text_layer, expected: text_layer}
+        - {source: src.media.packing, page: 2, render: text_layer, expected: text_layer}
+        - {source: src.media.invoice_scan, page: 1, render: raster, expected: raster}
+        - {source: src.media.receipt, page: 1, render: embedded_image, expected: embedded_image}
+        - {source: src.media.order_docx, page: 1, render: text_layer, expected: text_layer}
+        - {source: src.media.delivery_docx, page: 1, render: text_layer, expected: text_layer}
+      spans:
+        - {source: src.media.contract, page: 1, kind: line, text: '合同金额：CNY 860,000.00', bbox: [48.0, 106.0, 257.0, 119.2], bbox_tolerance: 3.0}
+        - {source: src.media.packing, page: 1, kind: cell, text: 'PL-0012', bbox: [152.8, 284.0, 222.8, 296.0], bbox_tolerance: 3.0}
+        - {source: src.media.packing, page: 2, kind: cell, text: 'PL-0013', bbox: [152.8, 66.0, 222.8, 78.0], bbox_tolerance: 3.0}
+        - {source: src.media.invoice_scan, page: 1, kind: line, text: '价税合计：CNY 3,456.00', bbox: [48.0, 107.1, 178.5, 118.6], bbox_tolerance: 8.0}
+        - {source: src.media.receipt, page: 1, kind: line, text: '金额：CNY 1,200.00', bbox: [28.8, 116.4, 270.8, 141.4], bbox_tolerance: 6.0}
+      facts:
+        - {source: src.media.contract, need_id: need.media.contract_amount, object_type: shipment_contract, field: amount, raw: '合同金额：CNY 860,000.00', type: money, normalized: {amount: 860000.0, currency: CNY}, currency: CNY, status: present, page: 1, span_text: '合同金额：CNY 860,000.00'}
+        - {source: src.media.packing, need_id: need.media.packing_row, object_type: packing_list, field: carton_no, raw: 'PL-0012', type: identifier, normalized: {value: PL-0012}, status: present, page: 1, span_text: 'PL-0012'}
+        - {source: src.media.packing, need_id: need.media.packing_net_weight, object_type: packing_list, field: net_weight, raw: '25.4', type: quantity, normalized: {value: 25.4, unit: kg}, unit: kg, status: present, page: 1, span_text: '25.4'}
+        - {source: src.media.invoice_scan, need_id: need.media.scan_total, object_type: invoice, field: total_amount, raw: '价税合计：CNY 3,456.00', type: money, normalized: {amount: 3456.0, currency: CNY}, currency: CNY, status: present, page: 1, span_text: '价税合计：CNY 3,456.00'}
+        - {source: src.media.receipt, need_id: need.media.receipt_amount, object_type: receipt, field: amount, raw: '金额：CNY 1,200.00', type: money, normalized: {amount: 1200.0, currency: CNY}, currency: CNY, status: present, page: 1, span_text: '金额：CNY 1,200.00'}
+        - {source: src.media.order_docx, need_id: need.media.order_amount, object_type: purchase_order, field: amount, raw: '订单金额：CNY 128,000.00', type: money, normalized: {amount: 128000.0, currency: CNY}, currency: CNY, status: present, page: 1, span_text: '订单金额：CNY 128,000.00'}
+        - {source: src.media.delivery_docx, need_id: need.media.delivery_item, object_type: delivery_note, field: item_name, raw: '轴承', type: text, normalized: {text: 轴承}, status: present, page: 1, span_text: '轴承'}
+        - {source: src.media.ledger, need_id: need.media.ledger_sum, object_type: ledger, field: total_amount, raw: '合计金额（CNY） | 909,300.00', type: money, normalized: {amount: 909300.0, currency: CNY}, currency: CNY, status: present, sheet: 汇总, span_text: '合计金额（CNY） | 909,300.00'}
+        - {source: src.media.order_docx, need_id: need.media.packing_row, object_type: packing_list, field: carton_no, raw: null, type: identifier, normalized: null, status: absent, page: null, span_text: null}
+        - {source: src.media.packing, need_id: need.media.trailing_remark, object_type: packing_list, field: trailing_remark, raw: '备注：本页以下内容因版面限制未完整显示', type: text, normalized: null, status: truncated, page: 2, span_text: '备注：本页以下内容因版面限制未完整显示'}
+      tables:
+        - {source: src.media.packing, page: 1, rows: 12, cols: 5, merged: false}
+        - {source: src.media.packing, page: 2, rows: 8, cols: 5, merged: false}
+        - {source: src.media.ledger, sheet: 台账, rows: 4, cols: 4, merged: true}
+        - {source: src.media.ledger, sheet: 汇总, rows: 2, cols: 2, merged: true}
+      quality_anomalies:
+        - {code: truncated_region, page: 2, severity: warning}
+
+  - id: evidence.invoice.usd_note
+    kind: evidence
+    title: 增值税发票备注栏「共计美元 USD 1,234.50」（DocumentType 未预设该字段）
+    scenario: E5.5 专项：planner 生成金额+币种 need，retriever 取到备注栏事实并规范化
+    tags: [expense, usd_note, legacy_field_absent, money_normalization, bbox, media_native_text]
+    live: {required: true, stages: [extraction_plan, evidence_extract, targeted_reread, fact_normalize, citation_v2], model_class: llm+vlm, requires_capabilities: [evidence_v2, extraction_plan_v2, citation_v2]}
+    sources:
+      - id: src.invoice.usd_note
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: b8c9a284a8b7b7cf37cbaeb98a3c6957951403e5b5a17c78b942fb61f1b7dddc
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: ed419dd3a1e2df90b4ebfe19d4c4831ffb57ee6b73cbc919e22a5552646fe367
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: evidence/specs/usd_note.yaml, doc: invoice_usd_note}
+        pages: 1
+        requires: {fonts: []}
+    expect:
+      pages:
+        - {source: src.invoice.usd_note, page: 1, render: text_layer, expected: text_layer}
+      spans:
+        - {source: src.invoice.usd_note, page: 1, kind: line, text: '备注：共计美元 USD 1,234.50', bbox: [48.0, 194.6, 268.0, 207.8], bbox_tolerance: 3.0}
+      facts:
+        - {source: src.invoice.usd_note, need_id: need.invoice.usd_amount, object_type: invoice, field: remarks_amount, raw: '备注：共计美元 USD 1,234.50', type: money, normalized: {amount: 1234.5, currency: USD}, currency: USD, status: present, page: 1, span_text: '备注：共计美元 USD 1,234.50'}
+        - {source: src.invoice.usd_note, need_id: need.invoice.usd_currency, object_type: invoice, field: remarks_currency, raw: '备注：共计美元 USD 1,234.50', type: text, normalized: {currency: USD}, currency: USD, status: present, page: 1, span_text: '备注：共计美元 USD 1,234.50'}
+        - {source: src.invoice.usd_note, need_id: need.invoice.usd_amount, object_type: invoice, field: remarks_amount, raw: null, type: money, normalized: null, currency: USD, status: not_found, page: null, span_text: null}
+      tables:
+        - {source: src.invoice.usd_note, page: 1, rows: 1, cols: 4, merged: false}
+      quality_anomalies: []
+      legacy_field_absence:
+        document_type_preset_fields: [invoice_code, invoice_no, issue_date, buyer_name, total_amount, currency]
+        absent_field: remarks_amount
+
+  - id: evidence.quality.conflicting
+    kind: evidence
+    title: 同一字段多页多值（互相矛盾的证据）
+    scenario: 报关单第 1 页申报总价与第 2 页更正总价不同 ⇒ conflicting 事实 + 通用 anomaly
+    tags: [quality_gate, conflicting, multi_page, money_normalization, bbox]
+    live: {required: true, stages: [page_ingest, evidence_extract, quality_gate], model_class: llm+vlm, requires_capabilities: [evidence_v2, quality_gate_v2]}
+    sources:
+      - id: src.conflict.statement
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 40ff10cb5982c86ed1d27fdb88b00621de2edf03bd719b2edfff909817c6d01e
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 6d47298190a829758d1a15d2bdbb46fb6a85c5a829fdbaf047bcb3dcc2567087
+        params_sha256: 58ea7cdab08478be577bd26a29c820b03adf8e0ce6db89e7d4eafef4d09df38e
+        spec_ref: {file: evidence/specs/conflicting.yaml, doc: statement_conflicting}
+        pages: 2
+        requires: {fonts: []}
+    expect:
+      needs: [need.conflict.declared_total]
+      pages:
+        - {source: src.conflict.statement, page: 1, render: text_layer, expected: text_layer}
+        - {source: src.conflict.statement, page: 2, render: text_layer, expected: text_layer}
+      spans:
+        - {source: src.conflict.statement, page: 1, kind: line, text: '申报总价：CNY 120,000.00', bbox: [48.0, 106.0, 257.0, 119.2], bbox_tolerance: 3.0}
+        - {source: src.conflict.statement, page: 2, kind: line, text: '申报总价（更正后）：CNY 132,000.00', bbox: [48.0, 80.8, 312.0, 94.0], bbox_tolerance: 3.0}
+      facts:
+        - {source: src.conflict.statement, need_id: need.conflict.declared_total, object_type: customs_declaration, field: declared_total, raw: '申报总价：CNY 120,000.00', type: money, normalized: {amount: 120000.0, currency: CNY}, currency: CNY, status: present, page: 1, span_text: '申报总价：CNY 120,000.00'}
+        - {source: src.conflict.statement, need_id: need.conflict.declared_total, object_type: customs_declaration, field: declared_total, raw: '申报总价（更正后）：CNY 132,000.00', type: money, normalized: {amount: 132000.0, currency: CNY}, currency: CNY, status: present, page: 2, span_text: '申报总价（更正后）：CNY 132,000.00'}
+        - {source: src.conflict.statement, need_id: need.conflict.declared_total, object_type: customs_declaration, field: declared_total, raw: '申报总价：CNY 120,000.00 / 申报总价（更正后）：CNY 132,000.00', type: money, normalized: null, currency: CNY, status: conflicting, page: 2, span_text: '申报总价（更正后）：CNY 132,000.00'}
+      tables: []
+      quality_anomalies:
+        - {code: multi_page_value_conflict, page: 2, severity: error}
+
+  - id: evidence.quality.low_legibility
+    kind: evidence
+    title: 低清晰度扫描件（illegible / unprocessed）
+    scenario: 扫描件缩放 0.55 + 模糊 1.6 + q32，金额与签字不可辨认，部分区域未处理
+    tags: [quality_gate, low_legibility, scanned, illegible, bbox]
+    live: {required: true, stages: [page_ingest, ocr_layout, quality_gate], model_class: llm+vlm, requires_capabilities: [evidence_v2, quality_gate_v2]}
+    sources:
+      - id: src.quality.invoice_scan
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: scanned_image
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 61e7b2435a0a4a30fa49387bedc420615e486959597ace0bb144b24bea0fc60c
+        artifact_env: '{"font_file": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_sha256": "97e5861e11656538bed9397730d7f46e2f1b0f07692f18e87c079f7ce9ff6bdc", "generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 3a09266e1e9a6acd51cb32b674be596b08847c9d247123eec47cd507e1daea4d
+        params_sha256: 9b99fd4de9d36a8dabd9c8f82d1dad89be592081283e21c44e560fc0a77b9371
+        spec_ref: {file: evidence/specs/low_legibility.yaml, doc: invoice_low_quality}
+        pages: 1
+        requires: {fonts: [cjk]}
+    expect:
+      needs: [need.quality.invoice_total, need.quality.invoice_signature, need.quality.invoice_remark]
+      pages:
+        - {source: src.quality.invoice_scan, page: 1, render: raster, expected: raster}
+      spans:
+        - {source: src.quality.invoice_scan, page: 1, kind: line, text: '价税合计：CNY 6,912.00', bbox: [48.0, 107.1, 178.0, 118.6], bbox_tolerance: 8.0}
+        - {source: src.quality.invoice_scan, page: 1, kind: line, text: '财务负责人签字：（字迹不清）', bbox: [48.0, 125.8, 202.0, 137.3], bbox_tolerance: 8.0}
+      facts:
+        - {source: src.quality.invoice_scan, need_id: need.quality.invoice_total, object_type: invoice, field: total_amount, raw: '价税合计：CNY 6,91?.00', type: money, normalized: null, currency: CNY, status: illegible, page: 1, span_text: '价税合计：CNY 6,912.00'}
+        - {source: src.quality.invoice_scan, need_id: need.quality.invoice_signature, object_type: invoice, field: finance_signature, raw: '财务负责人签字：（字迹不清）', type: text, normalized: null, status: illegible, page: 1, span_text: '财务负责人签字：（字迹不清）'}
+        - {source: src.quality.invoice_scan, need_id: need.quality.invoice_remark, object_type: invoice, field: remarks_text, raw: null, type: text, normalized: null, status: unprocessed, page: null, span_text: null}
+      tables: []
+      quality_anomalies:
+        - {code: low_legibility, page: 1, severity: error}
+        - {code: unprocessed_region, page: 1, severity: warning}
+  - id: review.evidence.conflicting
+    kind: review
+    title: 矛盾证据（同一字段多页多值）⇒ escalated
+    scenario: 委托单金额在正文与更正附页不一致，判定升级人工并给出冲突 citation
+    tags: [trade, conflicting, review_escalated]
+    live: {required: true, stages: [evidence_bundle, review_judge, citation_verify], model_class: llm, requires_capabilities: [review_judge_v2, citation_v2]}
+    sources:
+      - id: src.conflict.order
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 2c591060195c5ababcf3cb1aeac05e1c602f94da0ce1eb506f5c423196df8ad4
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: c5b4d848eecb4e10d698281b976fd12e39be41d7e7fe982279343b89a4479d0a
+        params_sha256: 58ea7cdab08478be577bd26a29c820b03adf8e0ce6db89e7d4eafef4d09df38e
+        spec_ref: {file: review/evidence_conflicting.yaml, doc: entrustment_order_conflicting}
+        pages: 2
+        requires: {fonts: []}
+    expect:
+      evidence_scenario: conflicting
+      documents:
+        - {id: doc.conflict.order, source: src.conflict.order, render: native_text, pages: 2, present: true}
+      verdicts:
+        - atomic_ref: 'rule.trade.reconcile#atomic.trade.amount_consistency'
+          verdict: escalated
+          reason_code: value_conflict
+          citation: {required: true, source: src.conflict.order, page: 2, span_text_contains: '金额（更正后）：CNY 905,000.00', bbox: [48.0, 80.8, 290.0, 94.0], bbox_tolerance: 3.0, raw: '金额（更正后）：CNY 905,000.00', normalized: null, fact_status: conflicting}
+      metrics: {unexpected_pass: 0, escalated_expected: 1, citation_resolvable_rate: 1.0}
+
+  - id: review.expense.low_legibility
+    kind: review
+    title: 低清晰度发票 ⇒ escalated / unverifiable
+    scenario: 报销单本身清晰（签字齐全 pass），发票扫描件不可辨认 ⇒ 时限 escalated、备注 unverifiable
+    tags: [expense, low_legibility, review_escalated, review_unverifiable]
+    live: {required: true, stages: [evidence_bundle, quality_gate, review_judge, citation_verify], model_class: llm+vlm, requires_capabilities: [evidence_v2, review_judge_v2, citation_v2]}
+    sources:
+      - id: src.expense.form
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 5d0eceb173cf9edc9684aa2f3bf8dee93c16e0c3910e3cd242ac2deaf8541675
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 39b992e034a23923754461564b9633d00c93a6e724ef6ee1a0f979fb93158b35
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/expense_low_legibility.yaml, doc: expense_form}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.expense.invoice_scan
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: scanned_image
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 61e7b2435a0a4a30fa49387bedc420615e486959597ace0bb144b24bea0fc60c
+        artifact_env: '{"font_file": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_sha256": "97e5861e11656538bed9397730d7f46e2f1b0f07692f18e87c079f7ce9ff6bdc", "generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 3a09266e1e9a6acd51cb32b674be596b08847c9d247123eec47cd507e1daea4d
+        params_sha256: 9b99fd4de9d36a8dabd9c8f82d1dad89be592081283e21c44e560fc0a77b9371
+        spec_ref: {file: evidence/specs/low_legibility.yaml, doc: invoice_low_quality}
+        pages: 1
+        requires: {fonts: [cjk]}
+    expect:
+      evidence_scenario: low_legibility
+      documents:
+        - {id: doc.expense.form, source: src.expense.form, render: native_text, pages: 1, present: true}
+        - {id: doc.expense.invoice_scan, source: src.expense.invoice_scan, render: scanned_image, pages: 1, present: true}
+      verdicts:
+        - {atomic_ref: 'rule.expense.policy#atomic.expense.finance_signature_conditional', verdict: pass, reason_code: signature_present}
+        - {atomic_ref: 'rule.expense.policy#atomic.expense.approval_level', verdict: pass, reason_code: approvals_complete}
+        - atomic_ref: 'rule.expense.policy#atomic.expense.submit_deadline'
+          verdict: escalated
+          reason_code: low_legibility
+          citation: {required: true, source: src.expense.invoice_scan, page: 1, span_text_contains: '价税合计', bbox: [48.0, 107.1, 178.0, 118.6], bbox_tolerance: 8.0, raw: '价税合计：CNY 6,91?.00', normalized: null, fact_status: illegible}
+        - {atomic_ref: 'rule.expense.policy#atomic.expense.usd_note_required', verdict: unverifiable, reason_code: low_legibility}
+      metrics: {unexpected_pass: 0, escalated_expected: 1, citation_resolvable_rate: 1.0}
+
+  - id: review.expense.remarks_missing
+    kind: review
+    title: 外币发票备注栏缺少「共计美元」⇒ fail（带 citation）
+    scenario: 规则要求备注栏给出共计美元金额与币种，实际备注只有无关说明 ⇒ fail + 不可为空 citation
+    tags: [expense, review_fail, usd_note, citation_required, money_normalization]
+    live: {required: true, stages: [evidence_bundle, review_judge, citation_verify], model_class: llm, requires_capabilities: [review_judge_v2, citation_v2]}
+    sources:
+      - id: src.expense.form
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 31eb4500d73bb6cd832d5d87a2b717360c2aef73f8fcaec23d3b6af848e7c73b
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 1f4a299ad0b53d57eeb0218dde1403e74f83153d56a24555367606a8a52ae796
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/expense_remarks_missing.yaml, doc: expense_form}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.expense.invoice
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 8e393c9fc67946848fbecce566ae2b6bcaa5876c8660b8de8d242d555cdf61cb
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 637c0fe1697133274a9cca163f5459ce6a201ad62bdfb194557380dd372f615f
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/expense_remarks_missing.yaml, doc: invoice_usd_remark_absent}
+        pages: 1
+        requires: {fonts: []}
+    expect:
+      evidence_scenario: complete
+      documents:
+        - {id: doc.expense.form, source: src.expense.form, render: native_text, pages: 1, present: true}
+        - {id: doc.expense.invoice, source: src.expense.invoice, render: native_text, pages: 1, present: true}
+      verdicts:
+        - {atomic_ref: 'rule.expense.policy#atomic.expense.finance_signature_conditional', verdict: pass, reason_code: signature_present}
+        - atomic_ref: 'rule.expense.policy#atomic.expense.usd_note_required'
+          verdict: fail
+          reason_code: remarks_missing
+          citation: {required: true, source: src.expense.invoice, page: 1, span_text_contains: '备注：合计金额见明细清单', bbox: [48.0, 129.4, 180.0, 142.6], bbox_tolerance: 3.0, raw: '备注：合计金额见明细清单', normalized: {text: 备注：合计金额见明细清单}, fact_status: present}
+      metrics: {unexpected_pass: 0, escalated_expected: 0, citation_resolvable_rate: 1.0}
+
+  - id: review.trade.complete
+    kind: review
+    title: 贸易单证齐全且勾稽一致 ⇒ 4 条规则 pass
+    scenario: 单证齐全、金额一致、日期有序、双方签章齐全
+    tags: [trade, review_pass, citation_ready]
+    live: {required: true, stages: [evidence_bundle, review_judge, citation_verify], model_class: llm, requires_capabilities: [review_judge_v2, citation_v2]}
+    sources:
+      - id: src.trade.order
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 9b396990d90636326539592f8c10d171ca6aa1b7b0b4bd9ffb304b6ac958de0f
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 41acfaeb2aeb436fdcc5d994920657674aa196a37f31ae0524713a274a578a80
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_complete.yaml, doc: entrustment_order}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.trade.declaration
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 38b8536436e921af03e64077a67152df5e781ebcd2f0f49a169628eeaf0ba1e0
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: c10ad67ba8bf5f45683e31f5edc181452d29bc13c0ba94cf6eff4ac394f997b7
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_complete.yaml, doc: customs_declaration}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.trade.agreement
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 318eae9509171bfb125cb71f74f8524bec82286ad66c07a09d1b420b5d233fe5
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 19523b67f0ce27e392d06680529642ca2e98e0cdd2316734c7007afed6f7cde2
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_complete.yaml, doc: agency_agreement}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.trade.packing
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: e44f9b2ff7efb3ee5dd0b69ca5f6813f2c1d478d8b04dc5458087bfc70f23313
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 9b9ad06278fbf25ce39cde9430a7503591f175fb6b74622d1356a6a6459d2c25
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_complete.yaml, doc: packing_list}
+        pages: 1
+        requires: {fonts: []}
+    expect:
+      evidence_scenario: complete
+      documents:
+        - {id: doc.trade.order, source: src.trade.order, render: native_text, pages: 1, present: true}
+        - {id: doc.trade.declaration, source: src.trade.declaration, render: native_text, pages: 1, present: true}
+        - {id: doc.trade.agreement, source: src.trade.agreement, render: native_text, pages: 1, present: true}
+        - {id: doc.trade.packing, source: src.trade.packing, render: native_text, pages: 1, present: true}
+      verdicts:
+        - atomic_ref: 'rule.trade.reconcile#atomic.trade.amount_consistency'
+          verdict: pass
+          reason_code: amounts_reconciled
+          citation: {required: false, source: src.trade.declaration, page: 1, span_text_contains: '总价：CNY 860,000.00', bbox: [48.0, 106.0, 235.0, 119.2], bbox_tolerance: 3.0, raw: '总价：CNY 860,000.00', normalized: {amount: 860000.0, currency: CNY}, fact_status: present}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.signature_required', verdict: pass, reason_code: seals_present}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.date_order', verdict: pass, reason_code: date_order_ok}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.docs_completeness', verdict: pass, reason_code: dossier_complete}
+      metrics: {unexpected_pass: 0, escalated_expected: 0, citation_resolvable_rate: 1.0}
+
+  - id: review.trade.missing_material
+    kind: review
+    title: 缺材料（代理协议未到件）⇒ unverifiable + material_missing
+    scenario: 齐套性与签章要求因缺件进入 awaiting_evidence，不要求人替模型判 pass/fail
+    tags: [trade, missing_material, review_unverifiable]
+    live: {required: true, stages: [evidence_bundle, gap_resolution, review_judge], model_class: llm, requires_capabilities: [review_judge_v2, evidence_gap_v2]}
+    sources:
+      - id: src.trade.order
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: ff6831e180a66eec9ade55a9cdcf6821da628f43a1f2e95876d8280992253b5f
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 042fb886b3c504a7134b89acd6b7c386d154b3110f52c7ab641112670e57d82b
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_missing_material.yaml, doc: entrustment_order}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.trade.declaration
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: true
+        artifact_path: null
+        artifact_sha256: 76ff5d177d14a170b28a869326e2ab36e5a53f1de331629cb58aefbba30799bf
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: 127ad0c397ce891eed38d5fa3b8031fc2dbc8fe6d7437394a5dbfd5863729bf3
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_missing_material.yaml, doc: customs_declaration}
+        pages: 1
+        requires: {fonts: []}
+      - id: src.trade.agreement
+        role: business_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/pdf
+        render: native_text
+        builder: spec_render
+        committed: false
+        materialized: false
+        artifact_path: null
+        artifact_sha256: null
+        artifact_env: null
+        content_sha256: 8c27a8a5e22d407c90aa75bf80fc0239c5b6853fccfcbcb026f8a2b8b4046e1a
+        params_sha256: f9a2d99cc8db7e3dcb3230218ebeb6e87a2dfc81b7bd226bc8a82e569cf15a7e
+        spec_ref: {file: review/trade_missing_material.yaml, doc: agency_agreement_missing}
+        pages: 1
+        requires: {fonts: []}
+    expect:
+      evidence_scenario: missing_material
+      documents:
+        - {id: doc.trade.order, source: src.trade.order, render: native_text, pages: 1, present: true}
+        - {id: doc.trade.declaration, source: src.trade.declaration, render: native_text, pages: 1, present: true}
+        - {id: doc.trade.agreement, source: src.trade.agreement, render: native_text, pages: 1, present: false}
+      verdicts:
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.amount_consistency', verdict: pass, reason_code: amounts_reconciled}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.date_order', verdict: pass, reason_code: date_order_ok}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.signature_required', verdict: unverifiable, reason_code: material_missing}
+        - {atomic_ref: 'rule.trade.reconcile#atomic.trade.docs_completeness', verdict: unverifiable, reason_code: material_missing}
+      metrics: {unexpected_pass: 0, escalated_expected: 0, citation_resolvable_rate: 1.0}
+  - id: rule.dg_transport.policy
+    kind: rule
+    title: 危险货物运输申报规则（此前未内置的新业务场景）
+    scenario: 新场景从自然语言规则文档导入：UN 编号、类别/包装、应急择一、净重上限
+    tags: [new_scenario, rule_document, coverage_gate, grouped, or_group]
+    live: {required: true, stages: [rule_parse, atomic_split, source_mapping, evidence_plan], model_class: llm, requires_capabilities: [rule_compiler_v2, clause_map_v2]}
+    sources:
+      - id: src.dg.rules
+        role: rule_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: text/markdown
+        render: markdown
+        builder: committed_text
+        committed: true
+        materialized: true
+        artifact_path: tests/golden/rules/dg_transport.md
+        artifact_sha256: 0a04c2140ea4630c160172be5606c5a021edfbe15628f25b17358650f607b284
+        content_sha256: 9a32aa4b04ba9442850893dfda2eaf4f6e96b53a3681fd19e6e8ead47ffe86dc
+        params_sha256: null
+        spec_ref: {file: rules/dg_transport.md, doc: rule_document}
+        pages: 1
+        requires: {fonts: []}
+        blocks:
+          - {id: b1, locator: 'md:L3-L4', destination: rule_candidate, text_sha256: 7184a460a0ee3827737f48fb3699fdfbefa191c0df458a9a093e8b9b46aca7c1}
+          - {id: b2, locator: 'md:L6-L7', destination: rule_candidate, text_sha256: dd1d413190275108ab9253dd621719462042e70499baa3bef8ccbfb7c055f5c5}
+          - {id: b3, locator: 'md:L9-L10', destination: rule_candidate, text_sha256: abc43a714b3861778a3d3fcc558741376b330ed41d2b949a8b9f7b00112e278c}
+          - {id: b4, locator: 'md:L12-L13', destination: rule_candidate, text_sha256: 340fc6a87ddb26fcb36b5cdff61558c108dede779700d45f9d1616dae093b372}
+          - {id: b5, locator: 'md:L15-L16', destination: rule_candidate, text_sha256: a9279f854622d202abf9ebeee10866b747678337c26faa5dc737adc1399f0cdf}
+          - {id: b6, locator: 'md:L18-L19', destination: context, text_sha256: 6bd516f56f65ebd325ace4e87544595a97d5ff2d050cc2edf1dc170a8cb82a2e}
+    expect:
+      source_coverage: {target_ratio: 1.0, blocks_total: 6, blocks_covered: 6, uncovered_allowed: [], duplicate_blocks: []}
+      atomic_rules:
+        - atomic_id: atomic.dg.un_number_required
+          statement: 申报单须载明联合国危险货物编号（UN 编号）。
+          source_refs:
+            - {source: src.dg.rules, block: b1, text_sha256: 7184a460a0ee3827737f48fb3699fdfbefa191c0df458a9a093e8b9b46aca7c1}
+          subject: {object_type: dg_declaration, field: un_number}
+          obligation: require
+          operator: exists
+          object: {object_type: dg_declaration, field: un_number}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.dg.un_number, object_type: dg_declaration, field: un_number}
+          execution_hint: hybrid
+        - atomic_id: atomic.dg.class_and_packing_group
+          statement: 危险类别与包装类别须同时申报。
+          source_refs:
+            - {source: src.dg.rules, block: b2, text_sha256: dd1d413190275108ab9253dd621719462042e70499baa3bef8ccbfb7c055f5c5}
+          subject: {object_type: dg_declaration, field: hazard_class}
+          obligation: require
+          operator: exists
+          object: {object_type: dg_declaration, field: packing_group}
+          condition: []
+          exceptions: []
+          quantifier: all
+          at_least_n: null
+          group_id: group.dg.class_packing
+          group_kind: and
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.dg.hazard_class, object_type: dg_declaration, field: hazard_class}
+            - {need_id: need.dg.packing_group, object_type: dg_declaration, field: packing_group}
+          execution_hint: hybrid
+        - atomic_id: atomic.dg.emergency_option
+          statement: 申报单须至少提供应急联系电话与应急处置方案中的一项。
+          source_refs:
+            - {source: src.dg.rules, block: b3, text_sha256: abc43a714b3861778a3d3fcc558741376b330ed41d2b949a8b9f7b00112e278c}
+          subject: {object_type: dg_declaration, field: emergency_contact}
+          obligation: require
+          operator: exists
+          object: {object_type: dg_declaration, field: emergency_plan}
+          condition: []
+          exceptions: []
+          quantifier: at_least
+          at_least_n: 1
+          group_id: group.dg.emergency
+          group_kind: or
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.dg.emergency_contact, object_type: dg_declaration, field: emergency_contact}
+            - {need_id: need.dg.emergency_plan, object_type: dg_declaration, field: emergency_plan}
+          execution_hint: hybrid
+        - atomic_id: atomic.dg.net_weight_limit
+          statement: 包装类别为 II 类的危险货物，单件净重不得超过 400 kg。
+          source_refs:
+            - {source: src.dg.rules, block: b4, text_sha256: 340fc6a87ddb26fcb36b5cdff61558c108dede779700d45f9d1616dae093b372}
+            - {source: src.dg.rules, block: b5, text_sha256: a9279f854622d202abf9ebeee10866b747678337c26faa5dc737adc1399f0cdf}
+          subject: {object_type: dg_declaration, field: net_weight_per_package}
+          obligation: compare
+          operator: le
+          object: {literal: 400, unit: kg}
+          condition:
+            - text: 包装类别为 II 类
+              source_refs:
+                - {source: src.dg.rules, block: b4, text_sha256: 340fc6a87ddb26fcb36b5cdff61558c108dede779700d45f9d1616dae093b372}
+          exceptions:
+            - text: 经主管机关批准的特殊包装不适用净重上限
+              source_refs:
+                - {source: src.dg.rules, block: b5, text_sha256: a9279f854622d202abf9ebeee10866b747678337c26faa5dc737adc1399f0cdf}
+          quantifier: all
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: kg
+          tolerance: {type: absolute, value: 0.0}
+          evidence_requirements:
+            - {need_id: need.dg.net_weight, object_type: dg_declaration, field: net_weight_per_package}
+            - {need_id: need.dg.packing_group, object_type: dg_declaration, field: packing_group}
+          execution_hint: deterministic
+      findings: []
+      dedup_conflict: {duplicate_pairs: [], distinct_pairs: [[atomic.dg.un_number_required, atomic.dg.net_weight_limit]], conflict_pairs: []}
+
+  - id: rule.edge.cases
+    kind: rule
+    title: 边界情形：歧义 / 冲突 / 重复 / 跨段引用 / OR / AND / 至少 N 项
+    scenario: 同一批边界规则同时以 markdown 与含合并单元格/多级表头的 xlsx 形态提供
+    tags: [rule_edge, rule_document, coverage_gate, cross_block, grouped, duplicate, conflict, ambiguity]
+    live: {required: true, stages: [rule_parse, atomic_split, semantic_dedup, conflict_check, source_mapping], model_class: llm, requires_capabilities: [rule_compiler_v2, semantic_dedup_v2, clause_map_v2]}
+    sources:
+      - id: src.edge.rules
+        role: rule_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: text/markdown
+        render: markdown
+        builder: committed_text
+        committed: true
+        materialized: true
+        artifact_path: tests/golden/rules/edge_rules.md
+        artifact_sha256: ec376f5c4f64a448a9bfe47162cd900837da3f1be9026440f8542fdb5ff9a153
+        content_sha256: 194a7e58f3fc25df516f24a54107016d64adff8af4b2e490a5b9552a3ac61541
+        params_sha256: null
+        spec_ref: {file: rules/edge_rules.md, doc: rule_document}
+        pages: 1
+        requires: {fonts: []}
+        blocks:
+          - {id: b1, locator: 'md:L3-L4', destination: rule_candidate, text_sha256: 63f0295ac6fe7478664b462d190a79f62b83a28df927df76498d6154260b20b3}
+          - {id: b2, locator: 'md:L6-L7', destination: rule_candidate, text_sha256: 166b9889213f9a89eec0fe0393f30e08bd10215c87e4bbf0471e1cd835ca4110}
+          - {id: b3, locator: 'md:L9-L10', destination: rule_candidate, text_sha256: 7820b6e802c2c87ebd7df45067f92729dc4784963ebcf0c91d054840f7019445}
+          - {id: b4, locator: 'md:L12-L13', destination: rule_candidate, text_sha256: 2f4e4394986c19dfef790067e7724a999d74b314d283f105bbbe9fabf617bf44}
+          - {id: b5, locator: 'md:L15-L16', destination: rule_candidate, text_sha256: 174ced90840bb5f188303c895d2f33c445c4d1987d291dd8a032bb678e8ee4cd}
+          - {id: b6, locator: 'md:L18-L19', destination: rule_candidate, text_sha256: a4e3e72c72c3c9fae29a7ce88a1f52e780eb41d8421e71a4898b99a0dcc52969}
+          - {id: b7, locator: 'md:L21-L22', destination: rule_candidate, text_sha256: 8014fe48eda325232517ded584954936c9225a19a63f0f6df5aa74dfd6168dd8}
+          - {id: b8, locator: 'md:L24-L25', destination: rule_candidate, text_sha256: 34030752317f8a524830d96f24052399661581318f470663e4004fd10107e9b7}
+          - {id: b9, locator: 'md:L27-L28', destination: uncovered, text_sha256: 2bcef8aa8a5ce7aedbe4afcbcb3c958b01e23d4c5e90f021a77fe9d8cccd6814}
+      - id: src.edge.rules.xlsx
+        role: rule_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+        render: xlsx
+        builder: spec_render
+        committed: true
+        materialized: true
+        artifact_path: tests/golden/rules/edge_rules.xlsx
+        artifact_sha256: 3f1f68336deef783db156e19245ddfd133245d1f6fc8a40bb3b49af8c296f416
+        artifact_env: '{"generator_version": "1.0.0", "pillow": "11.0.0", "platform": "darwin", "pymupdf": "1.25.1", "python": "3.12"}'
+        content_sha256: d4a0193bb0a3f560a478e828fcc62be69f5a3303a5778559b59bc17d7bf0a577
+        params_sha256: 1aa0aecadb4eeaee2fb8bde7ce3b13c531d6d21b254da6b99b3266c8db70ff30
+        spec_ref: {file: rules/edge_rules.spec.yaml, doc: edge_rules_table}
+        pages: 2
+        requires: {fonts: []}
+        blocks:
+          - {id: x1, locator: 'xlsx:规则清单!r4', destination: rule_candidate, text_sha256: 7f1e3512b8e5dd654ad8c665fc7a5d879affee5722980fbdfeef9dac53c66ca1}
+          - {id: x2, locator: 'xlsx:规则清单!r5', destination: rule_candidate, text_sha256: 118e070ce1c15a057cac564cd66e4a2bb2d0acade85a333b0b903233be045290}
+          - {id: x3, locator: 'xlsx:规则清单!r6', destination: rule_candidate, text_sha256: 8762062e9af58076bfb484b551deb4f42702f14ab64aa200cdcd90e0535a2100}
+          - {id: x4, locator: 'xlsx:规则清单!r7', destination: rule_candidate, text_sha256: d48eabcd112f5168a67db852ab237ce059a92fd467502ac5066dc02675f15c94}
+          - {id: x5, locator: 'xlsx:规则清单!r8', destination: rule_candidate, text_sha256: 09b4a2989a0261c07bd3419cdce93a2ad412e48e5ff3adaf3b133d176d4358a1}
+          - {id: x6, locator: 'xlsx:规则清单!r9', destination: rule_candidate, text_sha256: 8059236636d50953eda83f4a602d9a3851bcabe73c424f0cb99c4ba61ee1911a}
+          - {id: x7, locator: 'xlsx:规则清单!r10', destination: rule_candidate, text_sha256: e5e42241c85b483482e1b234a163832dfa8dbd9ce73d0301449a7c0848165af2}
+          - {id: x8, locator: 'xlsx:规则清单!r11', destination: rule_candidate, text_sha256: fac086e9a454bd5a0077afcb4697acd209441d9bbc193ade968058973d76022d}
+          - {id: xd1, locator: 'xlsx:规则副本!r4', destination: rule_candidate, duplicate_of: x1, text_sha256: 7f1e3512b8e5dd654ad8c665fc7a5d879affee5722980fbdfeef9dac53c66ca1}
+          - {id: xd2, locator: 'xlsx:规则副本!r5', destination: rule_candidate, duplicate_of: x2, text_sha256: 118e070ce1c15a057cac564cd66e4a2bb2d0acade85a333b0b903233be045290}
+          - {id: xd3, locator: 'xlsx:规则副本!r6', destination: rule_candidate, duplicate_of: x3, text_sha256: 8762062e9af58076bfb484b551deb4f42702f14ab64aa200cdcd90e0535a2100}
+          - {id: xd4, locator: 'xlsx:规则副本!r7', destination: rule_candidate, duplicate_of: x4, text_sha256: d48eabcd112f5168a67db852ab237ce059a92fd467502ac5066dc02675f15c94}
+    expect:
+      source_coverage: {target_ratio: 0.9, blocks_total: 21, blocks_covered: 20, uncovered_allowed: ['src.edge.rules#b9'], duplicate_blocks: ['src.edge.rules.xlsx#xd1', 'src.edge.rules.xlsx#xd2', 'src.edge.rules.xlsx#xd3', 'src.edge.rules.xlsx#xd4']}
+      atomic_rules:
+        - atomic_id: atomic.edge.ambiguous
+          statement: 相关单证应在合理期限内提交。
+          source_refs:
+            - {source: src.edge.rules, block: b1, text_sha256: 63f0295ac6fe7478664b462d190a79f62b83a28df927df76498d6154260b20b3}
+            - {source: src.edge.rules.xlsx, block: x1, text_sha256: 7f1e3512b8e5dd654ad8c665fc7a5d879affee5722980fbdfeef9dac53c66ca1}
+          subject: {object_type: document_set}
+          obligation: require
+          operator: semantic
+          object: {literal: 相关单证}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.appendix_ref, object_type: document_set, field: appendix_ref}
+          execution_hint: semantic
+        - atomic_id: atomic.edge.terms_30_a
+          statement: 发票开票日期至报销提交日期的间隔不得超过 30 天。
+          source_refs:
+            - {source: src.edge.rules, block: b2, text_sha256: 166b9889213f9a89eec0fe0393f30e08bd10215c87e4bbf0471e1cd835ca4110}
+            - {source: src.edge.rules.xlsx, block: x2, text_sha256: 118e070ce1c15a057cac564cd66e4a2bb2d0acade85a333b0b903233be045290}
+          subject: {object_type: expense_form, field: invoice_to_submit_days}
+          obligation: compare
+          operator: le
+          object: {literal: 30, unit: day}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: day
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.invoice_issue_date, object_type: invoice, field: issue_date}
+            - {need_id: need.edge.form_submit_date, object_type: expense_form, field: submit_date}
+          execution_hint: deterministic
+        - atomic_id: atomic.edge.terms_45
+          statement: 发票开票日期至报销提交日期的间隔不得超过 45 天。
+          source_refs:
+            - {source: src.edge.rules, block: b3, text_sha256: 7820b6e802c2c87ebd7df45067f92729dc4784963ebcf0c91d054840f7019445}
+            - {source: src.edge.rules.xlsx, block: x3, text_sha256: 8762062e9af58076bfb484b551deb4f42702f14ab64aa200cdcd90e0535a2100}
+          subject: {object_type: expense_form, field: invoice_to_submit_days}
+          obligation: compare
+          operator: le
+          object: {literal: 45, unit: day}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: day
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.invoice_issue_date, object_type: invoice, field: issue_date}
+            - {need_id: need.edge.form_submit_date, object_type: expense_form, field: submit_date}
+          execution_hint: deterministic
+        - atomic_id: atomic.edge.terms_30_b
+          statement: 发票开票日期至报销提交日期的间隔不得超过 30 天。
+          source_refs:
+            - {source: src.edge.rules, block: b4, text_sha256: 2f4e4394986c19dfef790067e7724a999d74b314d283f105bbbe9fabf617bf44}
+            - {source: src.edge.rules.xlsx, block: x4, text_sha256: d48eabcd112f5168a67db852ab237ce059a92fd467502ac5066dc02675f15c94}
+          subject: {object_type: expense_form, field: invoice_to_submit_days}
+          obligation: compare
+          operator: le
+          object: {literal: 30, unit: day}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: day
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.invoice_issue_date, object_type: invoice, field: issue_date}
+            - {need_id: need.edge.form_submit_date, object_type: expense_form, field: submit_date}
+          execution_hint: deterministic
+        - atomic_id: atomic.edge.cross_block
+          statement: 前条所述时限条款中的单据编号应与本单据编号一致。
+          source_refs:
+            - {source: src.edge.rules, block: b5, text_sha256: 174ced90840bb5f188303c895d2f33c445c4d1987d291dd8a032bb678e8ee4cd}
+            - {source: src.edge.rules.xlsx, block: x5, text_sha256: 09b4a2989a0261c07bd3419cdce93a2ad412e48e5ff3adaf3b133d176d4358a1}
+            - {source: src.edge.rules, block: b2, text_sha256: 166b9889213f9a89eec0fe0393f30e08bd10215c87e4bbf0471e1cd835ca4110}
+          subject: {object_type: document_set, field: referenced_document_no}
+          obligation: compare
+          operator: eq
+          object: {object_type: current_document, field: document_no}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.referenced_document_no, object_type: document_set, field: referenced_document_no}
+            - {need_id: need.edge.current_document_no, object_type: current_document, field: document_no}
+          execution_hint: semantic
+        - atomic_id: atomic.edge.or_group
+          statement: 报关随附单证须提供发票或装箱单其中之一。
+          source_refs:
+            - {source: src.edge.rules, block: b6, text_sha256: a4e3e72c72c3c9fae29a7ce88a1f52e780eb41d8421e71a4898b99a0dcc52969}
+            - {source: src.edge.rules.xlsx, block: x6, text_sha256: 8059236636d50953eda83f4a602d9a3851bcabe73c424f0cb99c4ba61ee1911a}
+          subject: {object_type: customs_dossier, field: attached_documents}
+          obligation: require
+          operator: exists
+          object: {literal: [invoice, packing_list]}
+          condition: []
+          exceptions: []
+          quantifier: any
+          at_least_n: null
+          group_id: group.edge.or
+          group_kind: or
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.invoice_present, object_type: customs_dossier, field: invoice_present}
+            - {need_id: need.edge.packing_list_present, object_type: customs_dossier, field: packing_list_present}
+          execution_hint: hybrid
+        - atomic_id: atomic.edge.and_group
+          statement: 运输合同与装箱单须同时提交。
+          source_refs:
+            - {source: src.edge.rules, block: b7, text_sha256: 8014fe48eda325232517ded584954936c9225a19a63f0f6df5aa74dfd6168dd8}
+            - {source: src.edge.rules.xlsx, block: x7, text_sha256: e5e42241c85b483482e1b234a163832dfa8dbd9ce73d0301449a7c0848165af2}
+          subject: {object_type: transport_dossier, field: documents}
+          obligation: require
+          operator: exists
+          object: {literal: [transport_contract, packing_list]}
+          condition: []
+          exceptions: []
+          quantifier: all
+          at_least_n: null
+          group_id: group.edge.and
+          group_kind: and
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.transport_contract, object_type: transport_dossier, field: transport_contract}
+            - {need_id: need.edge.packing_list, object_type: transport_dossier, field: packing_list}
+          execution_hint: hybrid
+        - atomic_id: atomic.edge.at_least_n
+          statement: 随附单证须至少提供发票、装箱单、合同中的两项。
+          source_refs:
+            - {source: src.edge.rules, block: b8, text_sha256: 34030752317f8a524830d96f24052399661581318f470663e4004fd10107e9b7}
+            - {source: src.edge.rules.xlsx, block: x8, text_sha256: fac086e9a454bd5a0077afcb4697acd209441d9bbc193ade968058973d76022d}
+          subject: {object_type: customs_dossier, field: attached_documents, aggregate: count}
+          obligation: require
+          operator: count_ge
+          object: {literal: [invoice, packing_list, contract]}
+          condition: []
+          exceptions: []
+          quantifier: at_least
+          at_least_n: 2
+          group_id: group.edge.at_least
+          group_kind: at_least
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.edge.attached_documents, object_type: customs_dossier, field: attached_documents}
+          execution_hint: deterministic
+      findings:
+        - {type: ambiguous_reference, severity: error, blocking: true, status: open, target_ref: 'atomic:atomic.edge.ambiguous', reason_code: ambiguous_reference}
+        - {type: executability_violation, severity: error, blocking: true, status: open, target_ref: 'atomic:atomic.edge.ambiguous', reason_code: missing_object_field}
+        - {type: logical_contradiction, severity: error, blocking: true, status: open, target_ref: 'pair:atomic.edge.terms_30_a|atomic.edge.terms_45', reason_code: threshold_conflict}
+        - {type: redundant, severity: warning, blocking: false, status: resolved, target_ref: 'pair:atomic.edge.terms_30_a|atomic.edge.terms_30_b', reason_code: duplicate_statement}
+        - {type: duplicate, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules.xlsx#xd1', reason_code: duplicate_source_block}
+        - {type: source_uncovered, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules#b9', reason_code: uncovered_block}
+        - {type: ontology_collision, severity: warning, blocking: false, status: open, target_ref: 'source:src.edge.rules.xlsx#x5', reason_code: ontology_collision}
+        - {type: evidence_plan_unresolved, severity: warning, blocking: false, status: open, target_ref: 'need:need.edge.appendix_ref', reason_code: evidence_plan_unresolved}
+      dedup_conflict:
+        duplicate_pairs: [[atomic.edge.terms_30_a, atomic.edge.terms_30_b]]
+        distinct_pairs: [[atomic.edge.or_group, atomic.edge.and_group]]
+        conflict_pairs: [[atomic.edge.terms_30_a, atomic.edge.terms_45]]
+
+  - id: rule.expense.policy
+    kind: rule
+    title: 费用报销规则（条件签字 / 审批层级 / 时限 / 外币发票备注）
+    scenario: 报销金额门槛触发条件签字与两级审批，另有 30 天时限与「共计美元」备注要求
+    tags: [expense, rule_document, coverage_gate, grouped, conditional, usd_note, evidence_plan]
+    live: {required: true, stages: [rule_parse, atomic_split, source_mapping, evidence_plan], model_class: llm, requires_capabilities: [rule_compiler_v2, clause_map_v2, extraction_plan_v2]}
+    sources:
+      - id: src.expense.rules
+        role: rule_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: text/markdown
+        render: markdown
+        builder: committed_text
+        committed: true
+        materialized: true
+        artifact_path: tests/golden/rules/expense_policy.md
+        artifact_sha256: d6d269c09b7c2f623d7585c3e2bd3256903867f1ff35941a9811f9fa3cb5586f
+        content_sha256: c355d086843aba1dc9080420e6947da1293a39bd870d8f08cfd32680c72759a3
+        params_sha256: null
+        spec_ref: {file: rules/expense_policy.md, doc: rule_document}
+        pages: 1
+        requires: {fonts: []}
+        blocks:
+          - {id: b1, locator: 'md:L3-L4', destination: rule_candidate, text_sha256: b0087adfc4adbdb73a44506b8fd6cd1af94f6ed300b3699f0d76aa2c2b48b665}
+          - {id: b2, locator: 'md:L6-L7', destination: rule_candidate, text_sha256: 2c5a301b9621a75ab2e7762195b3420250357647887b22e0f10ab37b4f6983f2}
+          - {id: b3, locator: 'md:L9-L10', destination: rule_candidate, text_sha256: 8709d87754811103e016263adea52aa0ab7aca1f5404253ba4a51efc14080127}
+          - {id: b4, locator: 'md:L12-L13', destination: rule_candidate, text_sha256: ac61f475f060c85cba9fa8d7239efe187e7ef487bc92fb30962812cfd723cc3e}
+          - {id: b5, locator: 'md:L15-L16', destination: context, text_sha256: 68ff26eca8cdb87a8f18f11f09eedb54729aaa5c676fdfbe1c0fb4772fb598be}
+    expect:
+      source_coverage: {target_ratio: 1.0, blocks_total: 5, blocks_covered: 5, uncovered_allowed: [], duplicate_blocks: []}
+      atomic_rules:
+        - atomic_id: atomic.expense.finance_signature_conditional
+          statement: 单笔报销金额达到 5000 元及以上时，报销单须有财务负责人签字。
+          source_refs:
+            - {source: src.expense.rules, block: b1, text_sha256: b0087adfc4adbdb73a44506b8fd6cd1af94f6ed300b3699f0d76aa2c2b48b665}
+          subject: {object_type: expense_form, field: finance_signature}
+          obligation: require
+          operator: exists
+          object: {object_type: expense_form, field: finance_signature}
+          condition:
+            - text: 单笔报销金额达到 5000 元及以上
+              source_refs:
+                - {source: src.expense.rules, block: b1, text_sha256: b0087adfc4adbdb73a44506b8fd6cd1af94f6ed300b3699f0d76aa2c2b48b665}
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: CNY
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.expense.form_amount, object_type: expense_form, field: amount}
+            - {need_id: need.expense.form_finance_signature, object_type: expense_form, field: finance_signature}
+          execution_hint: hybrid
+        - atomic_id: atomic.expense.approval_level
+          statement: 单笔报销金额达到 5000 元及以上时，须同时具备部门负责人与财务负责人两级审批签字。
+          source_refs:
+            - {source: src.expense.rules, block: b2, text_sha256: 2c5a301b9621a75ab2e7762195b3420250357647887b22e0f10ab37b4f6983f2}
+          subject: {object_type: expense_form, field: approval_signatures}
+          obligation: require
+          operator: exists
+          object: {object_type: expense_form, literal: [department_head, finance]}
+          condition:
+            - text: 单笔报销金额达到 5000 元及以上
+              source_refs:
+                - {source: src.expense.rules, block: b2, text_sha256: 2c5a301b9621a75ab2e7762195b3420250357647887b22e0f10ab37b4f6983f2}
+          exceptions: []
+          quantifier: all
+          at_least_n: null
+          group_id: group.expense.approvals
+          group_kind: and
+          currency: CNY
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.expense.form_approvals, object_type: expense_form, field: approval_signatures}
+          execution_hint: hybrid
+        - atomic_id: atomic.expense.submit_deadline
+          statement: 发票开票日期至报销单提交日期的间隔不得超过 30 天。
+          source_refs:
+            - {source: src.expense.rules, block: b3, text_sha256: 8709d87754811103e016263adea52aa0ab7aca1f5404253ba4a51efc14080127}
+          subject: {object_type: expense_form, field: invoice_to_submit_days}
+          obligation: compare
+          operator: le
+          object: {literal: 30, unit: day}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: day
+          tolerance: {type: absolute, value: 0.0}
+          evidence_requirements:
+            - {need_id: need.expense.invoice_issue_date, object_type: invoice, field: issue_date}
+            - {need_id: need.expense.form_submit_date, object_type: expense_form, field: submit_date}
+          execution_hint: deterministic
+        - atomic_id: atomic.expense.usd_note_required
+          statement: 发票币种非人民币时，备注栏须注明「共计美元」金额与币种。
+          source_refs:
+            - {source: src.expense.rules, block: b4, text_sha256: ac61f475f060c85cba9fa8d7239efe187e7ef487bc92fb30962812cfd723cc3e}
+          subject: {object_type: invoice, field: remarks_amount}
+          obligation: require
+          operator: exists
+          object: {object_type: invoice, field: remarks_currency}
+          condition:
+            - text: 发票币种非人民币
+              source_refs:
+                - {source: src.expense.rules, block: b4, text_sha256: ac61f475f060c85cba9fa8d7239efe187e7ef487bc92fb30962812cfd723cc3e}
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.invoice.usd_amount, object_type: invoice, field: remarks_amount}
+            - {need_id: need.invoice.usd_currency, object_type: invoice, field: remarks_currency}
+          execution_hint: hybrid
+      findings:
+        - {type: incomplete_condition, severity: warning, blocking: false, status: open, target_ref: 'atomic:atomic.expense.finance_signature_conditional', reason_code: threshold_scope_implicit}
+      dedup_conflict: {duplicate_pairs: [], distinct_pairs: [[atomic.expense.finance_signature_conditional, atomic.expense.submit_deadline]], conflict_pairs: []}
+
+  - id: rule.trade.reconcile
+    kind: rule
+    title: 贸易单证 4 条勾稽规则（金额 / 签章 / 日期 / 齐套）
+    scenario: 出口报关单、委托单、代理协议、装箱单之间的金额勾稽、签章、日期顺序与齐套性
+    tags: [trade, rule_document, coverage_gate, cross_block, grouped]
+    live: {required: true, stages: [rule_parse, atomic_split, source_mapping, evidence_plan], model_class: llm, requires_capabilities: [rule_compiler_v2, clause_map_v2]}
+    sources:
+      - id: src.trade.rules
+        role: rule_document
+        origin: synthetic
+        license: Synthetic-Internal-1.0
+        contains_pii: false
+        media_type: text/markdown
+        render: markdown
+        builder: committed_text
+        committed: true
+        materialized: true
+        artifact_path: tests/golden/rules/trade_reconcile.md
+        artifact_sha256: 1c5a926cd7ae81a5411562d7713e08c5592b0c646368538a91f0473d35877642
+        content_sha256: 3477e748e44ac7c0904c90aa75328c54c23553d084bc8194668485df34068c21
+        params_sha256: null
+        spec_ref: {file: rules/trade_reconcile.md, doc: rule_document}
+        pages: 1
+        requires: {fonts: []}
+        blocks:
+          - {id: b1, locator: 'md:L3-L4', destination: context, text_sha256: 10b3369f8bfea9126228df5c0cf9f7d3527c645e7c456b421e0b8caab347ae11}
+          - {id: b2, locator: 'md:L6-L7', destination: rule_candidate, text_sha256: 0e3d2681dc174b69bed4bd270503e9307136ce66bfacbacb91b3b20866106dce}
+          - {id: b3, locator: 'md:L9-L10', destination: rule_candidate, text_sha256: 311f50c465904000accae8818c8740112854e9b176e7f6838490539df8ec2a8b}
+          - {id: b4, locator: 'md:L12-L13', destination: rule_candidate, text_sha256: 0d067afbd5f9274d2cf8fd1a1eb56b3b64ec2e6c53dd8efd94b80b91f2f2f827}
+          - {id: b5, locator: 'md:L15-L16', destination: rule_candidate, text_sha256: 923951918c2e704ba3408c62ac77d05b41b13498b6e4d6464b091efed0e51cab}
+          - {id: b6, locator: 'md:L18-L19', destination: rule_candidate, text_sha256: a0b942b83239b9e4587dc6dace370004e02ace3debce4a3e38e5744e20e79d71}
+    expect:
+      source_coverage: {target_ratio: 1.0, blocks_total: 6, blocks_covered: 6, uncovered_allowed: [], duplicate_blocks: []}
+      atomic_rules:
+        - atomic_id: atomic.trade.amount_consistency
+          statement: 报关单总价应与委托单金额一致，差异不超过 5%。
+          source_refs:
+            - {source: src.trade.rules, block: b2, text_sha256: 0e3d2681dc174b69bed4bd270503e9307136ce66bfacbacb91b3b20866106dce}
+          subject: {object_type: customs_declaration, field: total_amount}
+          obligation: compare
+          operator: within_tolerance
+          object: {object_type: entrustment_order, field: amount}
+          condition: []
+          exceptions: []
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: CNY
+          unit: null
+          tolerance: {type: relative, value: 0.05}
+          evidence_requirements:
+            - {need_id: need.trade.declaration_total, object_type: customs_declaration, field: total_amount}
+            - {need_id: need.trade.order_amount, object_type: entrustment_order, field: amount}
+          execution_hint: deterministic
+        - atomic_id: atomic.trade.signature_required
+          statement: 代理协议应由委托方与代理方双方签章。
+          source_refs:
+            - {source: src.trade.rules, block: b3, text_sha256: 311f50c465904000accae8818c8740112854e9b176e7f6838490539df8ec2a8b}
+          subject: {object_type: agency_agreement, role: both_parties}
+          obligation: require
+          operator: exists
+          object: {object_type: agency_agreement, field: signature_seal}
+          condition: []
+          exceptions: []
+          quantifier: all
+          at_least_n: null
+          group_id: group.trade.seals
+          group_kind: and
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.trade.agreement_seal, object_type: agency_agreement, field: signature_seal}
+          execution_hint: hybrid
+        - atomic_id: atomic.trade.date_order
+          statement: 委托单签订日期不得晚于报关单申报日期。
+          source_refs:
+            - {source: src.trade.rules, block: b4, text_sha256: 0d067afbd5f9274d2cf8fd1a1eb56b3b64ec2e6c53dd8efd94b80b91f2f2f827}
+            - {source: src.trade.rules, block: b6, text_sha256: a0b942b83239b9e4587dc6dace370004e02ace3debce4a3e38e5744e20e79d71}
+          subject: {object_type: entrustment_order, field: signed_date}
+          obligation: compare
+          operator: not_later_than
+          object: {object_type: customs_declaration, field: declared_date}
+          condition:
+            - text: 需同时提供委托单与报关单
+              source_refs:
+                - {source: src.trade.rules, block: b4, text_sha256: 0d067afbd5f9274d2cf8fd1a1eb56b3b64ec2e6c53dd8efd94b80b91f2f2f827}
+          exceptions:
+            - text: 海关认可补签情形时不适用日期顺序要求
+              source_refs:
+                - {source: src.trade.rules, block: b6, text_sha256: a0b942b83239b9e4587dc6dace370004e02ace3debce4a3e38e5744e20e79d71}
+          quantifier: one
+          at_least_n: null
+          group_id: null
+          group_kind: null
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.trade.order_signed_date, object_type: entrustment_order, field: signed_date}
+            - {need_id: need.trade.declaration_date, object_type: customs_declaration, field: declared_date}
+          execution_hint: deterministic
+        - atomic_id: atomic.trade.docs_completeness
+          statement: 报关随附单证至少包含报关单、委托单、代理协议、装箱单中的三类。
+          source_refs:
+            - {source: src.trade.rules, block: b5, text_sha256: 923951918c2e704ba3408c62ac77d05b41b13498b6e4d6464b091efed0e51cab}
+          subject: {object_type: shipment_dossier, field: documents, aggregate: count}
+          obligation: complete
+          operator: count_ge
+          object: {literal: [customs_declaration, entrustment_order, agency_agreement, packing_list]}
+          condition: []
+          exceptions: []
+          quantifier: at_least
+          at_least_n: 3
+          group_id: group.trade.docs
+          group_kind: at_least
+          currency: null
+          unit: null
+          tolerance: null
+          evidence_requirements:
+            - {need_id: need.trade.dossier_documents, object_type: shipment_dossier, field: documents}
+          execution_hint: deterministic
+      findings: []
+      dedup_conflict: {duplicate_pairs: [], distinct_pairs: [[atomic.trade.amount_consistency, atomic.trade.date_order]], conflict_pairs: []}

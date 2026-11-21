@@ -1,0 +1,21 @@
+# 审查案件输入：低清晰度发票（escalated / unverifiable）
+#
+# 发票为低清晰度扫描件（复用 evidence/specs/low_legibility.yaml 的同一份产物），
+# 报销单本身是文本 PDF。可读字段照常判定，不可辨认字段升级人工 / 无法核验。
+spec_version: '1.0'
+docs:
+  - id: expense_form
+    render: native_text
+    media_type: application/pdf
+    pages: 1
+    params: {page_width: 595, page_height: 842, margin: 48, font_size: 11, line_height: 18}
+    blocks:
+      - {id: title, kind: heading, text: 费用报销单（示例）}
+      - id: meta
+        kind: key_value
+        rows:
+          - ['报销单编号', 'BX-2026-0501']
+          - ['报销金额', 'CNY 6,912.00']
+          - ['部门负责人签字', '已签字']
+          - ['财务负责人签字', '已签字']
+          - ['提交日期', '2026-04-18']
