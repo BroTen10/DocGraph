@@ -890,15 +890,64 @@ execution_hint: deterministic | semantic | hybrid
 
 **实现步骤**：
 
-- [ ] 先按 AST subject/predicate/object/condition/exception 建结构索引。
-- [ ] 再用语义向量/LLM 找候选，不做全量两两比较。
-- [ ] LLM 只裁决候选对：duplicate/overlap/conflict/distinct。
-- [ ] 跨 scope 但可能同时适用的规则必须能成为候选。
-- [ ] 未限定 scope 规则与具体对象规则必须有检查路径。
-- [ ] 超限不能静默截断；必须分页/分层检测并在 incomplete 时阻止发布。
-- [ ] 重复规则不立即物理合并；生成 proposal 和影响分析。
+- [x] 先按 AST subject/predicate/object/condition/exception 建结构索引。
+- [x] 再用语义向量/LLM 找候选，不做全量两两比较。
+- [x] LLM 只裁决候选对：duplicate/overlap/conflict/distinct。
+- [x] 跨 scope 但可能同时适用的规则必须能成为候选。
+- [x] 未限定 scope 规则与具体对象规则必须有检查路径。
+- [x] 超限不能静默截断；必须分页/分层检测并在 incomplete 时阻止发布。
+- [x] 重复规则不立即物理合并；生成 proposal 和影响分析。
 
 **验收**：黄金集中同句式异字段不误合并；跨分组冲突可检出；检测失败不会清旧 Finding。
+
+> **完成记录（2026-11-22）**：commit `07ce935`。
+> 新增 `rule_semantic_index.py`、`rule_dedup_v2.py`、`tests/test_rule_semantic_dedup.py`（32）、`tests/test_rule_conflict_v2.py`（25）；
+> 改 `rule_compiler.py`（新阶段）、`rule_compiler_stages.py`、`rule_compiler_prompts.py`、`prompt_templates.py`、
+> `settings_service.py`、`rule_lifecycle_service.py`（发布门）、`rule_conflict_detector.py`、`rule_import_service.py`。
+> 全量 `pytest tests -q` → 940 passed / 13 skipped（基线 883/13）。
+> 独立 Reviewer 首轮判 **不通过**（4 项阻塞，其中两项正是本任务要消灭的静默截断），**已全部修复**。
+>
+> **现状取证（旧方式的三条真实缺陷）**：
+> ① `terms_30_a` vs `terms_45` 字符 Jaccard **实测 0.8182 ≥ 0.75** 且 `_structure_signature` 不含 literal
+>    ⇒ **导入期被物理合并**，黄金集那条冲突永远检不出；
+> ② 跨 scope 但可能同时适用的两条落入两个**单成员组** ⇒ `len(rules)<2` 早退、**零 LLM 调用**；
+> ③ 未限定 scope 与具体对象规则分属两组、**互不比对**；另旧链路"先 clear（含 commit）再 write"，
+>    两次提交之间崩溃 = 旧冲突已删、新冲突未写。
+>
+> **关键设计**：
+> 1. **7 层结构索引**（`signature` / `side_field` / **`cross_side_field`** / `clause` / **`object_type` 兜底** /
+>    `operator_object_type` / `literal_set`），键全部从 AST 事实拼出，**零业务字面量、零别名表**。
+>    桶内配对 + 全局去重 + 稳定排序 + 词面粗排 ⇒ 黄金集 20 条规则 **190 → 30 对**；n 增长线性（实测 n=100/200/2000 → 50/100/1000）。
+> 2. **LLM 只裁决候选对**（四值闭集）；**确定性层优先**（结构签名相同 ⇒ duplicate；同 `(object_type,field)` 阈值不同 ⇒ conflict；
+>    同字面量集异 `group_kind` ⇒ overlap）⇒ LLM 不是唯一质量门。**漏项/失败/非法 JSON 一律 `undecided` + blocking**，绝不冒充 `distinct`。
+> 3. **超限绝不静默截断**：弃置一律结构化记账（`truncated_layers`/`bucket_overflow`/`bucket_split`/`collection_capped`/`dropped_layers`）
+>    ⇒ `incomplete`；`incomplete` 三处表达 + 发布门**独立**查询（**即使 Finding 被 resolve，stage 行仍阻止发布**）。
+> 4. **检测失败不清旧 Finding**：只 upsert 不 delete、**只为实际裁决过的对产 Finding**（"没写"在结构上不能关闭旧 Finding）、
+>    每页独立小事务；源码扫描锁定新模块内无 `delete(`/`.status =`/`clear_`。
+> 5. **不物理合并**：E2.5 只出 Finding + `proposal(reject + merge_plan)` + `impact`(15 字段)；真正的合并归 E2.7；
+>    E6.2 靠 `cluster_key` 做"整簇一次决策"。**零迁移**（`stage`/`type`/`proposals` 均无 CHECK）。
+> 6. `COMPILER_IDEMPOTENCY_VERSION` **2→3**；候选对预算与单批对数为 KNOB（进 config hash），桶度 200 为结构常量。
+>
+> **审查修掉的 4 项阻塞（都是真实缺陷）**：
+> ① **分页循环被载荷上限截断**，整页候选对被丢弃且报 `incomplete=false`（默认配置即触发，16 候选只裁决 80/120）——已改为载荷只截明细、裁决不截断；
+> ② **次级键切分丢弃跨子桶配对且不上报**，候选集在 n=200/201 处**断崖归零**（19900 → 0）却报 complete——已改为整桶优先 + 丢弃精确记账 + `incomplete`；
+> ③ **发布门 stage 查询不是 run 作用域**，一条历史 incomplete 行**永久毒化整个规则集**——已改为按 run 限定 + 最新 run supersede；
+> ④ 独立入口缺 DSN 时**退出码 0**（应 2）——已修。
+> 另修 3 项削弱守卫的问题：键帽静默丢层（7 层对典型规则原本只生效 4–5 层）、**FakeLLM 默认答 `distinct`**
+> （恰好掩盖了 ①，已改为默认 `None` ⇒ undecided + incomplete）、粗排守卫断言无牙。
+>
+> **对计划的偏离（已登记）**：`literal_set` 按**逐元素**成键；空条件/空例外**不产键**（否则退化成全表两两）；
+> 预算封顶按 `(层优先级, 词面分 desc, ref)` 保留；legacy 路径"结构相同**且**原文相同"才判确定性重复；
+> `duplicate`/info 行可达性收敛（结构签名相同优先 ⇒ `redundant`/warning，与黄金集逐字段一致）。
+>
+> **登记给后续 Task**：
+> - **E2.7**：① `ConflictDetectionResponse` 补字段——服务层已返回 `mode/incomplete_reasons/truncated_layers/bucket_overflow/pairs_total/…`，
+>   但 API 层按 pydantic 默认忽略多余键，**结构化原因码在 API 侧尚不可读**；② 跨 run / 已发布规则比对（`CompileRequest.existing_rules` 快照）。
+> - **切换 runbook（重要）**：默认 `off` 下旧行为逐字节不变，**因此黄金集那条"30 天 vs 45 天"冲突在默认档依然检不出**——
+>   该验收**仅在 live 档成立**，需靠 E2.7/E8 切流。live 档还会把"判为重复"的对写成 `redundant` 缺陷并按既有语义把规则打成
+>   `pending/enabled=false`，**切换前必须先跑 shadow 观测 `pairs_total` 分布与 `dedup_*` incomplete 比例**
+>   （默认 600 对预算对 >60 条规则的规则集大概率 incomplete——宁可挡住发布也不漏检），再决定 KNOB。
+> - **E2.6**：`ontology_gap` 作为本体缺口证据（E2.5 不自建别名表）。
 
 ## Task E2.6：实现本体自动解析、负知识与 provisional 状态
 
