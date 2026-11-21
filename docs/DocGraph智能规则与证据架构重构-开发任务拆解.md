@@ -530,13 +530,58 @@ RuleSetVersion: draft → publishing → published | failed → superseded
 
 **实现步骤**：
 
-- [ ] 每个规则集将当前 confirmed+enabled 规则生成 `legacy_v0` RuleSetVersion。
-- [ ] 尽可能复制完整 `structure/scope/intents/provenance/scenario/tolerance`。
-- [ ] 无法构成 Canonical AST 的规则标 `legacy_uncompiled=true`，不得伪造主对象和字段。
-- [ ] 保存来源为 `legacy_backfill`，不改变原 Rule。
-- [ ] 重复运行不新增版本。
+- [x] 每个规则集将当前 confirmed+enabled 规则生成 `legacy_v0` RuleSetVersion。
+- [x] 尽可能复制完整 `structure/scope/intents/provenance/scenario/tolerance`。
+- [x] 无法构成 Canonical AST 的规则标 `legacy_uncompiled=true`，不得伪造主对象和字段。
+- [x] 保存来源为 `legacy_backfill`，不改变原 Rule。
+- [x] 重复运行不新增版本。
 
 **回滚**：删除仅限尚未被 ReviewTask 引用的 backfill 版本；禁止删除已引用版本。
+
+> **完成记录（2026-11-21）**：commit `6046195`（另含独立缺陷修复 `2cafd05`）。
+> 新增 `backend/app/services/rule_version_backfill.py`、`backend/app/migrations/backfill_rule_versions_v0.py`；
+> 改 `rule_shadow_adapter.py`（3 个默认值等于旧行为的参数，E1.3 输出逐字节不变）。
+> 测试：`tests/test_rule_version_backfill.py`（41）；全量 `pytest tests -q` → 615 passed / 13 skipped（基线 570/13）。
+> 独立 Reviewer 结论：**通过**（无阻塞问题；12 项非阻塞建议中 10 项已修复并补用例）。
+> 取证：不改原 Rule（`rules`/`rule_sets` 全列含 `updated_at` 逐字段相等，无 `UPDATE rules`）；
+> 重复运行不新增版本（版本/成员/修订/身份/材料计数与 id 完全不变）。
+>
+> **对计划的修订（实施中发现，已落地）**：
+> 1. **产出状态是有条件的**：版本一律以 `draft` 插入，**仅当该规则集当前没有 `published` 版本时才发布**；
+>    已有 published → 留 draft + `published_version_exists`。**E1.4 永不 supersede 任何版本**（规避部分唯一索引风险，
+>    也避免用回填顶掉真实发布）。因此"每个规则集生成 legacy_v0 版本"不等于"每个规则集都有 published 基线"。
+> 2. **幂等判据是版本内容哈希**（不是"存在性"）：同内容 → `duplicate_*` 零写入；内容变了默认只报漂移
+>    （`content_changed`，可用只读 `evaluate_legacy_drift` 查看），显式 `mode="reconcile"` 才追加下一版。
+>    锁内会重算快照摘要，plan 过期则拒建（`plan_stale`）并可重规划——**不会把过期内容写成版本**。
+> 3. **不进 `init_db()`**：只提供显式批量入口 + CLI（`python -m app.migrations.backfill_rule_versions_v0`），
+>    支持 `--tenant/--rule-set/--limit/--dry-run/--mode`，失败按规则集隔离，CLI 非法参数退出码 2。
+> 4. 引用探测用**能力探测 + 如实标注**：`review_tasks.rule_set_version_id` / `graph_projection_id` 今天不存在 ⇒
+>    记 `probed=False` 且 `referenced=False`（"未检查到 ≠ 检查通过"），E3.3 加列后自动生效。
+>    探测必须走 `db.connection()`（`sa.inspect(db.get_bind())` 会另开连接并与事务内 DDL 自死锁，实测复现）。
+> 5. E1.4 **不写 Finding**（`rule_findings.run_id` NOT NULL 且回填没有 CompilationRun）；`Rule.defects` 的 V2 化归 E2。
+> 6. 顺带修复 E1.2 的时区缺陷（见 `2cafd05`）：`publishing` 新鲜度改用 DB 侧时钟，
+>    原实现用 naive-UTC 减本地墙钟，`stale_minutes=30` 实际约 8h30m 才生效。
+>
+> **登记给后续 Task**：
+> - **E3.3 上线前必须先看 `evaluate_legacy_drift`**：published 的 `legacy_v0` 与旧链路持续写入的 live Rule 会漂移，
+>   固定版本会让审查口径与旧链路不同（`review.version_pinned_mode` 仍默认 off，风险不自动生效）。
+> - **E1.3 影子 blocking Finding 会挡住回填发布**（`gate_scope="rule_set_only"` 覆盖整个规则集）：这是**有意**的诚实行为，
+>   运维可用显式 `--allow-ungated`（留 `publish.ungated` 审计）。若需常规锚点，应先处理/豁免 Findings。
+> - **E2.1 校验器只读 `HASHED_AST_FIELDS`**：`metadata.legacy_structure/provenance/...` 是"落库事实的保真副本"，不是 AST。
+> - **E2.7 分配 `rule_no` 必须走既有 allocate 路径**，否则新 identity 会撞回填 identity 的 `rule_no`（部分唯一索引）。
+> - **消费方必须以 `legacy_uncompiled` 为准**：混合 obligation 的规则 `execution_hint="deterministic"`（继承 E1.3），
+>   其 `requirement` 只保真在 `metadata.legacy_structure` 里。
+> - 回填删除的拒绝码 `referenced_by_review_task` 也覆盖"被其它版本 `parent_version_id`/`superseded_by_version_id` 引用"，
+>   细节在 `details` 里区分；后续可细分 `referenced_by_other_version`。
+
+---
+
+> **Epic E1 完成（2026-11-21）**：退出标准"候选/发布版本可存储和回放"已具备。
+> 交付：11 张不可变生命周期表 + DB/ORM 双层不可变性执法（E1.1）；四个状态机、发布门禁、CAS 并发、
+> waiver 四要素、审计与统计重算（E1.2）；旧导入 shadow 写入（E1.3）；存量规则 `legacy_v0` 兼容基线（E1.4）。
+> 累计提交：`e60a598` `5dfc8d3` `1122333` `2d4668b` `fcd30fb` `f2ecddc` `2cafd05` `6046195`。
+> 测试从 Epic 起点 423 passed / 13 skipped 增长到 **615 passed / 13 skipped**。
+> 全程零迁移破坏、零既有行为回归，`rules.lifecycle_v2_mode` 仍默认 `off`（新链路只被显式调用或影子运行）。
 
 ---
 
