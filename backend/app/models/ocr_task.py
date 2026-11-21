@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -104,6 +104,24 @@ class OcrTask(TenantOwnedMixin, Base):
     applied_config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
+    )
+
+    # ===== Task E0.1：相关 ID / 流水线版本 / 启动时开关快照 =====
+    # 三列都带 server_default：旧写入路径（raw SQL 省略新列）仍可插入并读出默认值。
+    correlation_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    pipeline_version: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'legacy-v1'"),
+        default="legacy-v1",
+    )
+    feature_flags_snapshot: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+        default=dict,
     )
 
     def __repr__(self) -> str:  # pragma: no cover

@@ -43,6 +43,12 @@ from ..constants import (
     STAMP_REQUIREMENTS,
 )
 from ..models import Contract, Document, ReviewResult, ReviewTask, Rule, RuleSnapshot
+from ..observability import (
+    correlation_context,
+    current_correlation_id,
+    new_correlation_id,
+    normalize_correlation_id,
+)
 from .contract_normalizer import extract_contract_numbers, normalize_contract_no
 from .field_extraction_service import (
     aggregate_amount,
@@ -189,10 +195,13 @@ def start_review(
     user_id: uuid.UUID,
     contract_id: uuid.UUID,
     snapshot_id: Optional[uuid.UUID] = None,
+    *,
+    correlation_id: str | None = None,
 ) -> ReviewTask:
     """启动审查任务（异步后台线程执行，立即返回任务）。
 
     完整流程：OCR → 字段提取 → 4 类检查 → 生成建议 → 持久化结果。
+    correlation_id 未给出时读当前请求上下文；线程内显式重新绑定（裸线程不继承）。
     """
     contract = tenant_get(db, Contract, contract_id, tenant_id)
     if contract is None:
@@ -205,6 +214,11 @@ def start_review(
     # 先回收中断的旧任务，避免任务列表被陈旧 running 行污染
     reconcile_stale_review_tasks(db, tenant_id=tenant_id)
 
+    effective_correlation = (
+        normalize_correlation_id(correlation_id)
+        or current_correlation_id()
+        or new_correlation_id()
+    )
     # 创建任务
     task = ReviewTask(
         tenant_id=tenant_id,
@@ -215,6 +229,7 @@ def start_review(
         stage="初始化",
         start_time=datetime.now(),
         summary={},
+        correlation_id=effective_correlation,
     )
     db.add(task)
     db.commit()
@@ -225,42 +240,74 @@ def start_review(
     from ..database import SessionLocal as SessionFactory
 
     def _run_in_thread():
-        thread_db = SessionFactory()
-        try:
-            bind_tenant(thread_db, tenant_id)
-            thread_task = tenant_get(thread_db, ReviewTask, task_id, tenant_id)
-            thread_contract = tenant_get(thread_db, Contract, contract_id, tenant_id)
-            if thread_task is None or thread_contract is None:
-                logger.error("后台审查任务 %s: 任务或合同不存在", task_id)
-                return
-            docs = list(thread_contract.documents)
-            _run_review_pipeline(
-                thread_db,
+        with correlation_context(effective_correlation):
+            _run_review_thread(
+                SessionFactory,
                 tenant_id,
-                thread_task,
-                thread_contract,
-                docs,
+                task_id,
+                contract_id,
                 snapshot_id,
             )
-            thread_db.commit()
-        except Exception as e:
-            logger.error("审查任务 %s 失败: %s", task_id, e, exc_info=True)
-            try:
-                thread_task = tenant_get(thread_db, ReviewTask, task_id, tenant_id)
-                if thread_task is not None:
-                    thread_task.status = "failed"
-                    thread_task.error = str(e)
-                    thread_task.end_time = datetime.now()
-                    thread_db.commit()
-            except Exception:
-                logger.error("回写审查失败状态时出错", exc_info=True)
-        finally:
-            thread_db.close()
 
     t = threading.Thread(target=_run_in_thread, name=f"review-{task_id}", daemon=True)
     t.start()
 
     return task
+
+
+def _run_review_thread(
+    session_factory,
+    tenant_id: uuid.UUID,
+    task_id: uuid.UUID,
+    contract_id: uuid.UUID,
+    snapshot_id: Optional[uuid.UUID],
+) -> None:
+    """后台线程体：执行审查管线并留档终态指标（相关 ID 已在线程入口绑定）。"""
+    thread_db = session_factory()
+    try:
+        bind_tenant(thread_db, tenant_id)
+        thread_task = tenant_get(thread_db, ReviewTask, task_id, tenant_id)
+        thread_contract = tenant_get(thread_db, Contract, contract_id, tenant_id)
+        if thread_task is None or thread_contract is None:
+            logger.error("后台审查任务 %s: 任务或合同不存在", task_id)
+            return
+        docs = list(thread_contract.documents)
+        _run_review_pipeline(
+            thread_db,
+            tenant_id,
+            thread_task,
+            thread_contract,
+            docs,
+            snapshot_id,
+        )
+        thread_db.commit()
+        _emit_review_summary(thread_db, thread_task)
+    except Exception as e:
+        logger.error("审查任务 %s 失败: %s", task_id, e, exc_info=True)
+        try:
+            thread_task = tenant_get(thread_db, ReviewTask, task_id, tenant_id)
+            if thread_task is not None:
+                thread_task.status = "failed"
+                thread_task.error = str(e)
+                thread_task.end_time = datetime.now()
+                thread_db.commit()
+                _emit_review_summary(thread_db, thread_task)
+        except Exception:
+            logger.error("回写审查失败状态时出错", exc_info=True)
+    finally:
+        thread_db.close()
+
+
+def _emit_review_summary(db: Session, task: ReviewTask) -> None:
+    """审查终态写一条指标汇总事件（best-effort：失败只 warning，不影响审查）。"""
+    from .refactor_metrics import record_review_summary
+
+    try:
+        record_review_summary(db, task, correlation_id=task.correlation_id)
+        db.commit()
+    except Exception:  # pragma: no cover - 指标失败不影响审查
+        logger.warning("审查指标事件写入失败（不影响审查）: task=%s", task.id, exc_info=True)
+        db.rollback()
 
 
 def _run_review_pipeline(
@@ -1350,6 +1397,8 @@ def update_result_status(
     if status is None and verdict is None:
         raise ValueError("status 与 result 至少提供一个")
 
+    overridden = False  # 本次是否真的发生了人工改判（决定是否写 human 指标事件）
+
     if status is not None:
         if not result_meta.can_transition(result.status, status):
             raise ValueError(f"非法状态流转: {result.status} → {status}")
@@ -1371,6 +1420,7 @@ def update_result_status(
         if verdict not in _VERDICTS:
             raise ValueError(f"非法判定结论: {verdict}（应为 pass/fail/unverifiable）")
         if verdict != result.result:
+            overridden = True
             old_result = result.result
             detail = dict(result.detail or {})
             detail["human_override"] = {
@@ -1411,7 +1461,56 @@ def update_result_status(
     db.add(result)
     db.commit()
     db.refresh(result)
+    if overridden:
+        # 改判已落库后再写指标（独立会话）：指标失败绝不会回滚人工结论
+        _record_human_override(tenant_id, result, by_user_id=by_user_id)
     return result
+
+
+def _record_human_override(
+    tenant_id: uuid.UUID,
+    result: ReviewResult,
+    *,
+    by_user_id: uuid.UUID | None = None,
+) -> None:
+    """人工改判写一条 human/human_decision 指标事件（独立会话，绝不影响改判）。
+
+    相关 ID 优先取当前上下文，其次取所属审查任务上的 correlation_id，
+    这样"人为什么介入"能和这次审查（以及触发它的导入/OCR/图谱）串在同一条链路上。
+    """
+    from ..database import SessionLocal, bind_tenant
+    from .refactor_metrics import record_human_decision
+
+    db = None
+    try:
+        db = SessionLocal()
+        bind_tenant(db, tenant_id)
+        correlation_id = current_correlation_id()
+        if correlation_id is None and result.task_id is not None:
+            review_task = tenant_get(db, ReviewTask, result.task_id, tenant_id)
+            if review_task is not None:
+                correlation_id = review_task.correlation_id
+        record_human_decision(
+            db,
+            tenant_id=tenant_id,
+            correlation_id=correlation_id,
+            reason_code="verdict_override",
+            counts={"human_decision": 1},
+            refs={
+                "review_result_id": result.id,
+                "review_task_id": result.task_id,
+                "rule_id": result.rule_id,
+                "user_id": by_user_id,
+            },
+        )
+        db.commit()
+    except Exception:  # pragma: no cover - 指标失败不影响人工改判
+        logger.warning("人工改判指标事件写入失败（不影响改判）", exc_info=True)
+        if db is not None:
+            db.rollback()
+    finally:
+        if db is not None:
+            db.close()
 
 
 def _judge_correction_context(result: ReviewResult) -> str:

@@ -20,6 +20,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import RuleImportRun
+from ..observability import normalize_correlation_id
+from .refactor_metrics import normalize_pipeline_version
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,16 @@ def _apply_task(run: RuleImportRun, task: Any) -> None:
     run.imported_rules = int(getattr(task, "imported_rules", 0) or 0)
     run.import_errors = int(getattr(task, "import_errors", 0) or 0)
     run.conflict_found = int(getattr(task, "conflict_found", 0) or 0)
+    # Task E0.1：相关 ID / 流水线版本 / 启动时开关快照（旧任务缺字段时保持原值）
+    correlation_id = normalize_correlation_id(getattr(task, "correlation_id", None))
+    if correlation_id:
+        run.correlation_id = correlation_id
+    version = normalize_pipeline_version(getattr(task, "pipeline_version", None))
+    if version:
+        run.pipeline_version = version
+    snapshot = getattr(task, "feature_flags_snapshot", None)
+    if isinstance(snapshot, dict) and snapshot:
+        run.feature_flags_snapshot = snapshot
     task_error = getattr(task, "error", None)
     if task_error:
         run.error = str(task_error)[:4000]
@@ -121,11 +133,36 @@ def persist_task(task: Any, *, force: bool = False) -> None:
             db.add(run)
         _apply_task(run, task)
         db.commit()
+        if run.status in TERMINAL_STATUSES:
+            _record_import_summary(db, run, result=getattr(task, "result", None))
     except Exception:  # pragma: no cover - 留档失败不影响导入
         logger.warning("导入运行记录写入失败（不影响导入）: task=%s", task_id, exc_info=True)
         db.rollback()
     finally:
         db.close()
+
+
+def _record_import_summary(db: Session, run: RuleImportRun, *, result: Any = None) -> None:
+    """导入终态写一条指标汇总事件（best-effort：失败只 warning，绝不影响导入）。
+
+    终态可能被重复 persist（状态未变也会落档），事件侧按 dedup_key 预查去重。
+    """
+    from .refactor_metrics import record_import_summary
+
+    try:
+        record_import_summary(
+            db,
+            run,
+            correlation_id=run.correlation_id,
+            pipeline_version=run.pipeline_version,
+            result=result,
+        )
+        db.commit()
+    except Exception:  # pragma: no cover - 指标失败不影响导入
+        logger.warning(
+            "导入指标事件写入失败（不影响导入）: task=%s", run.task_id, exc_info=True
+        )
+        db.rollback()
 
 
 def list_runs(

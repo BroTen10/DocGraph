@@ -17,6 +17,13 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal
+from ..observability import (
+    DEFAULT_PIPELINE_VERSION,
+    correlation_context,
+    current_correlation_id,
+    new_correlation_id,
+    normalize_correlation_id,
+)
 from ..tenant_scope import bind_tenant
 from . import graph_builder_service
 
@@ -40,6 +47,9 @@ class GraphBuildTaskState:
         rule_set_id: str,
         operator: str,
         auto_confirm_all: bool,
+        correlation_id: str | None = None,
+        pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+        feature_flags_snapshot: dict | None = None,
     ):
         self.task_id = task_id
         self.tenant_id = tenant_id
@@ -53,6 +63,11 @@ class GraphBuildTaskState:
         self.started_at: str = datetime.now().isoformat()
         self.completed_at: Optional[str] = None
         self.error: Optional[str] = None
+        # ===== Task E0.1：相关 ID / 流水线版本 / 启动时开关快照 =====
+        # 只用于指标串联与留档，**不进 to_dict()**（对外 API 输出键不能变）
+        self.correlation_id: str = correlation_id or new_correlation_id()
+        self.pipeline_version: str = pipeline_version
+        self.feature_flags_snapshot: dict = dict(feature_flags_snapshot or {})
         # 构建日志：每条规则的处理状态
         self.messages: list[dict[str, Any]] = []
         # 最终结果
@@ -137,12 +152,22 @@ def start_async_build(
     rule_set_id: str,
     operator: str = "system",
     auto_confirm_all: bool = False,
+    *,
+    correlation_id: str | None = None,
+    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    feature_flags_snapshot: dict | None = None,
 ) -> str:
     """启动异步图谱构建，返回 task_id。
 
     在后台线程中执行 build_graph，通过状态对象追踪进度。
     rule_set_id 用于按规则集隔离规则与快照。
+    correlation_id 未给出时读当前请求上下文；线程内显式重新绑定（裸线程不继承）。
     """
+    effective_correlation = (
+        normalize_correlation_id(correlation_id)
+        or current_correlation_id()
+        or new_correlation_id()
+    )
     task_id = str(uuid.uuid4())
     state = GraphBuildTaskState(
         task_id,
@@ -151,6 +176,9 @@ def start_async_build(
         rule_set_id,
         operator,
         auto_confirm_all,
+        correlation_id=effective_correlation,
+        pipeline_version=pipeline_version,
+        feature_flags_snapshot=feature_flags_snapshot,
     )
     with _build_tasks_lock:
         _build_tasks[task_id] = state
@@ -166,6 +194,7 @@ def start_async_build(
             rule_set_id,
             operator,
             auto_confirm_all,
+            effective_correlation,
         ),
         name=f"graph-build-{task_id}",
         daemon=True,
@@ -195,6 +224,19 @@ def _cleanup_old_tasks(max_keep: int = 50) -> None:
 
 
 def _run_async_build(
+    task_id: str,
+    tenant_id: str,
+    rule_set_id: str,
+    operator: str,
+    auto_confirm_all: bool,
+    correlation_id: str | None = None,
+) -> None:
+    """线程入口：绑定相关 ID 后执行图谱构建。"""
+    with correlation_context(correlation_id):
+        _process_async_build(task_id, tenant_id, rule_set_id, operator, auto_confirm_all)
+
+
+def _process_async_build(
     task_id: str,
     tenant_id: str,
     rule_set_id: str,
@@ -260,6 +302,18 @@ def _run_async_build(
             f"图谱构建完成：{result.node_count} 节点 / {result.edge_count} 关系 "
             f"（自动确认 {result.auto_confirmed_count}，待确认 {result.manual_pending_count}）",
         )
+        _emit_graph_event(
+            state,
+            event_type="graph_summary",
+            reason_code="ok",
+            counts={
+                "node_count": int(result.node_count or 0),
+                "edge_count": int(result.edge_count or 0),
+                "rule_count": int(result.rule_count or 0),
+                "auto_confirmed_count": int(result.auto_confirmed_count or 0),
+                "manual_pending_count": int(result.manual_pending_count or 0),
+            },
+        )
 
         logger.info("异步图谱构建任务 %s 完成", task_id)
 
@@ -269,6 +323,9 @@ def _run_async_build(
         state.completed_at = datetime.now().isoformat()
         state.stage = "失败"
         state.add_message("error", "失败", str(e))
+        _emit_graph_event(
+            state, event_type="graph_failure", reason_code="build_failed"
+        )
         logger.warning("异步图谱构建任务 %s 失败: %s", task_id, e)
     except Exception as e:
         state.status = "failed"
@@ -276,11 +333,44 @@ def _run_async_build(
         state.completed_at = datetime.now().isoformat()
         state.stage = "失败"
         state.add_message("error", "失败", f"构建异常: {e}")
+        _emit_graph_event(state, event_type="graph_failure", reason_code="graph_error")
         logger.error(
             "异步图谱构建任务 %s 异常: %s", task_id, e, exc_info=True
         )
     finally:
         db.close()
+
+
+def _emit_graph_event(
+    state: GraphBuildTaskState,
+    *,
+    event_type: str,
+    reason_code: str,
+    counts: dict | None = None,
+) -> None:
+    """图谱链路没有 DB 行：用事件 + snapshot_id 参与串联（best-effort）。"""
+    from .refactor_metrics import record_event_safely
+
+    try:
+        record_event_safely(
+            tenant_id=uuid.UUID(state.tenant_id),
+            stage="graph",
+            event_type=event_type,
+            counts=counts or {},
+            refs={
+                "task_id": state.task_id,
+                "rule_set_id": state.rule_set_id,
+                "snapshot_id": state.snapshot_id,
+                "graph_id": state.graph_id,
+                "user_id": state.user_id,
+            },
+            reason_code=reason_code,
+            correlation_id=state.correlation_id,
+            pipeline_version=state.pipeline_version,
+            dedup_key=f"graph:{event_type}:{state.task_id}",
+        )
+    except Exception:  # pragma: no cover - 指标失败不影响构图
+        logger.warning("图谱指标事件写入失败（不影响构图）: task=%s", state.task_id, exc_info=True)
 
 
 def create_state_for_test(

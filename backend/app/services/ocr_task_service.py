@@ -22,6 +22,12 @@ from sqlalchemy.orm import Session
 from ..constants import DOC_OTHER
 from ..database import SessionLocal, bind_tenant
 from ..models import Contract, Document, DocumentType, OcrTask, RuleSet
+from ..observability import (
+    correlation_context,
+    current_correlation_id,
+    new_correlation_id,
+    normalize_correlation_id,
+)
 from ..tenant_scope import tenant_get
 from .doc_normalizer import normalize_doc_type, normalize_document_fields
 from .ocr_service import (
@@ -160,11 +166,14 @@ def start_ocr_for_doc(
     rule_set_id: uuid.UUID,
     doc_id: uuid.UUID,
     profile: str = OCR_PROFILE_TYPE,
+    *,
+    correlation_id: str | None = None,
 ) -> OcrTask:
     """对单个文档启动 OCR（异步）。
 
     创建 OcrTask(scope=single_doc)，起后台线程处理，立即返回任务对象。
     profile="type" 使用该文档类型的 OCR 增强点（默认）；"base" 仅基础字段模板。
+    correlation_id 未给出时读当前请求上下文；线程内显式重新绑定（裸线程不继承）。
     """
     doc = tenant_get(db, Document, doc_id, tenant_id)
     if doc is None:
@@ -177,6 +186,7 @@ def start_ocr_for_doc(
     # 先回收中断的旧任务，避免前端因陈旧 running 状态禁用触发按钮
     reconcile_stale_tasks(db, tenant_id=tenant_id)
 
+    effective_correlation = _resolve_correlation(correlation_id)
     profile_data = _prepare_profile(db, tenant_id, doc.doc_type, profile)
     task = OcrTask(
         tenant_id=tenant_id,
@@ -187,6 +197,7 @@ def start_ocr_for_doc(
         total_count=1,
         stage="准备中",
         applied_config=build_applied_config(profile, {doc.doc_type: profile_data}),
+        correlation_id=effective_correlation,
     )
     db.add(task)
     db.commit()
@@ -196,7 +207,7 @@ def start_ocr_for_doc(
     # 起后台线程：使用独立 Session，不复用请求 session
     t = threading.Thread(
         target=_run_single_doc,
-        args=(task_id, tenant_id, doc_id, profile_data),
+        args=(task_id, tenant_id, doc_id, profile_data, effective_correlation),
         name=f"ocr-single-{task_id}",
         daemon=True,
     )
@@ -211,6 +222,8 @@ def start_ocr_for_contract(
     contract_id: uuid.UUID,
     force: bool = False,
     profile: str = OCR_PROFILE_TYPE,
+    *,
+    correlation_id: str | None = None,
 ) -> OcrTask:
     """对合同下文档批量启动 OCR（异步）。
 
@@ -250,6 +263,7 @@ def start_ocr_for_contract(
             )
         profiles_by_doc[str(d.id)] = profiles_by_type[d.doc_type]
 
+    effective_correlation = _resolve_correlation(correlation_id)
     task = OcrTask(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -258,6 +272,7 @@ def start_ocr_for_contract(
         total_count=len(docs),
         stage="准备中",
         applied_config=build_applied_config(profile, profiles_by_type),
+        correlation_id=effective_correlation,
     )
     db.add(task)
     db.commit()
@@ -267,7 +282,7 @@ def start_ocr_for_contract(
 
     t = threading.Thread(
         target=_run_batch,
-        args=(task_id, tenant_id, doc_ids, profiles_by_doc),
+        args=(task_id, tenant_id, doc_ids, profiles_by_doc, effective_correlation),
         name=f"ocr-batch-{task_id}",
         daemon=True,
     )
@@ -275,8 +290,29 @@ def start_ocr_for_contract(
     return task
 
 
+def _resolve_correlation(correlation_id: str | None) -> str:
+    """解析本次任务的相关 ID：显式值 → 当前上下文 → 新生成（保证任务可串联）。"""
+    return (
+        normalize_correlation_id(correlation_id)
+        or current_correlation_id()
+        or new_correlation_id()
+    )
+
+
 # ============ 后台线程 ============
 def _run_single_doc(
+    task_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    doc_id: uuid.UUID,
+    profile_data: dict | None = None,
+    correlation_id: str | None = None,
+) -> None:
+    """线程入口：绑定相关 ID 后处理单个文档 OCR。"""
+    with correlation_context(correlation_id):
+        _process_single_doc(task_id, tenant_id, doc_id, profile_data)
+
+
+def _process_single_doc(
     task_id: uuid.UUID,
     tenant_id: uuid.UUID,
     doc_id: uuid.UUID,
@@ -335,6 +371,7 @@ def _run_single_doc(
         task.stage = "完成"
         task.end_time = datetime.now()
         db.commit()
+        _emit_ocr_summary(db, task)
     except Exception as e:
         db.rollback()
         logger.error("OCR 任务 %s 失败: %s", task_id, e, exc_info=True)
@@ -345,6 +382,7 @@ def _run_single_doc(
                 task.error = str(e)
                 task.end_time = datetime.now()
                 db.commit()
+                _emit_ocr_summary(db, task, reason_code="ocr_error")
         except Exception:
             logger.error("回写 OCR 失败状态时出错", exc_info=True)
     finally:
@@ -352,6 +390,18 @@ def _run_single_doc(
 
 
 def _run_batch(
+    task_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    doc_ids: list[uuid.UUID],
+    profiles_by_doc: dict[str, dict] | None = None,
+    correlation_id: str | None = None,
+) -> None:
+    """线程入口：绑定相关 ID 后批量处理多个文档。"""
+    with correlation_context(correlation_id):
+        _process_batch(task_id, tenant_id, doc_ids, profiles_by_doc)
+
+
+def _process_batch(
     task_id: uuid.UUID,
     tenant_id: uuid.UUID,
     doc_ids: list[uuid.UUID],
@@ -446,6 +496,7 @@ def _run_batch(
         task.stage = f"完成: 成功 {success}/{total}, 失败 {failed}"
         task.end_time = datetime.now()
         db.commit()
+        _emit_ocr_summary(db, task, reason_code="partial_failure" if failed else "ok")
     except Exception as e:
         db.rollback()
         logger.error("OCR 任务 %s 失败: %s", task_id, e, exc_info=True)
@@ -456,10 +507,25 @@ def _run_batch(
                 task.error = str(e)
                 task.end_time = datetime.now()
                 db.commit()
+                _emit_ocr_summary(db, task, reason_code="ocr_error")
         except Exception:
             logger.error("回写 OCR 失败状态时出错", exc_info=True)
     finally:
         db.close()
+
+
+def _emit_ocr_summary(db: Session, task: OcrTask, *, reason_code: str | None = None) -> None:
+    """OCR 终态写一条指标汇总事件（best-effort：失败只 warning，不影响识别）。"""
+    from .refactor_metrics import record_ocr_summary
+
+    try:
+        record_ocr_summary(
+            db, task, reason_code=reason_code, correlation_id=task.correlation_id
+        )
+        db.commit()
+    except Exception:  # pragma: no cover - 指标失败不影响识别
+        logger.warning("OCR 指标事件写入失败（不影响识别）: task=%s", task.id, exc_info=True)
+        db.rollback()
 
 
 # ============ 查询 ============

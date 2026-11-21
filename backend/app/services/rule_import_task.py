@@ -15,9 +15,15 @@ import logging
 import os
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
+
+from ..observability import (
+    DEFAULT_PIPELINE_VERSION,
+    correlation_context,
+    current_correlation_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +55,11 @@ class ImportProgress:
     error: Optional[str] = None
     created_at: str = ""
     updated_at: str = ""
+    # ===== Task E0.1：相关 ID / 流水线版本 / 启动时开关快照 =====
+    # 这三个字段只用于留档与指标串联，**不进 to_dict()**（对外 API 输出键不能变）
+    correlation_id: str = ""
+    pipeline_version: str = DEFAULT_PIPELINE_VERSION
+    feature_flags_snapshot: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,7 +103,15 @@ def create_task(
     tenant_id: uuid.UUID | str,
     user_id: uuid.UUID | str,
     file_name: str,
+    *,
+    correlation_id: str | None = None,
+    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    feature_flags_snapshot: dict | None = None,
 ) -> ImportProgress:
+    """创建导入任务：捕获本次请求的相关 ID、流水线版本与开关快照。
+
+    correlation_id 未显式给出时读当前上下文（HTTP 中间件已按请求绑定）。
+    """
     now = datetime.now(timezone.utc).isoformat()
     task = ImportProgress(
         task_id=__import__("uuid").uuid4().hex,
@@ -102,11 +121,34 @@ def create_task(
         file_name=file_name,
         created_at=now,
         updated_at=now,
+        correlation_id=current_correlation_id() if correlation_id is None else correlation_id,
+        pipeline_version=pipeline_version,
+        feature_flags_snapshot=(
+            _capture_feature_flags_snapshot(tenant_id)
+            if feature_flags_snapshot is None
+            else dict(feature_flags_snapshot)
+        ),
     )
     with _TASKS_LOCK:
         _TASKS[task.task_id] = task
     _persist(task)
     return task
+
+
+def _capture_feature_flags_snapshot(tenant_id: uuid.UUID | str) -> dict:
+    """best-effort 捕获开关快照：失败回退 {}，绝不影响导入任务创建。"""
+    from .refactor_metrics import capture_feature_flags_snapshot
+
+    try:
+        from ..database import SessionLocal, bind_tenant
+
+        with SessionLocal() as db:
+            # 显式绑定租户：未绑定会话会跳过第二道租户过滤（fail-open）
+            bind_tenant(db, uuid.UUID(str(tenant_id)))
+            return capture_feature_flags_snapshot(db, uuid.UUID(str(tenant_id)))
+    except Exception:  # pragma: no cover - 快照失败不影响导入
+        logger.warning("捕获流水线开关快照失败（不影响导入）", exc_info=True)
+        return {}
 
 
 def update_task(task: ImportProgress, **kwargs: Any) -> None:
@@ -143,10 +185,23 @@ def run_import_task(
     skill_ids: list | None = None,
     scenario: str | None = None,
 ) -> None:
-    """后台线程入口：执行完整导入流程并更新任务进度。
+    """后台线程入口：绑定本次导入的相关 ID 后执行完整流程。
 
+    裸线程不继承 contextvar，因此这里用任务上捕获的 correlation_id 显式绑定，
+    让导入链路内的指标事件、日志都挂在同一个 correlation 上。
     异常会被捕获并写入 task.error，不会导致进程崩溃。
     """
+    with correlation_context(task.correlation_id):
+        _run_import_task(task, file_path, filename, skill_ids, scenario)
+
+
+def _run_import_task(
+    task: ImportProgress,
+    file_path: str,
+    filename: str,
+    skill_ids: list | None = None,
+    scenario: str | None = None,
+) -> None:
     from ..database import SessionLocal
     from ..tenant_scope import bind_tenant
     from .rule_document_import_service import (
