@@ -52,12 +52,21 @@ class ImportSkillScopeTests(unittest.TestCase):
         }
 
         class FakeSession:
+            """只支持 import_rules_with_skills 真正需要的两类查询。
+
+            非规则集语句（实验开关的一次性读取）返回"空设置"：让
+            ``get_pipeline_flags`` 走**正常的 fail-closed 全 off** 路径，
+            而不是靠 AttributeError 撞进 except —— 后者会掩盖真实的查询行为。
+            """
+
             def __init__(self) -> None:
                 self.statements = []
 
             def execute(self, statement):
                 self.statements.append(statement)
-                return SimpleNamespace(scalar_one_or_none=lambda: rule_set)
+                if "rule_sets" in str(statement):
+                    return SimpleNamespace(scalar_one_or_none=lambda: rule_set)
+                return SimpleNamespace(all=lambda: [])
 
         db = FakeSession()
         directive = SimpleNamespace()
@@ -81,7 +90,18 @@ class ImportSkillScopeTests(unittest.TestCase):
             )
 
         self.assertIs(result, expected)
-        self.assertEqual(len(db.statements), 1)
+        # DB 足迹契约（E1.3 修订）：恰好一次规则集查询 + 恰好一次实验开关读取
+        # （影子请求构造的一次性只读快照；读到空设置 → fail-closed 全 off）。
+        # 断言**总数与构成**，任何意外新增的查询都会在这里红灯。
+        kinds = [
+            "rule_sets"
+            if "rule_sets" in str(statement)
+            else "system_settings"
+            if "system_settings" in str(statement)
+            else f"unexpected:{statement}"
+            for statement in db.statements
+        ]
+        self.assertEqual(kinds, ["rule_sets", "system_settings"])
         compile_directive.assert_called_once_with(
             db, tenant_id, rule_set_id, scenario=None
         )

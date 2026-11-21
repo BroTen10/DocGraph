@@ -222,6 +222,7 @@ def _run_import_task(
         extract_document_from_file,
     )
     from .rule_import_service import import_rules_with_skills
+    from .rule_shadow_adapter import build_shadow_request_from_document
 
     db = SessionLocal()
     try:
@@ -242,6 +243,20 @@ def _run_import_task(
         declared_scenario = metadata.get("scenario")
         effective_scenario = scenario or declared_scenario
 
+        # Task E1.3：影子请求（用**任务启动时捕获**的开关快照，运行中不漂移；
+        # off 时返回 None —— 不读文件字节、不开会话、不写行）
+        shadow_request = build_shadow_request_from_document(
+            tenant_id=uuid.UUID(task.tenant_id),
+            rule_set_id=uuid.UUID(task.rule_set_id),
+            file_path=file_path,
+            filename=filename,
+            document=document,
+            flags_snapshot=task.feature_flags_snapshot,
+            correlation_id=task.correlation_id or None,
+            pipeline_version=task.pipeline_version,
+            task_id=task.task_id,
+        )
+
         # 阶段 2+3：解析 → 入库 → 冲突检测（带进度）
         update_task(task, status="parsing", message="正在调用大模型解析规则…")
         result = import_rules_with_skills(
@@ -255,6 +270,7 @@ def _run_import_task(
             source_meta={"filename": filename, **metadata},
             scenario=effective_scenario,
             import_context=build_import_context(metadata),
+            shadow_request=shadow_request,
         )
         result["scenario"] = result.get("scenario") or effective_scenario
         warnings = list(result.get("import_warnings") or [])

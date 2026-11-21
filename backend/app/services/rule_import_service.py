@@ -18,6 +18,8 @@ import copy
 import logging
 import re
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import select
@@ -26,7 +28,7 @@ from sqlalchemy.orm import Session
 from ..constants import ALL_DOC_TYPES, CHECK_CATEGORIES
 from ..llm_client import LLMError, get_llm_client
 from ..models import DocumentType, Rule, RuleSet
-from . import rule_defects
+from . import rule_defects, rule_shadow_adapter
 from .rule_service import create_rule
 from ..schemas.rule import RuleCreate, ConflictReport
 from .rule_parse_engine import (
@@ -64,6 +66,43 @@ _TABLE_ROW_SYSTEM_ADDITION = """### 表格行解析约束（系统注入，优�
 
 # 单次 LLM 调用允许的最大输入文本长度（字符）。超过则分段解析，避免输出截断。
 _MAX_CHUNK_CHARS = 2000
+
+#: 规则解析的 LLM 调用参数（**单一真源**）：真实调用与影子快照共用同一份，
+#: 避免"快照写的是一套、实际调的是另一套"的漂移。
+LLM_CALL_PARAMS: dict[str, Any] = {
+    "temperature": 0.1,
+    "max_tokens": 8192,
+    "disable_thinking": True,
+}
+
+
+# ============ Task E1.3：影子捕获的传递通道 ============
+# 影子捕获器经 contextvar 传给 import_rules_from_text（**不改它的调用契约**：
+# 既有调用方与 mock 断言逐字不变）。off 时恒为 None，所有插入点直接短路。
+_SHADOW_CAPTURE: ContextVar[Any] = ContextVar("rule_import_shadow_capture", default=None)
+
+
+@contextmanager
+def shadow_capture_context(capture: Any):
+    """绑定本次导入的影子捕获器（线程内生效；退出即还原）。"""
+
+    token = _SHADOW_CAPTURE.set(capture)
+    try:
+        yield capture
+    finally:
+        _SHADOW_CAPTURE.reset(token)
+
+
+def current_shadow_capture() -> Any:
+    """当前影子捕获器；未开启（``off``）恒为 ``None``。"""
+
+    return _SHADOW_CAPTURE.get()
+
+
+#: ``shadow_request`` 的"调用方未提供"哨兵。显式传 ``None`` 表示**入口已判定不写影子**
+#: （例如文件入口用任务启动时的开关快照判定为 off），此时不再回读开关、不再构造请求——
+#: 否则会绕开"运行中不漂移"，还可能把文件导入记成 ``pasted_text`` 材料。
+_AUTO_SHADOW_REQUEST: Any = object()
 
 
 def _split_text(text: str, max_chars: int = _MAX_CHUNK_CHARS) -> list[str]:
@@ -773,6 +812,66 @@ def _with_correction_digest(
     )
 
 
+def _open_shadow_capture(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    raw_text: str,
+    shadow_request: Any,
+    skill_objects: list[Any],
+) -> Any:
+    """Task E1.3：构造影子请求并开启影子 run（**绝不抛**，失败一律降级为"不写影子"）。
+
+    三种入参语义（**哨兵必须原样透传到这里**，调用点不得塌陷成 ``None``）：
+
+    - ``_AUTO_SHADOW_REQUEST``（调用方未提供）→ 走文本入口自建请求；
+    - ``None``（入口已判定不写影子，例如文件入口用任务启动时的开关快照判定为 off）
+      → **直接返回 ``None``：不回读开关、不查库、不写行**；
+    - 真实请求 → 原样使用（``enabled`` 为假时同样直接返回，不额外查询）。
+
+    提示词模板 sha256 只在这里读一次（仅影子开启时），进编译配置哈希；
+    任何异常都只 warning：旧导入永远不受观测设施影响。
+    """
+
+    try:
+        if shadow_request is _AUTO_SHADOW_REQUEST:
+            shadow_request = rule_shadow_adapter.build_shadow_request_from_text(
+                db=db,
+                tenant_id=tenant_id,
+                rule_set_id=rule_set_id,
+                raw_text=raw_text,
+            )
+        if shadow_request is None:
+            return None
+        if not getattr(shadow_request, "enabled", False):
+            # 入口已判定 off（例如文件入口用任务启动时的快照判定）：不再回读开关
+            return None
+        prompt_snapshot = rule_shadow_adapter.build_prompt_snapshot(
+            system_template=get_prompt(db, tenant_id, "rule_import.system"),
+            user_template=get_prompt(db, tenant_id, "rule_import.user"),
+        )
+        return rule_shadow_adapter.begin_shadow_import(
+            db,
+            shadow_request,
+            parser_snapshot={
+                **rule_shadow_adapter.SHADOW_PARSER_SNAPSHOT,
+                # 分段长度是"编译器配置"的一部分：与 _split_text 共用同一常量
+                "max_chunk_chars": _MAX_CHUNK_CHARS,
+            },
+            model_snapshot=rule_shadow_adapter.build_model_snapshot(
+                get_llm_client(), LLM_CALL_PARAMS
+            ),
+            prompt_snapshot=prompt_snapshot,
+            skill_snapshot=[
+                rule_shadow_adapter.skill_identity(skill) for skill in skill_objects
+            ],
+        )
+    except Exception:
+        logger.warning("影子导入初始化失败（不影响旧导入）", exc_info=True)
+        return None
+
+
 def import_rules_from_text(
     db: Session,
     tenant_id: uuid.UUID,
@@ -802,6 +901,8 @@ def import_rules_from_text(
         {"total": 解析总数, "imported": 入库成功数, "skipped": 跳过数, "rules": [入库的规则],
          "errors": [跳过原因], "conflict_report": 冲突与缺陷报告}
     """
+    # Task E1.3：影子捕获器（off 时为 None，P0–P6 全部短路；不改返回结构）
+    shadow_capture = current_shadow_capture()
     raw_text = (raw_text or "").strip()
     if not raw_text:
         raise ValueError("规则清单文本为空")
@@ -849,8 +950,9 @@ def import_rules_from_text(
     ontology: dict[str, list] = {"doc_types": [], "fields": [], "check_intents": []}
     for idx, chunk in enumerate(chunks, start=1):
         chunk_source_refs = _source_refs_in_text(chunk)
+        user_template = get_prompt(db, tenant_id, "rule_import.user")
         try:
-            user_prompt = get_prompt(db, tenant_id, "rule_import.user").format(
+            user_prompt = user_template.format(
                 doc_types=doc_types_str,
                 check_categories=check_categories_str,
                 raw_text=chunk,
@@ -858,7 +960,7 @@ def import_rules_from_text(
             )
         except KeyError:
             # 租户自定义模板使用了未知占位符：退化为只填充基础占位符
-            user_prompt = get_prompt(db, tenant_id, "rule_import.user").format(
+            user_prompt = user_template.format(
                 doc_types=doc_types_str,
                 check_categories=check_categories_str,
                 raw_text=chunk,
@@ -866,7 +968,8 @@ def import_rules_from_text(
             if import_context:
                 user_prompt = f"{import_context}\n\n{user_prompt}"
         # 构建动态 System Prompt（附加 Skill 指令 + 领域上下文）
-        system_content = get_prompt(db, tenant_id, "rule_import.system")
+        system_template = get_prompt(db, tenant_id, "rule_import.system")
+        system_content = system_template
         if source_rows:
             system_content += "\n\n" + _TABLE_ROW_SYSTEM_ADDITION
         if directive:
@@ -888,15 +991,24 @@ def import_rules_from_text(
         system_content = _with_correction_digest(
             system_content, db, tenant_id, rule_set_id
         )
+        # P0（E1.3）：首个分段的提示词定稿 → 影子只留 sha256 与计数，绝不存正文
+        if shadow_capture is not None and idx == 1:
+            shadow_capture.note_llm_call(
+                system_template=system_template,
+                system_content=system_content,
+                user_template=user_template,
+                model=llm,
+                params=LLM_CALL_PARAMS,
+                chunk_total=len(chunks),
+                chunk_index=idx,
+            )
         try:
             resp = llm.chat_json(
                 messages=[
                     {"role": "system", "content": system_content},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0.1,
-                max_tokens=8192,
-                disable_thinking=True,
+                **LLM_CALL_PARAMS,
             )
         except (LLMError, ValueError) as e:
             logger.error("规则导入 第 %d/%d 段 LLM 解析失败: %s", idx, len(chunks), e)
@@ -1054,6 +1166,9 @@ def import_rules_from_text(
         # 校验放宽（批次 10）：不再强制 doc_type/check_category，只要求有可执行内容
         if not rule_text and not (structure and structure.get("assertion")):
             errors.append(f"第 {i} 条：规则文本与结构化断言均为空，跳过")
+            # P1（E1.3）：该候选在 V2 侧标 rejected(candidate_invalid)，不改旧结果
+            if shadow_capture is not None:
+                shadow_capture.note_skipped(rule_index=i, item=item, error=errors[-1])
             continue
         # rule_text 缺失时用结构化断言生成可读文本（RuleCreate.rule_text 必填）
         if not rule_text and structure and structure.get("assertion"):
@@ -1233,6 +1348,42 @@ def import_rules_from_text(
             "merged_from": (source_row or {}).get("merged_from"),
         }
 
+        # 原文对照用的分段下标（P2/P4 共用；取值与历史行为完全一致）
+        ci = rule_chunks[i - 1] if i - 1 < len(rule_chunks) else None
+        chunk_text = (
+            chunks[ci - 1]
+            if isinstance(ci, int) and 0 <= ci - 1 < len(chunks)
+            else None
+        )
+
+        # P2（E1.3）：构造一次旧规则视图，供 P3/P4/P5/P6 复用（off 时完全不构造）
+        view = (
+            rule_shadow_adapter.legacy_rule_view(
+                rule_index=i,
+                rule_text=rule_text,
+                doc_type=doc_type or "",
+                check_category=check_category or "",
+                scenario=scenario,
+                scope=scope,
+                intents=intents,
+                structure=structure,
+                raw_structure=(
+                    item.get("structure")
+                    if isinstance(item.get("structure"), dict)
+                    else None
+                ),
+                tolerance=tolerance,
+                priority=priority,
+                confidence=confidence,
+                source_ref=source_ref or None,
+                chunk_index=ci if isinstance(ci, int) else None,
+                chunk_text=chunk_text,
+                source_row=source_row,
+            )
+            if shadow_capture is not None
+            else None
+        )
+
         # ----- 2. 规则集内语义去重+智能合并（批次 10：不再按 (doc_type, check_category) 格子分组）-----
         normed = _normalize_text(rule_text)
         existing_rules = db.execute(
@@ -1263,6 +1414,14 @@ def import_rules_from_text(
                 f"已自动合并（{rule_text[:30]}...）"
             )
             errors.append(skipped_detail)
+            # P3（E1.3）：合并去重 → 该候选在 V2 侧标 rejected(duplicate_of_existing_rule)
+            if shadow_capture is not None and view is not None:
+                shadow_capture.note_merged(
+                    view=view,
+                    defects=clean_defects,
+                    target_rule_id=dup_rule.id,
+                    target_rule_code=dup_rule.rule_code,
+                )
             continue
 
         # ----- 3. 规则健康状态分类 -----
@@ -1306,15 +1465,27 @@ def import_rules_from_text(
             rule_dict["source_ref"] = source_ref or None
             rule_dict["source_row"] = (source_row or {}).get("row")
             # 原文对照：记录该规则来源的分段原文，供前端"原文 ↔ 解析结果"视图
-            ci = rule_chunks[i - 1] if i - 1 < len(rule_chunks) else None
             if isinstance(ci, int) and 0 <= ci - 1 < len(chunks):
                 rule_dict["source_text"] = chunks[ci - 1]
+            # P4（E1.3）：入库成功 → 按旧链路判定写候选状态（不重新判）
+            if shadow_capture is not None and view is not None:
+                shadow_capture.note_created(
+                    view=view,
+                    defects=clean_defects,
+                    live_rule_id=rule_dict.get("id"),
+                    live_rule_code=rule_dict.get("rule_code"),
+                    live_status=rule_dict.get("status"),
+                    live_enabled=rule_dict.get("enabled"),
+                )
             imported.append(rule_dict)
             if progress is not None:
                 update_task(progress, imported_rules=len(imported),
                             message=f"已入库 {len(imported)}/{len(raw_rules)} 条")
         except Exception as e:
             errors.append(f"第 {i} 条：入库失败 - {e}")
+            # P5（E1.3）：单条入库失败 → 候选 rejected(candidate_invalid)，原因留在出处
+            if shadow_capture is not None and view is not None:
+                shadow_capture.note_rule_failed(view=view, error=str(e))
             if progress is not None:
                 update_task(progress, import_errors=len(errors))
 
@@ -1501,6 +1672,17 @@ def import_rules_from_text(
             ]
         ))
 
+    # P6（E1.3）：批次级事实（ontology 声明 / 覆盖率 / 旧缺陷清单）交给影子批次。
+    # 这里传**整份** all_clean_defects：capture 自己剔掉"已挂在候选上"的条目，
+    # 剩下的（批次级 + 指向不存在规则的孤儿缺陷）落 target_kind="run"，一条都不丢。
+    if shadow_capture is not None:
+        shadow_capture.finish(
+            ontology=ontology,
+            source_coverage=source_coverage,
+            source_rows=source_rows,
+            batch_defects=all_clean_defects,
+        )
+
     return {
         "total": len(raw_rules),
         "imported": len(imported),
@@ -1526,6 +1708,7 @@ def import_rules_with_skills(
     source_meta: dict[str, Any] | None = None,
     scenario: str | None = None,
     import_context: str | None = None,
+    shadow_request: Any = _AUTO_SHADOW_REQUEST,
 ) -> dict[str, Any]:
     """从文本导入规则，自动加载并应用 Skill。
 
@@ -1542,9 +1725,12 @@ def import_rules_with_skills(
         source_meta: 来源文件元数据
         scenario: 本次导入声明的业务场景键（优先级高于规则集默认场景）
         import_context: 文档级声明（场景、术语与别名），注入用户提示词头部
+        shadow_request: Task E1.3 影子请求（文件入口由 ``rule_import_task`` 构造）。
+            **不传**（哨兵）时按文本入口自建请求；显式传 ``None`` 表示入口已判定
+            ``off``（不写影子），两种情况下 ``off`` 都**不开会话、不写行、不查新表**
 
     Returns:
-        同 import_rules_from_text 的返回
+        同 import_rules_from_text 的返回（**键集与取值一字不改**）
     """
     rule_set = db.execute(
         select(RuleSet).where(
@@ -1625,18 +1811,45 @@ def import_rules_with_skills(
     else:
         resolved_scenario = resolve_scenario(rule_set, scenario)
 
-    result = import_rules_from_text(
+    # ===== Task E1.3：影子捕获（off 时零会话、零写入、零新查询）=====
+    # 时机 = "提取成功 + Skill 编译完成"之后、LLM 解析之前（计划 §4）。
+    applied_skill_objects: list[Any] = list(preset_skills)
+    if skill_ids:
+        for s in skills:
+            if s.id not in baseline_ids and s not in applied_skill_objects:
+                applied_skill_objects.append(s)
+    capture = _open_shadow_capture(
         db,
-        tenant_id,
-        rule_set_id,
-        raw_text,
-        directive=directive,
-        progress=progress,
-        source_rows=source_rows,
-        source_meta=source_meta,
-        import_context=import_context,
-        scenario=resolved_scenario,
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        raw_text=raw_text,
+        # 哨兵原样透传：显式 None 必须与"未提供"区分开，否则文件入口判定 off 后
+        # 会被文本入口重新回读开关（多一次查询，且开关翻转时会把文件记成粘贴文本）
+        shadow_request=shadow_request,
+        skill_objects=applied_skill_objects,
     )
+
+    try:
+        with shadow_capture_context(capture):
+            result = import_rules_from_text(
+                db,
+                tenant_id,
+                rule_set_id,
+                raw_text,
+                directive=directive,
+                progress=progress,
+                source_rows=source_rows,
+                source_meta=source_meta,
+                import_context=import_context,
+                scenario=resolved_scenario,
+            )
+    except Exception as exc:  # 旧导入失败（含"未解析出任何规则"）→ 影子 run 标 failed
+        if capture is not None:
+            rule_shadow_adapter.abort_shadow_import(capture, error=exc)
+        raise
+    # 成功：一个事务写完整批（失败只标 run failed，绝不影响旧导入结果）
+    if capture is not None:
+        rule_shadow_adapter.finalize_shadow_import(capture)
 
     if not skill_ids:
         from ..default_rule_parse_skill import known_scenarios
