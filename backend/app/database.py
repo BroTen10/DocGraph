@@ -38,6 +38,10 @@ SessionLocal = sessionmaker(
 from . import tenant_scope as _tenant_scope  # noqa: E402,F401
 from .tenant_scope import bind_tenant, tenant_get, tenant_select  # noqa: E402,F401
 
+# 导入即注册规则生命周期不可变守卫（Task E1.1）。必须在 Base/engine/SessionLocal
+# 定义**之后**导入：守卫模块会 import models，而 models 依赖 database.Base。
+from .models import rule_lifecycle_guards as _rule_lifecycle_guards  # noqa: E402,F401
+
 
 def get_db() -> Generator[Session, None, None]:
     """FastAPI 依赖：每请求一个数据库会话。"""
@@ -76,6 +80,7 @@ def init_db() -> None:
         review_task,    # noqa: F401
         rule,           # noqa: F401
         rule_import_run,  # noqa: F401
+        rule_lifecycle,  # noqa: F401
         rule_parse_skill,  # noqa: F401
         rule_set,       # noqa: F401
         rule_snapshot,  # noqa: F401
@@ -102,6 +107,10 @@ def init_db() -> None:
     from .migrations.security_v1 import apply_security_v1_migration
 
     default_tenant = apply_security_v1_migration(engine)
+    # 规则生命周期 v2（Task E1.1）：11 张表幂等 create_all + 不可变性触发器
+    from .migrations.rule_lifecycle_v2 import apply_rule_lifecycle_v2_migration
+
+    apply_rule_lifecycle_v2_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）
