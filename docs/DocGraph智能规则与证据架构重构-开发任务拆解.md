@@ -752,14 +752,52 @@ execution_hint: deterministic | semantic | hybrid
 
 **实现要求**：
 
-- [ ] 每阶段输入/输出持久化到 CompilationRun stage records，便于复现。
-- [ ] prompt/model/version/temperature/max_tokens 全部快照。
-- [ ] LLM 失败、JSON 异常、输出缺项要区分原因码。
-- [ ] 置信度不采用单次模型自评分；综合 critic agreement、校验通过、来源覆盖、稳定性形成 calibrated score。
-- [ ] 相同请求可幂等重试。
-- [ ] 不保存隐藏思维链；只保存结构化缺陷、证据引用和简短 rationale。
+- [x] 每阶段输入/输出持久化到 CompilationRun stage records，便于复现。
+- [x] prompt/model/version/temperature/max_tokens 全部快照。
+- [x] LLM 失败、JSON 异常、输出缺项要区分原因码。
+- [x] 置信度不采用单次模型自评分；综合 critic agreement、校验通过、来源覆盖、稳定性形成 calibrated score。
+- [x] 相同请求可幂等重试。
+- [x] 不保存隐藏思维链；只保存结构化缺陷、证据引用和简短 rationale。
 
 **测试**：LLM stub 覆盖首次通过、自修复成功、重试耗尽、部分 clause 失败、组合规则。
+
+> **完成记录（2026-11-21）**：commit `746284e`（数据层）、`21c050f`（编译器）、`6638945`（数据安全闸门）。
+> 新增 `services/rule_compiler_stages.py`（契约与纯函数）、`rule_compiler_prompts.py`（8 个租户可覆盖模板）、
+> `rule_compiler.py`（编排）、第 12 张表 `rule_compilation_stages`（追加型/不可 UPDATE）。
+> 测试：`tests/test_rule_compiler_orchestration.py`（52）+ `tests/test_rule_compiler_failures.py`（25）；
+> 全量 `pytest tests -q` → 807 passed / 13 skipped（基线 723/13）。
+> 独立 Reviewer 结论：**未发现阻塞问题**（六阶段留痕、永不发布、confidence 公式与五条停止判据均经独立复现）。
+>
+> **关键设计**：
+> 1. **stage records 单独成表**（不是 JSONB 列）：逐阶段独立行才能按 (run,stage,attempt) 查询与幂等，
+>    每阶段独立小事务落库（JSONB 做不到"部分写入"），并复用 E1.1 现成的不可变守卫函数（函数数不变，触发器 7→8）。
+> 2. **calibrated confidence**：`v`=校验通过、`a`=critic 一致度、`c`=来源覆盖、`s`=1/修复代数，
+>    权重 `{a .30, v .30, c .25, s .15}`；**缺失分量权重重归一，且 critic 缺失时硬上限 0.60**
+>    （"critic 死了"绝不能变成自动通过）。写入 `canonical_ast.metadata`（UNHASHED ⇒ **不影响 fingerprint**）。
+>    `stability` 定义为 `1/attempts`，**不是**跨运行 AST 一致性（后者需第二次全量 LLM，登记 E7 离线评测）。
+> 3. **自修复五条停止判据**：收敛 / 无进展（错误码集合未严格缩小）/ 回环（`structural_signature` 命中已见集合）/
+>    预算耗尽 / LLM 失败。**细分原因码只进 stage record 与 Finding**，`transition_candidate` 只用状态机允许的码。
+> 4. **四段 LLM 响应模型全 `extra="forbid"`**：未知键 ⇒ 降级为 `llm_output_invalid`，**结构上不可能落库**；
+>    落库前再跑 JSONB 键黑名单兜底（审查者全库 56 个 JSONB 列扫描 canary 零命中）。
+> 5. **E2.3 不接线**（接线归 E2.7）：`off` 时零读文件/零 LLM/零写入/零 Finding；run 终态最多 `resolving`，
+>    **永不调用** `evaluate_publish_gate` / `mark_ready_to_publish` / `create_draft_version`（有源码扫描断言）。
+>
+> **⚠️ 实施期间发生的数据事故（必须记录）**：某次**独立脚本入口**（`python tests/test_rule_compiler_orchestration.py`）
+> 只导出了 `PG_PASSWORD` 而没有 `DATABASE_URL`，`app.config.Settings` 回落到 `backend/.env` 的 `PG_DB=doc_review`（本地开发库），
+> 模块级夹具执行 `DROP SCHEMA public CASCADE` + `init_db`，**抹掉了本地开发库的全部业务数据**（无基备，不可恢复）。
+> 处置：① 新增 `tests/db_safety.py` 两层防护——`bind_test_database()`（在任何 `app.*` 导入前把 `TEST_DATABASE_URL` 映射为
+> `DATABASE_URL`，缺省时按约定拼 `*_test` DSN）与 `require_test_database(engine)`（**每一处 `DROP SCHEMA` 之前**拒绝非 `_test` 库，
+> pytest 下 skip、独立脚本下退出码 2）；② 接线到全部四处测试重建点；③ **`init_db()` 的 `DB_RESET_ON_STARTUP=true` 分支补同口径闸门**
+> （这是审查者发现的第 5 处、原本无守卫的重建点）；④ 两处全库计数断言按租户收窄，避免共享库时误伤。
+> **残留影响**：`doc_review` 现为"刚 init_db"的干净态（36 表 / 27 行种子）；
+> Neo4j **未被动过**（329 个 `RuleEntity` / 785 条关系 / 112 个不同 rule_id，但只是 11-20 14:21 的快照）；
+> `backend/uploads/` 仍有原始文档（含中文原名，如 `恒炜烨：出口代理协议 正本.pdf`），另有测试写入的 102 个占位文件（需清理）。
+> 恢复路径建议：上传件重新导入 + LLM 重跑编译，并与 Neo4j 既有图交叉校验；**同时先给开发库做基备并开启归档**。
+>
+> **登记给 E2.7 的接线清单**：① 接线点两处（`rule_import_task._run_import_task` 提取之后；`import_rules_with_skills`）；
+> ② **发布只认叶子候选**（自修复链末端，`parent_candidate_id` 无子者），父候选停在 `self_repairing`；
+> ③ `RUN_STATS_KEYS` 增 `source_blocks`/`source_blocks_covered`；④ `rule_shadow_adapter.map_source_coverage` 委托 E2.2；
+> ⑤ 清理 `rule_lifecycle_hash` 的 5 个私有再导出；⑥ 门禁必须与 `status == "ok"` 合取。
 
 ## Task E2.4：执行 Skill validations 并把人工 Skill 降级为兼容输入
 
