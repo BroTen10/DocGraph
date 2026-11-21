@@ -1061,6 +1061,62 @@ observed → escalated_collision → merged | new | rejected_tombstone
 - 任一失败整体回滚；
 - 发布后兼容投影到现有 Rule 表，但投影不可反向成为事实源。
 
+> **完成记录（2026-11-22）**：commit `e3e325f`（C1–C2 门禁与接线）、`6a31f4f`（C3 投影）、`a3c1807`（C4–C6 发布服务/API/接线）。
+> 新增 `services/rule_publish_service.py`、`schemas/rule_publish.py`、`routers/rule_versions.py`（9 端点）、
+> `services/rule_projection.py`、`migrations/rule_publish_v1.py`（2 个幂等索引，**`Rule` 表零列变更**）；
+> 改 `rule_lifecycle_service.py`、`rule_validation_engine.py`、`rule_compiler.py`、`rule_compiler_stages.py`、
+> `rule_conflict_detector.py`、`schemas/rule.py`、`rule_shadow_adapter.py`、`rule_version_backfill.py`、
+> `rule_import_task.py`、`rule_import_service.py`、`main.py`、`database.py`。
+> 测试：`tests/test_rule_publish.py`（72）+ `tests/tenant/test_rule_version_isolation.py`（11）+ `tests/test_rule_projection.py`（17）；
+> 全量 `pytest tests -q` → **1105 passed / 14 skipped**（E2.7 前 997/14）。
+> 独立 Reviewer 结论：**有条件通过**（八条不变量、事务边界、投影不可反向、9 端点、四态开关、C6 接线**功能判定全部通过**且被独立复现）；
+> 2 项阻塞为测试卫生问题，已修。
+>
+> **关键设计**：
+> 1. **事务边界**：一次请求＝一个事务；服务层只 `flush`、**零 commit**（AST 扫描钉住），路由恰好 1 次 commit。
+>    `content_hash` **在 draft→publishing 之前**定稿；`metadata.execution_route` **在建 `RuleRevision` 之前**注入
+>    （`metadata` 在 UNHASHED ⇒ 哈希不变；事后 UPDATE 会被触发器拒）。
+> 2. **回滚不被不可变触发器挡住**：ROLLBACK 不是 UPDATE/DELETE，8 个触发器不触发（Reviewer 已在最深点注入验证）；
+>    因此发布路径**不需要** `rule_lifecycle_maintenance`。**投影失败＝整体回滚**，不做 degraded
+>    （否则会出现"版本已发布而投影失败"的撕裂态，正是本次重构要消灭的问题）。
+> 3. **不变量⑧的两条硬约束**：`check_category` **有意置空**（E3.1 要删分派）、`defects=[]` **不搬运 Finding**
+>    （缺陷是 `rule_findings` 的事实）；`detect_projection_drift` **只报不回写**；依赖方向 AST 守卫（注入即红）。
+> 4. **四态开关**：`off` ⇒ 503 零写入；`shadow` ⇒ **不写版本**、返回 `would_publish`；`canary` 用 E0.3 的稳定分桶；
+>    开关只从请求入口捕获一次的快照读。
+> 5. **发布只认叶子候选**、`rule_no` **走既有 allocate 路径**、拒绝 shadow artifact 所属 run、
+>    RuleGroup 成员校验（成员 ≥2、`at_least.threshold ∈ [1,count]`、`execution_hint` 一致）。
+>
+> **审查修掉的 2 项阻塞**（都是测试卫生，但会污染结果）：残留无断言调试用例（且 `set_settings` 不还原）；
+> 文件尾部被复制 4 份导致**生效的独立入口丢了 `os.chdir`**（注释里的约束失效）。
+> 另修 4 项：revalidate 把"结转"证据提到响应并点明**会被发布门当作本次结论使用**；
+> 接线守卫从字符串存在性改为 **AST**（原断言靠注释也能满足）；"stats 必须发布前定稿"改**显式断言**（原只靠调用顺序）；
+> 违例码拆成"可发出闭集"与"别名/登记表"。
+>
+> **偏离登记（如实）**：
+> - **revalidate 只重跑确定性 AST 校验 + run stats**，`field_validation` 按上一 attempt **结转**（AST 变化时降级 stale）。
+>   理由：`semantic_dedup`/`ontology_resolution`/`finding` 的输入是 `CompilerCapture` **内存态、未落库**，
+>   按当前 Skill 表现算会得到"另一个计划"＝伪造本 run 的结论；要重跑那些层只能重解析（`POST …/compilations?force=true`）。
+>   响应以 `not_rerun` + `field_validation_status` + `carried_from_attempt` 显式公开。
+> - **两种 409 body 是既成契约**：预检失败给逐条不变量 `publish_preflight_failed`；预检与 `publish_version` 内部门禁之间的
+>   TOCTOU 给只有 gate 的 `publish_gate_blocked`（服务层双门禁是有意设计）。客户端必须两种都处理 → 登记 E8.3 写入 API 文档。
+> - 单事务持规则集行锁：**保持不拆**（拆了会破坏不变量⑦），用 `stale_minutes=30` + 惰性 reconcile 兜底。
+> - `amount_percent` 被选作旧链路**标量**容差是隐含语义选择（已对齐既有消费口径）→ 登记 **E3.1/E8.2** 为"待消费方切换"的兼容项。
+> - **版本回滚端点不实现**（`superseded` 是终态，改回 `published` 会被服务层守卫与 DB 触发器双拒）：
+>   可用回滚＝**以旧内容建新版本再发布**（E1.4 先例），该能力已打通并有用例。`POST …/rollback` 登记 **E8.3**。
+>
+> **登记给后续 Task**：E3.1（`planner.*.v1` 必须解析为计划或显式失败；`execution_route` 若要强不可变需移入 HASHED 字段并升版）；
+> E8.3（回滚端点 + 两种 409 body 写入 API 文档）；E8.4（清理 `rule_lifecycle_hash` 的 5 个私有再导出）；
+> E6.2/E8（`find_candidates_for_live_rule` 的 GIN 索引）；shadow 档指标事件行数待 E0.1 指标侧补断言。
+
+---
+
+> **Epic E2 完成（2026-11-22）**：退出标准"自然语言→候选+Finding 可 shadow-run"具备，且**闭环到原子发布**。
+> 交付：E2.1 Canonical AST v2 与领域中立校验器；E2.2 文档级 Clause Map 与来源覆盖门；E2.3 六阶段可验证编译器；
+> E2.4 Skill validations 执行与人工 Skill 降级；E2.5 语义去重与冲突候选检索；E2.6 本体自动解析/负知识/provisional；
+> E2.7 原子发布服务与版本 API（9 端点）。
+> 测试从 Epic 起点 677 passed / 13 skipped 增长到 **1105 passed / 14 skipped**。
+> 全程 `rules.parser_v2_mode` 与 `rules.publish_v2_mode` **默认 off**，`off` 档与重构前逐字节一致（有 A/B 取证）。
+
 ---
 
 # Epic E3：版本化图谱与版本固定审查
