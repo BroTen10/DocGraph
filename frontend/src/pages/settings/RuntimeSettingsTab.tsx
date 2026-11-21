@@ -10,6 +10,7 @@ import {
   InputNumber,
   Modal,
   Segmented,
+  Select,
   Space,
   Spin,
   Switch,
@@ -27,25 +28,102 @@ import {
   UndoOutlined,
 } from '@ant-design/icons'
 import { settingsApi, getErrorMessage } from '../../api/client'
-import type { SettingsItem, PromptOptimizeResult } from '../../types'
+import type { RejectedSetting, SettingsItem, PromptOptimizeResult } from '../../types'
 import VersionCard from '../../components/VersionCard'
 
 const { Text, Paragraph } = Typography
 const { TextArea } = Input
 
-const GROUP_ORDER = ['OCR 识别', '规则解析', '审查与建议', '文档类型', '图谱', '运行参数']
+const GROUP_ORDER = [
+  'OCR 识别',
+  '规则解析',
+  '审查与建议',
+  '文档类型',
+  '图谱',
+  '运行参数',
+  '实验特性',
+]
 const ALL_GROUP = '全部'
+/** 后端约定的实验特性分组名：只有该分组需要展示影子/放量风险提示 */
+const EXPERIMENTAL_GROUP = '实验特性'
 
-type StatusFilter = 'all' | 'custom' | 'prompt' | 'param'
+type StatusFilter = 'all' | 'custom' | 'prompt' | 'param' | 'mode'
 
 const STATUS_OPTIONS = [
   { label: '全部', value: 'all' },
   { label: '已自定义', value: 'custom' },
   { label: '提示词', value: 'prompt' },
   { label: '运行参数', value: 'param' },
+  { label: '实验开关', value: 'mode' },
 ]
 
-const kindLabel = (item: SettingsItem) => (item.kind === 'text' ? '提示词' : '参数')
+/** kind → 中文类型名（未知 kind 不猜测，显示"未知"并降级为只读） */
+const KIND_LABELS: Record<string, string> = {
+  text: '提示词',
+  mode: '实验开关',
+  list: '名单',
+  number: '参数',
+  boolean: '参数',
+}
+
+/** kind → 标签配色 */
+const KIND_COLORS: Record<string, string> = {
+  text: 'purple',
+  mode: 'red',
+  list: 'orange',
+  number: 'geekblue',
+  boolean: 'geekblue',
+}
+
+/** kind==='list' 的 placeholder：按元素语义取自后端元数据，未知语义给通用提示 */
+const LIST_PLACEHOLDERS: Record<string, string> = {
+  tenant_id: '租户 UUID',
+  rule_set_id: '规则集 UUID',
+}
+
+const kindLabel = (item: SettingsItem) => KIND_LABELS[item.kind] ?? '未知'
+
+const kindColor = (item: SettingsItem) => KIND_COLORS[item.kind]
+
+const listPlaceholder = (item: SettingsItem) =>
+  (item.item_kind && LIST_PLACEHOLDERS[item.item_kind]) || '输入后回车添加'
+
+/**
+ * 保存前的通用归一化：名单类设置排序去重，避免 JSONB 数组顺序差异造成"看起来没保存"。
+ * 只按 kind 处理，不针对具体 key。
+ */
+export const normalizeForSave = (item: SettingsItem, value: unknown): unknown => {
+  if (item.kind !== 'list' || !Array.isArray(value)) return value
+  const tokens = value.map((entry) => String(entry ?? '').trim()).filter(Boolean)
+  return Array.from(new Set(tokens)).sort()
+}
+
+/** 被拒收项的统一提示文案：列出 key 与原因码 */
+const formatRejected = (rejected: RejectedSetting[]) =>
+  rejected
+    .map((entry) =>
+      entry.value_preview
+        ? `${entry.key}（${entry.reason}，本次值 ${entry.value_preview}）`
+        : `${entry.key}（${entry.reason}）`,
+    )
+    .join('；')
+
+/** 状态筛选：只按 kind 归类，新增 kind 不会误入其它筛选页 */
+const matchesStatus = (item: SettingsItem, filter: StatusFilter) => {
+  switch (filter) {
+    case 'all':
+      return true
+    case 'custom':
+      return !item.is_default
+    case 'prompt':
+      return item.kind === 'text'
+    case 'mode':
+      return item.kind === 'mode' || item.kind === 'list'
+    default:
+      // 运行参数：提示词/实验开关/名单之外的普通参数（含未知 kind，保持可见可降级保存）
+      return item.kind !== 'text' && item.kind !== 'mode' && item.kind !== 'list'
+  }
+}
 
 export default function RuntimeSettingsTab() {
   const [settings, setSettings] = useState<SettingsItem[]>([])
@@ -137,9 +215,7 @@ export default function RuntimeSettingsTab() {
           ) {
             return false
           }
-          if (statusFilter === 'custom' && item.is_default) return false
-          if (statusFilter === 'prompt' && item.kind !== 'text') return false
-          if (statusFilter === 'param' && item.kind === 'text') return false
+          if (!matchesStatus(item, statusFilter)) return false
           return true
         })
         return [group, filtered] as const
@@ -150,8 +226,17 @@ export default function RuntimeSettingsTab() {
   const saveItem = async (item: SettingsItem, value: unknown) => {
     setSavingKey(item.key)
     try {
-      const res = await settingsApi.update([{ key: item.key, value }])
+      const res = await settingsApi.update([
+        { key: item.key, value: value === null ? null : normalizeForSave(item, value) },
+      ])
       syncSettings(res.settings)
+      const rejected = res.rejected ?? []
+      if (rejected.length > 0) {
+        message.warning(
+          `「${item.label}」未被接受，仍按原值：${formatRejected(rejected)}`,
+        )
+        return
+      }
       message.success(
         value === null ? `「${item.label}」已重置为默认` : `「${item.label}」已保存`,
       )
@@ -166,10 +251,19 @@ export default function RuntimeSettingsTab() {
     if (dirtySettings.length === 0) return
     setSavingKey('__all__')
     try {
-      const res = await settingsApi.update(
-        dirtySettings.map((item) => ({ key: item.key, value: values[item.key] })),
-      )
+      const payload = dirtySettings.map((item) => ({
+        key: item.key,
+        value: normalizeForSave(item, values[item.key]),
+      }))
+      const res = await settingsApi.update(payload)
       syncSettings(res.settings)
+      const rejected = res.rejected ?? []
+      if (rejected.length > 0) {
+        message.warning(
+          `已提交 ${payload.length} 项，其中 ${rejected.length} 项未被接受：${formatRejected(rejected)}`,
+        )
+        return
+      }
       message.success(`已保存 ${dirtySettings.length} 项设置`)
     } catch (e) {
       message.error('批量保存失败: ' + getErrorMessage(e, ''))
@@ -232,6 +326,10 @@ export default function RuntimeSettingsTab() {
       : item.key.startsWith('ocr.') || item.key.startsWith('rule_import.')
         ? 12
         : 8
+    const modeOptions = item.options ?? []
+    const modeHint = modeOptions.find(
+      (option) => option.value === String(value ?? ''),
+    )?.hint
 
     return (
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
@@ -251,9 +349,10 @@ export default function RuntimeSettingsTab() {
         {item.kind === 'number' && (
           <InputNumber
             value={value as number}
-            min={0}
-            max={item.key === 'llm.confidence_threshold' ? 1 : undefined}
-            step={item.key === 'llm.confidence_threshold' ? 0.05 : 0.1}
+            min={item.min ?? 0}
+            max={item.max}
+            step={item.step ?? 0.1}
+            addonAfter={item.unit}
             onChange={(next) => setValues((cur) => ({ ...cur, [item.key]: next }))}
             style={{ width: 200 }}
           />
@@ -266,6 +365,48 @@ export default function RuntimeSettingsTab() {
             unCheckedChildren="关"
             onChange={(next) => setValues((cur) => ({ ...cur, [item.key]: next }))}
           />
+        )}
+
+        {item.kind === 'mode' && (
+          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+            <Segmented
+              value={String(value ?? '')}
+              options={modeOptions.map((option) => ({
+                label: option.label,
+                value: option.value,
+              }))}
+              onChange={(next) => setValues((cur) => ({ ...cur, [item.key]: next }))}
+            />
+            {modeHint && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {modeHint}
+              </Text>
+            )}
+            {item.retire_condition && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                退役条件：{item.retire_condition}
+              </Text>
+            )}
+          </Space>
+        )}
+
+        {item.kind === 'list' && (
+          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+            <Select
+              mode="tags"
+              allowClear
+              style={{ width: '100%' }}
+              value={Array.isArray(value) ? (value as string[]) : []}
+              tokenSeparators={[',', '\n', ' ']}
+              placeholder={listPlaceholder(item)}
+              onChange={(next) => setValues((cur) => ({ ...cur, [item.key]: next }))}
+            />
+            {item.empty_means && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                留空表示：{item.empty_means}
+              </Text>
+            )}
+          </Space>
         )}
 
         <div
@@ -347,6 +488,22 @@ export default function RuntimeSettingsTab() {
         }
         style={{ marginBottom: 16 }}
       >
+        {group === EXPERIMENTAL_GROUP && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="实验特性尚未默认启用"
+            description={
+              <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+                <div>这些开关是新链路的入口，默认全部为 off，验证通过后才会逐步放量。</div>
+                <div>shadow：新链路只写影子数据，对正式规则、图谱、审查结果零副作用。</div>
+                <div>pipeline.kill_switch 可一键关闭全部实验链路（含影子运行）。</div>
+                <div>每次审查任务都会把当时的开关快照写入运行记录，便于复现当次配置。</div>
+              </div>
+            }
+          />
+        )}
         <Collapse
           ghost
           activeKey={expandedKeys}
@@ -357,6 +514,7 @@ export default function RuntimeSettingsTab() {
               <div className="settings-item-label">
                 <div className="settings-item-label-main">
                   <Text strong>{item.label}</Text>
+                  {item.risk === 'high' && <Tag color="red">实验</Tag>}
                   {!item.is_default && <Tag color="blue">已自定义</Tag>}
                   {dirtyKeys.has(item.key) && <Tag color="orange">未保存</Tag>}
                 </div>
@@ -373,7 +531,7 @@ export default function RuntimeSettingsTab() {
                   >
                     {item.key}
                   </Text>
-                  <Tag color={item.kind === 'text' ? 'purple' : 'geekblue'}>
+                  <Tag color={kindColor(item)}>
                     {kindLabel(item)}
                   </Tag>
                 </div>

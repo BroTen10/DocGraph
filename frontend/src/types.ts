@@ -834,18 +834,63 @@ export interface AnalyzeSampleResult {
 
 // ============ 系统设置 ============
 
+/** 设置项渲染类型；前端只按 kind 做通用渲染，不对具体 key 写分支 */
+export type SettingsKind = 'text' | 'number' | 'boolean' | 'mode' | 'list'
+
+/** 四态模式（off → shadow → canary → on）的一个候选项 */
+export interface SettingsOption {
+  /** 提交给后端的值 */
+  value: string
+  /** 展示文案 */
+  label: string
+  /** 选中后的补充说明（例如 shadow 的副作用边界） */
+  hint?: string
+}
+
+/** 后端拒收的设置项：本次值未生效，按原值保留，前端必须提示 */
+export interface RejectedSetting {
+  key: string
+  /** 原因码，如 invalid_value / not_allowed */
+  reason: string
+  /** 被拒值的摘要，便于定位 */
+  value_preview?: string
+}
+
 export interface SettingsItem {
   key: string
   label: string
   group: string
   description: string
-  kind: 'text' | 'number' | 'boolean'
+  /**
+   * 渲染类型。后端可能先于前端注册新的 kind，因此这里不是封闭联合：
+   * 遇到本版本不认识的 kind 时降级为"只展示不可编辑 + 保存"，而不是崩溃。
+   */
+  kind: SettingsKind | (string & {})
   value: unknown
   is_default: boolean
+  /** kind==='mode' 的候选值，顺序固定 off/shadow/canary/on（后端元数据） */
+  options?: SettingsOption[]
+  /** kind==='list' 的元素语义，决定 placeholder 文案 */
+  item_kind?: 'tenant_id' | 'rule_set_id' | (string & {})
+  /** kind==='list'：留空表示什么（如"不限制"） */
+  empty_means?: string
+  /** kind==='number' 的取值范围；元数据缺失时保持宽松，不阻塞旧设置项 */
+  min?: number
+  max?: number
+  step?: number
+  unit?: string
+  /** 风险级别；high 表示该开关会打开实验链路 */
+  risk?: 'high' | 'medium' | 'none'
+  /** 该模式的租户/规则集 allowlist 设置键，便于 UI 关联展示 */
+  scope_allowlist_key?: string
+  /** 退役条件：达到后删除该开关与旧链路 */
+  retire_condition?: string
 }
 
 export interface SettingsResponse {
   settings: SettingsItem[]
+  /** 后端拒收的项；前端必须提示，不得静默丢弃 */
+  rejected?: RejectedSetting[]
 }
 
 export interface PromptOptimizeResult {
