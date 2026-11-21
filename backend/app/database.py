@@ -88,6 +88,15 @@ def init_db() -> None:
     )
 
     if settings.db_reset_on_startup:
+        # 安全闸门：DROP SCHEMA 是不可逆的。历史上发生过"独立脚本只导出 PG_PASSWORD、
+        # DATABASE_URL 回落到 backend/.env 的 PG_DB（本地开发库）→ 重建 schema 抹掉开发数据"的事故
+        # （见 tests/db_safety.py）。这里做最后一道拦截：库名不以 _test 结尾时**拒绝重置**。
+        _reset_database_name = engine.url.database or ""
+        if not str(_reset_database_name).endswith("_test"):
+            raise RuntimeError(
+                "DB_RESET_ON_STARTUP=True 只允许作用于名称以 _test 结尾的数据库；"
+                f"当前数据库为 {_reset_database_name!r}。请改用独立测试库，或关闭该开关。"
+            )
         with engine.begin() as conn:
             conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE;"))
             conn.execute(text("CREATE SCHEMA public;"))

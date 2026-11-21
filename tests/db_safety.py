@@ -101,4 +101,5 @@ def require_test_database(engine=None) -> str:
         import pytest  # noqa: PLC0415
 
         pytest.skip(message)
-    raise SystemExit(f"[db-safety] {message}（退出码 {EXIT_CODE_UNSAFE_DATABASE}）")
+    print(f"[db-safety] {message}", file=sys.stderr)
+    raise SystemExit(EXIT_CODE_UNSAFE_DATABASE)
