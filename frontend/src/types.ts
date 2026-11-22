@@ -978,3 +978,398 @@ export interface CheckIntentUpdate {
   sort_order?: number
   status?: string
 }
+
+// ============================================================================
+// 例外收件箱（Task E6.1 后端契约的**手工镜像**；Task E6.2 前端消费）
+//
+// 为什么手工镜像：后端没有 OpenAPI 代码生成通道（零新依赖），且 `revalidate`
+// 端点在 HEAD 上**没有 `response_model`**（`rerun` 直接 `JSONResponse(202)`）⇒
+// 前端只能镜像 + 用「fixture 键集合守卫」兜住漂移（见文件末的运行时键集与
+// 编译期 `AssertKeys`）。
+//
+// 后端事实（`backend/app/schemas/exception_inbox.py` 逐字）：
+// - 九字段**取不到即 `null`**（`attempt_count` 全源为 `null`：Finding 列无写者）；
+// - `counts_exact` **恒 `false`**（纯投影无法跨源精确计数，每源 top-K=200）；
+// - `allowed_actions` 是**每源闭集**（后端在分派前做 `not in allowed_actions ⇒ 422`），
+//   前端**不得**发明后端不认的动作（红线 1）。
+// ============================================================================
+
+/** 八个 source 值（后端 `WORK_ITEM_SOURCES` 闭集，逐字对齐）。 */
+export type ExceptionWorkItemSource =
+  | 'rule_finding'
+  | 'ontology_collision'
+  | 'field_binding_conflict'
+  | 'evidence_conflict'
+  | 'review_evidence_gap'
+  | 'review_manual_review'
+  | 'review_judge_challenged'
+  | 'knowledge_promotion_failure'
+
+/** 每源读取状态（后端 `SOURCE_STATUS_*`）。`no_producer` = 生产者根本不存在，**不是"没问题"**。 */
+export type ExceptionSourceStatus = 'ok' | 'empty' | 'unavailable' | 'no_producer'
+
+/** 三档重验（后端 `REVALIDATE_MODES`）。 */
+export type ExceptionRevalidateMode = 'projection' | 'deterministic' | 'rerun'
+
+/** 一条 Work Item（镜像 `WorkItemOut`：九字段 + 身份 + provenance + 派生待办）。 */
+export interface ExceptionWorkItem {
+  work_item_id: string
+  schema_version: string
+  source: ExceptionWorkItemSource | string
+  subject_token: string
+  reason_code: string
+  /** **全源为 `null`**（无写者）⇒ UI 渲染"—（无写者）"，绝不显示 0。 */
+  attempt_count: number | null
+  source_ref: Record<string, unknown>
+  candidates: Array<Record<string, unknown>>
+  confidence_gap: number | null
+  impact_summary: Record<string, number> | null
+  recommended_action: string | null
+  bulkable: boolean | null
+  risk_level: string | null
+  /** 逐字段 provenance：`row` / `derived:<判据>` / `unavailable:<原因>`（原样字符串）。 */
+  provenance: Record<string, string>
+  /** 后端允许的动作集合，**逐字**（写路径 `not in allowed_actions ⇒ 422`）。 */
+  allowed_actions: string[]
+  cluster_key: string
+  cluster_origin: string
+  blocking: boolean
+  /** 派生值：**前端绝不自算**，一律用后端值。 */
+  bulk_ready: boolean
+  bulk_blockers: string[]
+  related_work_item_ids: string[]
+  sort_at: string | null
+}
+
+/** 一个"一次决策"单元（镜像 `ClusterOut`；同 `cluster_key`）。 */
+export interface ExceptionCluster {
+  cluster_key: string
+  sources: string[]
+  reason_codes: string[]
+  doc_types: string[]
+  /** 簇内条目数（**前端文案取此值**，不自算）。 */
+  size: number
+  blocking_count: number
+  recommended_action: string | null
+  risk_level: string | null
+  minority_work_item_ids: string[]
+  bulk_ready: boolean
+  bulk_blockers: string[]
+  common_actions: string[]
+  work_item_ids: string[]
+  source_owned: boolean
+}
+
+/** 单源读取报告（镜像 `SourceReportOut`；读失败只降级该源并显式上报）。 */
+export interface ExceptionSourceReport {
+  source: ExceptionWorkItemSource | string
+  status: ExceptionSourceStatus | string
+  /** 该源投影进收件箱的条目数（**不得跨源求和当总数**）。 */
+  items: number
+  /** 该源扫过的行数。 */
+  scanned: number
+  truncated: boolean
+  read_error: string | null
+  reason_code: string | null
+  detail: Record<string, unknown>
+}
+
+/** 列表响应（镜像 `InboxListResponse`）。 */
+export interface ExceptionInboxListResponse {
+  items: ExceptionWorkItem[]
+  clusters: ExceptionCluster[]
+  sources: ExceptionSourceReport[]
+  /** 恒 `false`：本次是**投影**，不是精确计数。 */
+  counts_exact: boolean
+  truncated_sources: string[]
+  /** "需人决策数"取此值（本页只渲染前 `limit` 条）。 */
+  total_projected: number
+  next_cursor: string | null
+  snapshot_at: string
+  generated_at: string
+  mode: string
+  shadow: boolean
+  notes: string[]
+}
+
+/** 详情响应（镜像 `InboxDetailResponse`）。 */
+export interface ExceptionInboxDetailResponse {
+  item: ExceptionWorkItem
+  cluster: ExceptionCluster | null
+  cluster_size: number
+  counts_exact: boolean
+  mode: string
+  shadow: boolean
+}
+
+/** 处置请求（镜像 `ResolveRequest`；`extra="forbid"`，只传有值的字段）。 */
+export interface ExceptionResolveRequest {
+  action: string
+  rationale?: Record<string, unknown>
+  source_ref?: Record<string, unknown> | null
+  fields?: Record<string, unknown> | null
+  verdict?: 'pass' | 'fail' | 'unverifiable' | null
+  patch?: Record<string, unknown>
+  validation?: Record<string, unknown>
+  reason_code?: string | null
+  canonical?: string | null
+  scope?: string | null
+  expires_at?: string | null
+  has_stamp?: boolean | null
+  update_has_stamp?: boolean
+}
+
+/** 处置响应（镜像 `ResolveResponse`）。 */
+export interface ExceptionResolveResponse {
+  work_item_id: string
+  source: string
+  action: string
+  status: string
+  reason_code: string | null
+  resolution_id: string | null
+  dispatched: Array<Record<string, unknown>>
+  detail: Record<string, unknown>
+  failed: Array<Record<string, unknown>>
+  retryable: boolean
+  shadow: boolean
+}
+
+/** 批量处置请求（镜像 `BulkResolveRequest`；`all_or_nothing` 是后端默认）。 */
+export interface ExceptionBulkResolveRequest {
+  work_item_ids: string[]
+  action: string
+  rationale?: Record<string, unknown>
+  payload?: Record<string, unknown>
+  bulk_mode?: 'all_or_nothing' | 'best_effort'
+}
+
+/** 批量处置响应：与单条同形（镜像 `ResolveResponse`）。 */
+export type ExceptionBulkResolveResponse = ExceptionResolveResponse
+
+/** 重验里的编译阶段行（`_stage_rows`）。 */
+export interface ExceptionRevalidateStage {
+  stage?: string
+  status?: string
+  candidate_id?: string | null
+  reason_code?: string | null
+}
+
+/**
+ * 重验响应（三档**联合**）：后端 HEAD 上**没有 `response_model`**（`rerun` 直接 202），
+ * 因此**所有字段一律可选**，读取处必须做存在性判断（绝不假定字段存在）。
+ */
+export interface ExceptionRevalidateResponse {
+  work_item_id?: string
+  source?: string
+  mode?: ExceptionRevalidateMode | string
+  /** projection: `present` / `absent`；deterministic: `validated`；rerun: `accepted`。 */
+  status?: string
+  // ---- projection ----
+  item?: ExceptionWorkItem | null
+  cluster?: ExceptionCluster | null
+  writes?: unknown[]
+  llm_calls?: number
+  // ---- deterministic ----
+  attempt?: number
+  run_status?: string
+  errors?: number
+  warnings?: number
+  error_codes?: string[]
+  candidate_id?: string | null
+  stage_rows?: ExceptionRevalidateStage[]
+  failed_stages?: ExceptionRevalidateStage[]
+  field_validation_status?: string | null
+  field_validation_carried_from?: unknown
+  /** `false` ⇒ "验证失败不能进入 accepted"：Finding 回 `open`、候选降级。 */
+  passed?: boolean
+  resolution_id?: string | null
+  /** `not_applicable` / `passed` / `failed`（HEAD 上**不会**出现 `pending`）。 */
+  validation_status?: string
+  finding_status?: string
+  reopened?: boolean
+  /** `finding_not_closed` ⇒ **未打回**（必须如实显示，不能笼统说"已打回"）。 */
+  reopen_skipped?: string
+  candidate_demoted?: boolean
+  undo_resolution_id?: string
+  // ---- rerun（202 Accepted：新任务已建，结果不在本响应内）----
+  review_task_id?: string
+  note?: string
+}
+
+/** 重验请求（镜像 `RevalidateRequest`；`extra="forbid"`）。 */
+export interface ExceptionRevalidateRequest {
+  mode?: ExceptionRevalidateMode
+  force?: boolean
+  reason?: string
+}
+
+/** 客户端把 2xx 状态码一并返回（`rerun` 的 202 与 200 语义不同，不能都当"已完成"）。 */
+export interface ExceptionApiResult<T> {
+  httpStatus: number
+  data: T
+}
+
+/** 审计事件（镜像 `AuditEventOut`）。 */
+export interface ExceptionAuditEvent {
+  at: string | null
+  channel: string
+  action: string | null
+  actor_user_id: string | null
+  target_type: string | null
+  target_id: string | null
+  result: string | null
+  detail: Record<string, unknown>
+}
+
+/** 审计历史（镜像 `AuditHistoryResponse`；`counts_exact` 恒 `false`）。 */
+export interface ExceptionAuditHistoryResponse {
+  work_item_id: string
+  source: string
+  counts_exact: boolean
+  unified_action_prefix: string
+  events: ExceptionAuditEvent[]
+  channels: Record<string, unknown>
+}
+
+/** 本体裁决响应（镜像 `OntologyResolutionResponse`；② 的撤销唯一真实通道）。 */
+export interface OntologyResolutionResponse {
+  candidate: Record<string, unknown>
+  action: string
+  status: string
+  canonical: string | null
+  removed: string[]
+  resolution_id: string | null
+}
+
+// ---------------------------------------------------------------------------
+// 契约守卫：运行时键集合（TS 类型擦除后仍可断言）+ 编译期双向键对齐
+// ---------------------------------------------------------------------------
+
+export const EXCEPTION_WORK_ITEM_KEYS = [
+  'work_item_id',
+  'schema_version',
+  'source',
+  'subject_token',
+  'reason_code',
+  'attempt_count',
+  'source_ref',
+  'candidates',
+  'confidence_gap',
+  'impact_summary',
+  'recommended_action',
+  'bulkable',
+  'risk_level',
+  'provenance',
+  'allowed_actions',
+  'cluster_key',
+  'cluster_origin',
+  'blocking',
+  'bulk_ready',
+  'bulk_blockers',
+  'related_work_item_ids',
+  'sort_at',
+] as const
+
+export const EXCEPTION_CLUSTER_KEYS = [
+  'cluster_key',
+  'sources',
+  'reason_codes',
+  'doc_types',
+  'size',
+  'blocking_count',
+  'recommended_action',
+  'risk_level',
+  'minority_work_item_ids',
+  'bulk_ready',
+  'bulk_blockers',
+  'common_actions',
+  'work_item_ids',
+  'source_owned',
+] as const
+
+export const EXCEPTION_SOURCE_REPORT_KEYS = [
+  'source',
+  'status',
+  'items',
+  'scanned',
+  'truncated',
+  'read_error',
+  'reason_code',
+  'detail',
+] as const
+
+export const EXCEPTION_INBOX_LIST_KEYS = [
+  'items',
+  'clusters',
+  'sources',
+  'counts_exact',
+  'truncated_sources',
+  'total_projected',
+  'next_cursor',
+  'snapshot_at',
+  'generated_at',
+  'mode',
+  'shadow',
+  'notes',
+] as const
+
+export const EXCEPTION_INBOX_DETAIL_KEYS = [
+  'item',
+  'cluster',
+  'cluster_size',
+  'counts_exact',
+  'mode',
+  'shadow',
+] as const
+
+export const EXCEPTION_RESOLVE_RESPONSE_KEYS = [
+  'work_item_id',
+  'source',
+  'action',
+  'status',
+  'reason_code',
+  'resolution_id',
+  'dispatched',
+  'detail',
+  'failed',
+  'retryable',
+  'shadow',
+] as const
+
+export const EXCEPTION_AUDIT_EVENT_KEYS = [
+  'at',
+  'channel',
+  'action',
+  'actor_user_id',
+  'target_type',
+  'target_id',
+  'result',
+  'detail',
+] as const
+
+export const EXCEPTION_AUDIT_HISTORY_KEYS = [
+  'work_item_id',
+  'source',
+  'counts_exact',
+  'unified_action_prefix',
+  'events',
+  'channels',
+] as const
+
+/** 双向键对齐断言：任一侧多/少一个键 ⇒ 该类型退化为 `never` ⇒ `tsc -b` 失败。 */
+type AssertSameKeys<T, K extends readonly string[]> = [keyof T] extends [K[number]]
+  ? [K[number]] extends [keyof T]
+    ? true
+    : never
+  : never
+
+export const EXCEPTION_TYPE_KEY_GUARDS: [
+  AssertSameKeys<ExceptionWorkItem, typeof EXCEPTION_WORK_ITEM_KEYS>,
+  AssertSameKeys<ExceptionCluster, typeof EXCEPTION_CLUSTER_KEYS>,
+  AssertSameKeys<ExceptionSourceReport, typeof EXCEPTION_SOURCE_REPORT_KEYS>,
+  AssertSameKeys<ExceptionInboxListResponse, typeof EXCEPTION_INBOX_LIST_KEYS>,
+  AssertSameKeys<ExceptionInboxDetailResponse, typeof EXCEPTION_INBOX_DETAIL_KEYS>,
+  AssertSameKeys<ExceptionResolveResponse, typeof EXCEPTION_RESOLVE_RESPONSE_KEYS>,
+  AssertSameKeys<ExceptionAuditEvent, typeof EXCEPTION_AUDIT_EVENT_KEYS>,
+  AssertSameKeys<ExceptionAuditHistoryResponse, typeof EXCEPTION_AUDIT_HISTORY_KEYS>,
+] = [true, true, true, true, true, true, true, true]

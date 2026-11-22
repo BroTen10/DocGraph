@@ -20,6 +20,16 @@ import type {
   DocTypeListResponse,
   DocTypeUpdate,
   DocumentBrief,
+  ExceptionApiResult,
+  ExceptionAuditHistoryResponse,
+  ExceptionBulkResolveRequest,
+  ExceptionBulkResolveResponse,
+  ExceptionInboxDetailResponse,
+  ExceptionInboxListResponse,
+  ExceptionRevalidateRequest,
+  ExceptionRevalidateResponse,
+  ExceptionResolveRequest,
+  ExceptionResolveResponse,
   ForgotPasswordResponse,
   GraphBuildTaskStatus,
   GraphData,
@@ -33,6 +43,7 @@ import type {
   OcrProfileItem,
   OcrTask,
   OcrTaskBrief,
+  OntologyResolutionResponse,
   PromptOptimizeResult,
   ProfileUpdateResponse,
   AuditLogListResponse,
@@ -176,9 +187,12 @@ export function getApiErrorCode(e: unknown): string | undefined {
     response?: { data?: { code?: unknown; detail?: unknown } }
   }).response?.data
   if (typeof data?.code === 'string') return data.code
-  if (data?.detail && typeof data.detail === 'object' && 'code' in data.detail) {
-    const code = (data.detail as { code?: unknown }).code
-    return typeof code === 'string' ? code : undefined
+  if (data?.detail && typeof data.detail === 'object') {
+    const detail = data.detail as { code?: unknown; error?: unknown }
+    if (typeof detail.code === 'string') return detail.code
+    // Task E6.1 的收件箱端点用 `detail.error` 作为机读码（`InboxError.as_detail()`）；
+    // 这是**加性**兼容：原先只认 `code` / `detail.code`，此处多认一种既有形状。
+    if (typeof detail.error === 'string') return detail.error
   }
   return undefined
 }
@@ -633,5 +647,93 @@ export const skillsApi = {
   ) =>
     http
       .post<SkillConsolidateResponse>(`/rule-sets/${ruleSetId}/skills/consolidate`, data ?? {})
+      .then((r) => r.data),
+}
+
+// ============ 例外收件箱（Task E6.1 七端点；Task E6.2 前端消费） ============
+
+/**
+ * 统一例外收件箱读侧（`rules.view`）。
+ *
+ * - 列表 / 详情 / 簇 / 审计历史：**只读聚合**，响应自带 `mode` / `shadow` / `sources[]`
+ *   （`off` ⇒ 503 `inbox_disabled`；`shadow` ⇒ GET 正常但 `shadow: true`）；
+ * - 条目 id 形如 `wi1:<source>:<subject_token>`（含冒号）⇒ 路径段一律 `encodeURIComponent`；
+ * - **不做任何本地过滤/排序/计数**：`counts_exact` 恒 false，前端只用后端值。
+ */
+export const exceptionsApi = {
+  listInbox: (params?: {
+    source?: string
+    reason_code?: string
+    cluster_key?: string
+    blocking?: boolean
+    limit?: number
+    /** 翻页游标（**只存组件 state**，绝不落 localStorage/sessionStorage/URL）。 */
+    cursor?: string
+  }) =>
+    http
+      .get<ExceptionInboxListResponse>('/exceptions/inbox', { params })
+      .then((r) => r.data),
+  get: (workItemId: string) =>
+    http
+      .get<ExceptionInboxDetailResponse>(
+        `/exceptions/inbox/${encodeURIComponent(workItemId)}`,
+      )
+      .then((r) => r.data),
+  /** 单条处置（`rules.manage`）。动作**必须**取自 `item.allowed_actions`（否则后端 422）。 */
+  resolve: (workItemId: string, payload: ExceptionResolveRequest) =>
+    http
+      .post<ExceptionResolveResponse>(
+        `/exceptions/inbox/${encodeURIComponent(workItemId)}/resolve`,
+        payload,
+      )
+      .then((r) => r.data),
+  /** 整簇一次决策（`rules.manage`）：前置校验先于任何写入，任一不符 ⇒ 409 且零写入。 */
+  bulkResolve: (payload: ExceptionBulkResolveRequest) =>
+    http
+      .post<ExceptionBulkResolveResponse>('/exceptions/inbox/bulk-resolve', payload)
+      .then((r) => r.data),
+  /**
+   * 三档重验（`rules.manage`）：后端 HEAD **没有 `response_model`**，`rerun` 直接 202
+   * ⇒ 客户端把状态码一并返回，调用方据 `httpStatus` 区分"已完成"（200）与"已受理"（202）。
+   */
+  revalidate: async (
+    workItemId: string,
+    payload: ExceptionRevalidateRequest,
+  ): Promise<ExceptionApiResult<ExceptionRevalidateResponse>> => {
+    const response = await http.post<ExceptionRevalidateResponse>(
+      `/exceptions/inbox/${encodeURIComponent(workItemId)}/revalidate`,
+      payload,
+    )
+    return { httpStatus: response.status, data: response.data }
+  },
+  auditHistory: (workItemId: string, limit = 100) =>
+    http
+      .get<ExceptionAuditHistoryResponse>(
+        `/exceptions/inbox/${encodeURIComponent(workItemId)}/audit-history`,
+        { params: { limit } },
+      )
+      .then((r) => r.data),
+}
+
+/**
+ * 本体候选裁决（**既有**端点，E6.2 不新建写通道）。
+ *
+ * 需求 ⑦ 的"撤销尚未发布的 Resolution"在收件箱 `allowed_actions` 里**没有** `undo`
+ * （八个源一个都不含）⇒ ② 的撤销只能走这里；`undo` 之外的动作仍由收件箱代理。
+ */
+export const ontologyCandidatesApi = {
+  resolve: (
+    candidateId: string,
+    payload: {
+      action: 'undo' | 'provide_term' | 'reject'
+      canonical?: string | null
+      reason?: string
+    },
+  ) =>
+    http
+      .post<OntologyResolutionResponse>(
+        `/ontology-candidates/${encodeURIComponent(candidateId)}/resolution`,
+        payload,
+      )
       .then((r) => r.data),
 }
