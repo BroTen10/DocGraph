@@ -2336,7 +2336,7 @@ intent 需要证据
 **兼容**：旧接口先标 deprecated；开关关闭保持旧行为，V2 页面不再调用旧批量确认。
 
 >
-> **进度记录（2026-11-23，后端完成，前端 C3 待做 ⇒ 本 Task 尚未完成，故不勾选）**：commit `a6ecaae`（后端 C1+C2 合成一个提交）。
+> **完成记录（2026-11-23）**：前端 C3 已补齐，本 Task 完成。commit `a6ecaae`（后端 C1+C2）、`85d8ac6`（前端 C3-1）、`61fe9a5`（前端 C3-2）。**五条规则与兼容要求均已落地。**
 > 改 `rule_service.py`、`rule_defects.py`、`routers/rules.py`、`schemas/rule.py`、`rule_lifecycle_service.py`、
 > `exception_inbox_service.py`、`routers/rule_versions.py`；新增 `tests/test_rule_confirmation_axes.py`（47 用例）。**前端零改动**。
 > 全量 `pytest tests -q` → **2115 passed / 15 skipped**（基线 2068/15，**+47 全部新增**）。
@@ -2385,6 +2385,38 @@ intent 需要证据
 > 审查者**独立核实**：事务日志 `neostore.transaction.db.0` 的 **mtime 仍是 `2026-11-22 07:18:54`**（此后**没有任何提交过的事务**）、
 > 开发库相关表**全 0**、且回填的写分支要求 `rule_snapshots.graph_id IS NOT NULL` 而两库该计数均为 **0** ⇒ **确认只读、零写入**。
 > 实现者随后在脚本里**封死 `GraphDatabase.driver`** 重跑。**但这已是该项目第三次触碰开发 Neo4j**——
+
+>
+> **前端补充（C3，`85d8ac6`/`61fe9a5`）**：新增 `components/RuleConfirmationAxes.tsx`（四行一卡、**四个独立操作、不是向导**）、
+> `pages/rulesConfirmSurface.test.ts`（**源扫描双向登记表**）、`pages/RulesPage.axes.test.tsx`；
+> 改 `RulesPage.tsx`（**三档分派**）、`api/client.ts`、`types.ts`、`utils/defects.ts`、`ExceptionInboxPage.tsx`。
+> `npm --prefix frontend test -- --run` → **24 files / 258 passed**（E6.4 前 21/200）；`npm run build` 通过；**0 个 `backend/**`** 文件。
+> 前端独立 Reviewer 结论：**有条件通过**（未发现阻塞问题），2 项已修 + 3 项弱断言已改真。
+>
+> **③④ 一律只读事实 + 收件箱链接、零写按钮** ⇒ 规则页**不新增任何关闭缺陷/授予豁免的写路径**（**避免第二套写路径**）。
+> **"V2 不再调用旧批量确认"的双层证明**：组件测试（live 不渲染旧按钮 + `confirmBatch` 零调用，**并用同一 mock 在 off 档反向自证确实被调用**，防断言空转）
+> + **源扫描双向登记表**（未登记命中即红、登记了没命中也红；V2 面零命中）。**旧文案"缺陷已标记为已处理"共 5 处全部按档分派。**
+>
+> **前端审查打回并已修的两项（都是真问题）**：
+> ① **源扫描守卫的正则只认单引号** ⇒ 植入双引号写法**不红**（已扩为单/双引号 + 模板串，并补恒可失败断言）；
+> ② **切规则集 + 取档失败 ⇒ 上一规则集的 `live` 残留**（**真 bug**）⇒ **off 档用户的 Switch 会走 `/execution`** 而未投影 legacy 行一律 409
+> ⇒ **off 档开关失效**；已改为 `ds ?? null` **并清空 `wouldRefuseByRule`**，补 H1/H2 用例（**含承重反证**）。
+>
+> **前端审查者指出我的实现违反了 Q7 的裁决（已修）**：原实现对 finding 豁免**无条件**要求 `expires_at`，
+> 而后端**只在 live 档要求** ⇒ **`off` 档 + non-blocking + 用户要永久豁免** 本可提交、**后端会接受**，却被前端拦下
+> —— 用户只能编远期日期 = **反向假数据**（审查者探针实测 `resolve` **零调用**）。
+> 已改为**按档位决定**（live 必填；off/shadow 允许不设期限；**取档失败 ⇒ 从严并逐字说清"读不到档位所以从严"**，**不说"读失败"这种假话**），
+> 并做**承重反证**（把判据改回"一律必填" ⇒ 该用例复现 `resolve_calls=0`）。`scope='rule_set'` 任何档位都必填（对齐后端第二处判据）。
+>
+> **如实登记的缺口与边界**：
+> - **waiver 无 HTTP 读面**（`effective_waivers` 只在发布门内部用，`FindingOut`/`ExceptionWorkItem` 都无 waiver 字段）
+>   ⇒ 轴④ 渲染**如实说明 + 收件箱链接**、**绝不编造数据**（组件已预留 `waivers` prop）；**登记"waiver 读面"缺口**。
+> - `scope`/`expires_at` 只对 `source==='rule_finding'` 收集（后端**只有该派发分支消费这两键**）⇒ 不做"**写了没人读的假数据**"。
+> - **live 档编辑弹窗不再提交 `enabled`**（后端 live 下 PUT 带 `enabled` 即 409 ⇒ 不做则**每次编辑都失败**，是**真实回归**）。
+> - 三处小偏差**均为安全方向**：`utils/defects.ts` 的阻塞集合用原始 `severity`（后端会 lower/strip、未知归 info）⇒ 前端集合是**后端子集**
+>   （顶多按钮可点、由真实 409 兜底）；`projectionFacts` 只读顶层 `provenance.source_version_id`（后端还认别名，**投影器两键都写 ⇒ 暂不可达**）；
+>   `RuleAxesMode | string` 塌缩为 `string`（字面量保护为零，运行时按 `=== 'live'` 显式判断）。**均不新增第二套判据。**
+> - `EXECUTION_REFUSAL_CODES` 的注释已**降级为"逐字登记 + 人手同步"**（**后端新增第 4 码时前端不会自动红**）。
 > 交接说明需重申：**独立脚本里若用 `TestClient`，必须自己封死 driver（conftest 的守卫不覆盖独立脚本）**。
 ## Task E6.5：产品化 review escalation 与 awaiting_evidence
 
