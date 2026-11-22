@@ -306,6 +306,8 @@ def update_doc_ocr_fields(
     extracted_fields: dict,
     has_stamp: Optional[bool] = None,
     update_has_stamp: bool = False,
+    *,
+    created_by: Optional[str] = None,
 ) -> Optional[Document]:
     """人工修正 OCR 结构化字段（OCR 对照界面保存入口）。
 
@@ -316,6 +318,10 @@ def update_doc_ocr_fields(
     发 ``human_correction`` run + 新候选；被删掉的键落 ``absent`` 裁决；旧候选与旧裁决
     全部留痕，最后由兼容投影统一回写旧列。影子档只写候选，旧字段不动。
     原文件不可读（拿不到内容身份）时**降级保留旧写入**并记 ``correction_legacy_fallback``。
+
+    Task E6.1（加性，仅审计归因）：``created_by`` 透传给 ``record_human_correction``，
+    让"从收件箱发起的修正"在证据修订上可归因（``document_revisions.created_by``）；
+    缺省 ``None`` ⇒ 与既有行为逐字节相同。
     """
 
     doc = tenant_get(db, Document, doc_id, tenant_id)
@@ -355,7 +361,7 @@ def update_doc_ocr_fields(
             update_has_stamp=update_has_stamp,
             flags_snapshot=flags_snapshot,
             mode=mode,
-            created_by=None,
+            created_by=created_by,
         )
         doc.extracted_at = datetime.now()
         db.commit()

@@ -108,22 +108,101 @@ def record_bindings(
     return touched
 
 
-def find_conflicts(db: Session, tenant_id: uuid.UUID) -> list[FieldBinding]:
-    """找出冲突绑定：同一个 (doc_type, doc_key) 被映射到多个 rule_field。"""
-    rows = list(
-        db.execute(
-            select(FieldBinding).where(
-                FieldBinding.tenant_id == tenant_id,
-                FieldBinding.kind == "alias",
-                FieldBinding.status != "rejected",
-            )
-        ).scalars()
+class ConflictGroups:
+    """冲突绑定的**分组视图**（判据的唯一实现处；E6.1 C2 收口）。
+
+    - 分组键 ``(doc_type, doc_key)``：同一个单据侧键被映射到**多个** ``rule_field``；
+    - ``rows`` 是把分组扁平化后的绑定行（:func:`find_conflicts` 的返回值来源）；
+    - ``truncated`` / ``scanned`` 供 E6.1 收件箱**如实上报**"每源 top-K 截断"。
+    """
+
+    def __init__(
+        self,
+        groups: dict[tuple[str, str], tuple[FieldBinding, ...]],
+        *,
+        truncated: bool = False,
+        scanned: int = 0,
+    ) -> None:
+        self._groups = groups
+        self.truncated = bool(truncated)
+        self.scanned = int(scanned)
+
+    def __iter__(self):
+        return iter(self._groups)
+
+    def __len__(self) -> int:
+        return len(self._groups)
+
+    def __getitem__(self, key: tuple[str, str]) -> tuple[FieldBinding, ...]:
+        return self._groups[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._groups
+
+    def keys(self):
+        return self._groups.keys()
+
+    def values(self):
+        return self._groups.values()
+
+    def items(self):
+        return self._groups.items()
+
+    @property
+    def rows(self) -> tuple[FieldBinding, ...]:
+        return tuple(row for rows in self._groups.values() for row in rows)
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<ConflictGroups groups={len(self._groups)} truncated={self.truncated}>"
+
+
+def conflict_groups(
+    db: Session,
+    tenant_id: uuid.UUID,
+    *,
+    limit: int | None = None,
+    snapshot_at: datetime | None = None,
+) -> ConflictGroups:
+    """按 ``(doc_type, doc_key)`` 分组找出冲突绑定（**唯一判据实现**）。
+
+    ``limit`` 截断的是**分组数**（收件箱每源 top-K 的口径）；``snapshot_at`` 让翻页
+    不受新插入影响（只取 ``last_seen <= snapshot_at`` 的行）。
+    """
+
+    stmt = select(FieldBinding).where(
+        FieldBinding.tenant_id == tenant_id,
+        FieldBinding.kind == "alias",
+        FieldBinding.status != "rejected",
     )
-    by_key: dict[tuple[str, str], set[str]] = {}
+    if snapshot_at is not None:
+        stmt = stmt.where(FieldBinding.last_seen <= snapshot_at)
+    rows = list(db.execute(stmt).scalars())
+    by_key: dict[tuple[str, str], list[FieldBinding]] = {}
     for row in rows:
-        by_key.setdefault((row.doc_type, row.doc_key), set()).add(row.rule_field)
-    conflicted = {k for k, v in by_key.items() if len(v) > 1}
-    return [r for r in rows if (r.doc_type, r.doc_key) in conflicted]
+        by_key.setdefault((str(row.doc_type), str(row.doc_key)), []).append(row)
+    conflicted = {
+        key: tuple(sorted(value, key=lambda item: (str(item.rule_field), str(item.id))))
+        for key, value in by_key.items()
+        if len({str(item.rule_field) for item in value}) > 1
+    }
+    ordered = {
+        key: conflicted[key]
+        for key in sorted(conflicted, key=lambda pair: (pair[0], pair[1]))
+    }
+    truncated = False
+    if limit is not None and len(ordered) > int(limit):
+        ordered = dict(list(ordered.items())[: int(limit)])
+        truncated = True
+    return ConflictGroups(ordered, truncated=truncated, scanned=len(rows))
+
+
+def find_conflicts(db: Session, tenant_id: uuid.UUID) -> list[FieldBinding]:
+    """找出冲突绑定：同一个 (doc_type, doc_key) 被映射到多个 rule_field。
+
+    判据**单一定义**在 :func:`conflict_groups`（E6.1 C2 收口；本函数只做扁平化）。
+    """
+
+    return list(conflict_groups(db, tenant_id).rows)
 
 
 #: 可写入别名的模式（**本体写入只在 live 发生**；``None`` = 调用方未声明，按旧行为写）。
