@@ -24,7 +24,6 @@ from app.models import (
     SystemSetting,
     TenantInvitation,
 )
-from app.neo4j_client import get_neo4j_client
 from app.config import settings
 
 
@@ -325,6 +324,7 @@ def test_tenant_ab_full_resource_isolation(
     migrated_db,
     admin_auth,
     admin_b,
+    monkeypatch,
 ):
     assert admin_auth.tenant_id is not None
     assert admin_b.tenant_id is not None
@@ -371,7 +371,19 @@ def test_tenant_ab_full_resource_isolation(
     migrated_db.commit()
     assert admin_b.membership_id is not None
 
-    neo4j = get_neo4j_client()
+    # E3.2 / C5（R5）：本用例原来真连开发 Neo4j 写两张图（每次跑测留脏数据）。
+    # 改用内存假客户端，并把 app.* 里所有 module-level 的 get_neo4j_client 绑定
+    # 一起替换（否则"测试写的图"与"路由读的图"会落在两个实例上）。
+    import sys as _sys
+
+    from neo4j_fakes import FakeNeo4jClient
+
+    neo4j = FakeNeo4jClient()
+    for _name, _module in list(_sys.modules.items()):
+        if _name != "app" and not _name.startswith("app."):
+            continue
+        if getattr(_module, "get_neo4j_client", None) is not None:
+            monkeypatch.setattr(_module, "get_neo4j_client", lambda: neo4j, raising=False)
     graph_ids = [bundle_a.snapshot.graph_id, bundle_b.snapshot.graph_id]
     try:
         neo4j.write_rule_graph(

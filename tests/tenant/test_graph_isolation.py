@@ -2,12 +2,33 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+
 from app.models import RuleSet, RuleSnapshot
-from app.neo4j_client import get_neo4j_client
 from app.services import graph_builder_service, graph_build_progress
 from app.services.graph_builder_service import backfill_graph_tenant_ownership
 
 from conftest import authenticate
+from neo4j_fakes import FakeNeo4jClient
+
+
+@pytest.fixture
+def fake_neo4j(monkeypatch) -> FakeNeo4jClient:
+    """本模块改用**内存假客户端**（R5：原实现真连开发 Neo4j，写坏开发图）。
+
+    真客户端的 ``get_neo4j_client`` 在 ``app.*`` 里的**每个** module-level 绑定都要替换，
+    否则"测试里写的图"与"路由读的图"会落到两个客户端实例上。
+    """
+
+    import sys
+
+    client = FakeNeo4jClient()
+    for name, module in list(sys.modules.items()):
+        if name != "app" and not name.startswith("app."):
+            continue
+        if getattr(module, "get_neo4j_client", None) is not None:
+            monkeypatch.setattr(module, "get_neo4j_client", lambda: client, raising=False)
+    return client
 
 
 def _create_snapshot(db, tenant_id, *, graph_id: str | None = None):
@@ -37,9 +58,8 @@ def _create_snapshot(db, tenant_id, *, graph_id: str | None = None):
     return rule_set, snapshot
 
 
-def _write_graph(db, snapshot, tenant_id):
-    neo4j = get_neo4j_client()
-    neo4j.write_rule_graph(
+def _write_graph(db, snapshot, tenant_id, client):
+    client.write_rule_graph(
         snapshot.graph_id,
         tenant_id,
         [
@@ -60,7 +80,7 @@ def _write_graph(db, snapshot, tenant_id):
             }
         ],
     )
-    return neo4j
+    return client
 
 
 def test_graph_access_resolves_tenant_from_snapshot(
@@ -68,9 +88,10 @@ def test_graph_access_resolves_tenant_from_snapshot(
     migrated_db,
     admin_auth,
     admin_b,
+    fake_neo4j,
 ):
     _, snapshot = _create_snapshot(migrated_db, admin_auth.tenant_id)
-    neo4j = _write_graph(migrated_db, snapshot, admin_auth.tenant_id)
+    neo4j = _write_graph(migrated_db, snapshot, admin_auth.tenant_id, fake_neo4j)
     try:
         authenticate(client, admin_auth)
         own = client.get(f"/api/rules/graph/{snapshot.graph_id}")
@@ -129,11 +150,11 @@ def test_foreign_ruleset_cannot_start_graph_build(
     assert response.status_code == 404
 
 
-def test_neo4j_same_graph_id_is_isolated_and_legacy_node_can_be_claimed():
+def test_neo4j_same_graph_id_is_isolated_and_legacy_node_can_be_claimed(fake_neo4j):
     tenant_a = uuid.uuid4()
     tenant_b = uuid.uuid4()
     graph_id = f"graph_shared_{uuid.uuid4().hex}"
-    neo4j = get_neo4j_client()
+    neo4j = fake_neo4j
     try:
         neo4j.write_rule_graph(
             graph_id,
@@ -155,10 +176,9 @@ def test_neo4j_same_graph_id_is_isolated_and_legacy_node_can_be_claimed():
         ] == ["B节点"]
 
         legacy_graph_id = f"graph_legacy_{uuid.uuid4().hex}"
-        neo4j.execute_write(
-            "CREATE (:RuleEntity {name: '旧节点', graph_id: $graph_id, type: 'Field'})",
-            {"graph_id": legacy_graph_id},
-        )
+        # 原实现用裸 Cypher CREATE 造"无 tenant_id 的历史节点"；假客户端不给裸 Cypher
+        # 开口子（那会变成第二套语义），用同语义的显式入口。
+        neo4j.create_legacy_node(legacy_graph_id, "旧节点", node_type="Field")
         claimed = neo4j.backfill_graph_tenant(legacy_graph_id, tenant_a)
         assert claimed["nodes"] == 1
         assert [
@@ -174,14 +194,12 @@ def test_neo4j_same_graph_id_is_isolated_and_legacy_node_can_be_claimed():
 def test_startup_ownership_backfill_uses_snapshot_tenant(
     migrated_db,
     admin_auth,
+    fake_neo4j,
 ):
     _, snapshot = _create_snapshot(migrated_db, admin_auth.tenant_id)
-    neo4j = get_neo4j_client()
+    neo4j = fake_neo4j
     try:
-        neo4j.execute_write(
-            "CREATE (:RuleEntity {name: '迁移节点', graph_id: $graph_id, type: 'Field'})",
-            {"graph_id": snapshot.graph_id},
-        )
+        neo4j.create_legacy_node(snapshot.graph_id, "迁移节点", node_type="Field")
         result = backfill_graph_tenant_ownership(migrated_db, neo4j)
         assert result["nodes"] >= 1
         assert [
@@ -199,9 +217,10 @@ def test_graph_edit_rejects_identity_and_unknown_properties(
     client,
     migrated_db,
     admin_auth,
+    fake_neo4j,
 ):
     _, snapshot = _create_snapshot(migrated_db, admin_auth.tenant_id)
-    neo4j = _write_graph(migrated_db, snapshot, admin_auth.tenant_id)
+    neo4j = _write_graph(migrated_db, snapshot, admin_auth.tenant_id, fake_neo4j)
     headers = authenticate(client, admin_auth)
     try:
         identity_edit = client.put(
@@ -264,11 +283,11 @@ def test_graph_edit_rejects_identity_and_unknown_properties(
         neo4j.clear_graph(snapshot.graph_id, admin_auth.tenant_id)
 
 
-def test_neo4j_property_update_strips_identity_fields():
+def test_neo4j_property_update_strips_identity_fields(fake_neo4j):
     tenant_a = uuid.uuid4()
     tenant_b = uuid.uuid4()
     graph_id = f"graph_identity_{uuid.uuid4().hex}"
-    neo4j = get_neo4j_client()
+    neo4j = fake_neo4j
     try:
         neo4j.write_rule_graph(
             graph_id,

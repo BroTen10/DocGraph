@@ -28,6 +28,7 @@ sys.path.insert(0, str(_BACKEND_DIR))
 os.chdir(_BACKEND_DIR)
 
 from db_safety import require_test_database  # noqa: E402  (tests/ 在 pytest 的 sys.path 上)
+from neo4j_fakes import forbid_real_neo4j  # noqa: E402  (同上)
 
 
 def _utcnow() -> datetime:
@@ -42,15 +43,73 @@ def pytest_addoption(parser) -> None:
         default=False,
         help="运行需要真实 LLM/VLM 的 live 用例（默认关闭；能力未就绪时仍会 SKIP）",
     )
+    parser.addoption(
+        "--neo4j",
+        action="store_true",
+        default=False,
+        help=(
+            "运行需要真实 Neo4j 的 L3 用例（@pytest.mark.neo4j；默认关闭）。"
+            "开启后仍必须过 require_neo4j_test_namespace() 命名空间闸门"
+        ),
+    )
 
 
 def pytest_collection_modifyitems(config, items) -> None:
+    if not config.getoption("--neo4j", False):
+        skip_neo4j = pytest.mark.skip(
+            reason="L3（真 Neo4j）用例默认跳过：需显式 --neo4j 才执行"
+        )
+        for item in items:
+            if "neo4j" in item.keywords or "graph_real" in item.keywords:
+                item.add_marker(skip_neo4j)
     if config.getoption("--live", False):
         return
     skip_live = pytest.mark.skip(reason="live 用例默认跳过：需显式 --live 才执行真实模型调用")
     for item in items:
         if "live" in item.keywords:
             item.add_marker(skip_live)
+
+
+@pytest.fixture(autouse=True)
+def _forbid_real_neo4j(request, monkeypatch):
+    """R5 止血（第一道）：把 ``app.*`` 里所有 ``get_neo4j_client`` 绑定换成抛错桩。
+
+    背景：E3.1 的端点用例用真 ``TestClient(app)`` 打真发布路由，post-commit 投影
+    连上**开发 Neo4j**，两次跑测留下 39 个 ``rule_set_version:…`` 孤儿图
+    （734 个 ``:RuleEntity``）。这与"独立脚本误连开发库执行 DROP SCHEMA"同类。
+
+    需要真库的用例必须显式 ``@pytest.mark.neo4j``（默认仍 skip，``--neo4j`` 才跑），
+    并在写库前调 ``neo4j_fakes.require_neo4j_test_namespace(graph_id)``。
+    """
+
+    if request.node.get_closest_marker("neo4j") or request.node.get_closest_marker(
+        "graph_real"
+    ):
+        return
+    forbid_real_neo4j(monkeypatch)
+
+
+def pytest_collection_finish(session) -> None:
+    """R5 止血（第二道，覆盖 module 级夹具与 app 启动）：封死驱动工厂本身。
+
+    第一道闸门是**每用例**的（monkeypatch），而 module 级夹具（如 TestClient 的
+    ``api_client``）会在**第一个用例的 autouse 夹具之前**建立——``app.main`` 的 lifespan
+    会调 ``backfill_graph_tenant_ownership`` 取真客户端。所以这里在收集完成（所有
+    ``app.*`` 模块已导入、任何夹具尚未执行）时把 ``neo4j.GraphDatabase.driver``
+    也换成抛错桩：无论走哪条 import 路径都建不出真连接。
+    """
+
+    if session.config.getoption("--neo4j", False):
+        return
+    import neo4j
+
+    def _forbidden_driver(*args, **kwargs):
+        from neo4j_fakes import RealNeo4jForbidden
+
+        raise RealNeo4jForbidden("GraphDatabase.driver")
+
+    neo4j.GraphDatabase.driver = _forbidden_driver
+    neo4j.GraphDatabase.bolt_driver = _forbidden_driver
 
 
 @pytest.fixture
