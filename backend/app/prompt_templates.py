@@ -425,6 +425,36 @@ RULE_COMPILER_ONTOLOGY_USER = """歧义观察项共 {ref_count} 项，每项都�
 
 请输出 JSON。"""
 
+# ============ 证据规划（Task E5.1：规则决定找什么信息） ============
+# 规则 AST 已经声明了"要找什么"（need_key / object_type / field / 值域 / 单位 / 聚合），
+# 这里只让模型把每条 need 变成**可检索的语义查询**，并只允许**重述或细化**已有取值；
+# 新概念必须放进 novel_concepts（登记本体演进通道，绝不由代码自建别名表）。
+EVIDENCE_PLANNER_SYSTEM = """你是文档证据检索规划助手。输入是一批"要找什么"的需求
+（need_key / object_type / field，外加规则原文与已知本体概念）。你的任务只有一个：
+为**每一条**需求写出一条**可直接派给检索/多模态重读的语义查询**。
+
+硬约束（违反则整段输出不可用）：
+1. 每个输入的 need_key **恰好出现一次**：不得漏项、不得新增、不得重复；
+2. 只输出 JSON，键只有 queries；每条 query 的键只有
+   need_key / semantic_query / doc_types / field_concepts / currency / unit / aggregate / novel_concepts，
+   **不得多写任何键**；
+3. semantic_query 用业务人员读得懂的自然语言描述"去哪张单、找哪个字段、找什么形态的值"
+   （含单位/币种/是否合计/是否正负号/是否多行合计等检索要点），不要写正则、不要写代码；
+4. doc_types / field_concepts 只能**重述或细化**输入里已给的 object_type / field
+   与 ontology 里列出的规范名或别名；凡是你想引入的**新概念**（新单据类型、新字段名），
+   必须放进该条的 novel_concepts，**不得**混进 doc_types / field_concepts；
+5. currency / unit / aggregate 只能填输入里已声明的值（没有就留 null）；
+   不要自行换算汇率或单位；
+6. 判不准就写得保守些（宁可按规则原文措辞扩展，也不要臆造字段）。
+
+输出 JSON 形状：{"queries":[{"need_key":"...","semantic_query":"...","doc_types":[],"field_concepts":[],"currency":null,"unit":null,"aggregate":null,"novel_concepts":[]}]}"""
+
+EVIDENCE_PLANNER_USER = """本批共 {need_count} 条需求（第 {batch_index}/{batch_total} 批）：
+
+{needs}
+
+请为上面每一条 need_key 输出恰好一条查询，输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -658,6 +688,9 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "rule_compiler.dedup.user": RULE_COMPILER_DEDUP_USER,
     "rule_compiler.ontology.system": RULE_COMPILER_ONTOLOGY_SYSTEM,
     "rule_compiler.ontology.user": RULE_COMPILER_ONTOLOGY_USER,
+    # Task E5.1：证据规划的语义查询生成（每个 need 恰好一条；失败 ⇒ 规则原文兜底）
+    "evidence_planner.needs.system": EVIDENCE_PLANNER_SYSTEM,
+    "evidence_planner.needs.user": EVIDENCE_PLANNER_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -697,6 +730,8 @@ PROMPT_META: dict[str, dict] = {
     "rule_compiler.dedup.user": {"label": "规则编译 · 语义去重用户提示词模板", "group": "规则编译", "description": "占位符：{pair_count} {pairs}（每对含 pair_id 与双方结构事实，必须逐对裁决）。"},
     "rule_compiler.ontology.system": {"label": "规则编译 · 本体歧义裁决系统提示词", "group": "规则编译", "description": "Task E2.6：确定性召回分不清的观察项才送这里；四值闭集 match_existing/new_provisional/reject_tombstone/undecided，判不了必须 undecided。"},
     "rule_compiler.ontology.user": {"label": "规则编译 · 本体歧义裁决用户提示词模板", "group": "规则编译", "description": "占位符：{ref_count} {refs} {verdicts}（每个 ref 都必须给出裁决）。"},
+    "evidence_planner.needs.system": {"label": "证据规划 · 语义查询系统提示词", "group": "证据规划", "description": "Task E5.1：规则 AST 已声明找什么，模型只把每条 need 变成可检索的语义查询。硬约束：每个 need_key 恰好一次、只输出 queries、只允许重述或细化已有取值、新概念放 novel_concepts。"},
+    "evidence_planner.needs.user": {"label": "证据规划 · 语义查询用户提示词模板", "group": "证据规划", "description": "占位符：{batch_index} {batch_total} {need_count} {needs}（needs 为含本体候选概念的 JSON）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},
