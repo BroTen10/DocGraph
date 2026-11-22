@@ -1861,11 +1861,59 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **验证门**：
 
-- [ ] fact/span/document revision 必须存在且属于当前案件。
-- [ ] normalized value 可从 raw + conversion chain 重放。
-- [ ] 数值/日期/聚合 checks 用 CanonicalFact 重算。
-- [ ] 不允许字段名包含关系成为最终审计证据；只能用于候选召回。
-- [ ] 旧 bundle 在开关关闭时继续兼容。
+- [x] fact/span/document revision 必须存在且属于当前案件。
+- [x] normalized value 可从 raw + conversion chain 重放。
+- [x] 数值/日期/聚合 checks 用 CanonicalFact 重算。
+- [x] 不允许字段名包含关系成为最终审计证据；只能用于候选召回。
+- [x] 旧 bundle 在开关关闭时继续兼容。
+
+> **完成记录（2026-11-22）**：commit `47819ca`。
+> 新增 `tests/test_review_evidence_v2.py`（46）、`tests/fixtures/evidence_bundle_v2_off_reference.json`（**在 HEAD 上冻结**）；
+> 改 `review_evidence.py`、`review_judge.py`、`review_service.py`（1 处传参）、`prompt_templates.py`（+`review.judge_system_v2`）、
+> `evidence_retriever.py`（+`replay_normalized`）、`tests/test_page_evidence_ingest.py`（守卫**纯扩面**）。前端零改动。
+> **零 schema 迁移、零新表、零新 KNOB、零新 mode 键**（复用既有 `review.evidence_bundle_v2_mode`）。
+> 全量 `pytest tests -q` → **1898 passed / 15 skipped**（E5.3 前 1852/15）。
+> 独立 Reviewer 结论：**有条件通过**（21 条自建探针，含**独立双跑**证 `off` 逐字节、**类级属性变 raise** 证不读旧列、SQL 监听证零证据表写入），1 项阻塞 + 6 项一并修已全部处理。
+>
+> **现状取证**：**"模糊字段名包含匹配"的确切位置是 `review_evidence.py:356-369`**（`resolve_citation` 内 `normalize_field_name` **双向 `in`**）；
+> **只有这一处污染审计链**（`resolve_operand` 无包含匹配；`candidate_keys` 只做单位/括号等价召回）。提示词层也鼓励包含匹配。
+> **前端零 citation reader**（`detail` 全量泛化渲染）⇒ 形状变更不崩。`review.evidence_bundle_v2_mode` **已存在且在 `MODE_KEYS` 内**。
+>
+> **关键设计**：
+> 1. **"不伪造"是结构性的，不靠过滤**：提示词**只索取** `{fact_id, span_ids?, rule_field}`；
+>    `page`/`bbox`/`raw`/`normalized`/`document_revision_id` **一律由投影器写**，**模型自报值不采用**；
+>    **容器页** ⇒ `page: null` + `page_suppressed`；**bbox 四个全非 NULL 才给**（**绝不用页尺寸推**）。
+> 2. **门④三条机制叠加**：契约面（V2 **永不调用** `resolve_citation`）／**AST 按数据流污点溯源**（包含比较只许在召回函数）／
+>    留痕面（resolution 键闭集**无 `resolved_via`**）。与 E5.2 的 L2 划界：L2 是**原文行**匹配（召回），**只能产出 `fact_id`、不能直接成为 citation**。
+> 3. **跨租户与跨合同共用同一码**（**不给出存在性预言机**）。
+> 4. **`off` 四道证明**（照 E4.2 先例）：**在 HEAD 上冻结 reference**／8 个 V2 入口 patch 成 raise／SQL 监听不出现证据表名／**V1 六函数 AST 哈希冻结**。
+> 5. **零迁移**：复用既有 `detail["judge"]` + `citation_contract_version=2`，**不新增顶层 detail 键**。
+>
+> **审查打回的 1 项阻塞 + 6 项一并修**：
+> - **`shadow` 档遇证据索引加载失败时崩溃** ⇒ 异常冒到宽 `except`，该任务**此后不再有任何 LLM 判定**，
+>   与同函数"如实退回旧链路（**绝不静默**）"的意图**正好相反**；已改为**无条件退回 off** 并补回归用例。
+> - **门③"操作数只来自 DB"不是结构性的**：纯标量 check（`left: 999999`）**一个证据行都没读却能通过**，
+>   **直接掏空 Q5 裁决**；已加 `check_left_not_evidence`/`check_not_evidence_backed` **结构化门**。
+> - **门④ AST 面只认字面形态**，局部别名可绕过（**而仓库自己的 `recall_facts_v2` 正是别名形态**）；已改为**数据流污点溯源**。
+> - canonical 取值只按字段名字面命中（`价税合计（元）` 取不到）且**看不见 `slot_key` 的页/表作用域** ⇒ E5.4 一旦产生页级 canonical 就会漏；
+>   已改为同一套等价 + slot 解析，无法判定时**显式报错而非静默回落候选**。
+> - 截断先于错误收集（被砍条原因全丢）／check 失败码无闭集且靠字面量跨模块耦合／修订查询 N+1；均已修（后者有用例断言"**恰好 1 条**查询"）。
+>
+> **R3「触即迁」的顺带收益**：**V2 判定链路不再 import `graph_review_service`**
+> ⇒ V1 的 `iter_signature_roles` 那份**手写签字角色/否定词表**（红线 1 的历史包袱）在 V2 路径上**整块消失**；
+> 印章/签字类事实改由候选原文 + LLM 语义判定 + 引用门承担。量化手段是 `shadow` 档的 `v2_shadow` 差异指标。
+>
+> **登记给后续 Task**：
+> - **"`off` 逐字节同旧"的适用范围**：`report.as_dict()` 新增 **5 键**且**被持久化进 `summary["judge"]`**
+>   ⇒ 落库 JSON **不是逐字节同旧，是加法变更**。真正的逐字节范围是：V1 证据包／提示词／`detail` 与 `detail["judge"]` 键集／
+>   结果行／既有 15 个 summary 键值（均由冻结 reference 逐字断言）。
+> - **`shadow` 指标的能力边界**：它只量化"V1 已有的引用能否在 V2 证据面**召回**并过门①②"+ checks 可否按证据行重算 +
+>   bundle 级 `legacy_only`/`replay_unavailable`/`stale_facts`；**没有判定翻转计数、不用 V2 提示词（零额外 LLM 调用）、样本有偏**
+>   ⇒ **R3 的"canary 前用 `v2_shadow` 量化 `签字角色:` 消失"做不到**。
+>   登记：**canary 后补"V1 fail / V2 would pass"观测**（需真模型输出）。
+> - **E5.4/E5.5**：`CanonicalFact` 在 E5.3 **只读**（AST + 运行期双证），`absent` **永不写、永不判**；
+>   终态判定与 canonical 落库归 **E5.4**（必须复用 `upsert_conflicting_canonical_fact`）；真模型端到端归 **E5.5**。
+> - **E8**：`normalization` 仍无 DB CHECK（靠注册表 + 生产者扫描守）；`project_citation` 对**闭集外**的未知键不采纳也不记账。
 
 ## Task E5.4：证据缺口闭环，晚于重读再判 unverifiable
 
