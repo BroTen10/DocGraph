@@ -1502,15 +1502,62 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] PDF/DOCX/图片统一生成 DocumentRevision 与页面记录。
-- [ ] 文本 PDF 优先保存原生文本位置；扫描页保存渲染图和本地 OCR span。
-- [ ] 修复 `pages[].lines` 与证据读取结构不一致。
-- [ ] OCR task 按页记录 pending/running/done/failed/partial。
-- [ ] 任一页未处理时文档不得标完整 done。
-- [ ] 中断后只重跑未完成页。
-- [ ] OcrRun 保存模型、prompt key/version/hash、参数和 feature flags。
+- [x] PDF/DOCX/图片统一生成 DocumentRevision 与页面记录。
+- [x] 文本 PDF 优先保存原生文本位置；扫描页保存渲染图和本地 OCR span。
+- [x] 修复 `pages[].lines` 与证据读取结构不一致。
+- [x] OCR task 按页记录 pending/running/done/failed/partial。
+- [x] 任一页未处理时文档不得标完整 done。
+- [x] 中断后只重跑未完成页。
+- [x] OcrRun 保存模型、prompt key/version/hash、参数和 feature flags。
 
 **回滚**：将 `evidence.v2_mode` 切回 `off` 时继续写旧字段；`shadow` 模式下 V2 写失败不覆盖旧结果，但必须记录 shadow failure。
+
+> **完成记录（2026-11-22）**：commit `1e6e3f3`（冻结旧链路参考）、`3ecdac0`（页材质/原生坐标/checkpoint）、`c68978d`（投影与红线 2）。
+> 新增 `services/evidence_ingest_service.py`、`services/evidence_projection.py`、`tests/golden_stubs.py`、
+> `tests/fixtures/ocr_legacy_reference.json`、`tests/test_page_evidence_ingest.py`（108 条）；
+> 改 `ocr_layout_service.py`、`ocr_service.py`、`ocr_task_service.py`、`review_service.py`、`review_evidence.py`、
+> `contract_service.py`、`migrations/evidence_v2.py`。前端**零改动**。
+> 全量 `pytest tests -q` → **1636 passed / 15 skipped**（E4.2 前 1528/15）。
+> 独立 Reviewer 首轮判 **不通过**（2 项阻塞），修复后全部通过。
+>
+> **`off` 档逐字节同旧（四道客观证明）**：① 在 **HEAD `6b01eb0`** 上冻结 `ocr_legacy_reference.json`
+> （含 LLM 调用次数与提示词长度，审查者用 `git archive HEAD` 重放证明哈希相同）；② off 档零 V2 行、marker 仍 `{}`、无 `_evidence/` 目录；
+> ③ **把 16 个 V2 入口全 patch 成 raise，off 档仍逐字节相同**；④ AST 守卫确认 mode 分支只在声明的入口内。
+> `_pdf_pages_to_images` → `iter_pdf_page_images` 对 3 份 PDF **渲染字节 sha 相同**。
+>
+> **页材质与坐标系**：文本 PDF `text_layer`（不存图）／扫描 PDF `raster`（落盘）／PNG·JPG `embedded_image`（引用原文件）／DOCX `text_layer` 尺寸 NULL；
+> `coord_space` 一律 `absolute`，单位由 `quality.unit` 声明。**文本 PDF 原生行 bbox 实测与黄金集 delta 全 0、文本逐字相等**；
+> 扫描页 span 存 **PDF 点**（px × 72/dpi）。**DOCX 绝不伪造 bbox**；**span 逐字存原文，不改写**（全半角差异属比较侧，登记 E4.3）。
+>
+> **"任一页未处理 ⇒ 不得 done"**：`compute_document_ocr_status` 是**唯一判定点**、`apply_document_ocr_status` 是 live 档**唯一**写点
+> （审查者穷举 72 组合零反例）；**缺页行（应有页数 > 已落库页行数）显式拒绝 done**。
+> **只重跑未完成页**：判据是**页状态**而非"有没有 span"；**渲染也按 scope**（判定前移到 `get_pixmap` 之前）。
+>
+> **修掉 5 处 `pages[].lines` 不一致**：读侧展平（**证据包首次真的有 bbox**——此前 `_layout_lines()` 恒为 `[]`）／
+> 逐页携带真实页号（**中间页失败不重编号**）／`ocr_text` 字节不动、页→行区间进 marker／低置信透传但**不编造 confidence**／
+> `text[:4000]` 静默截断改窗口化**且门控到 live/shadow**。
+>
+> **审查打回的 2 项阻塞（都是真实缺陷）**：
+> ① **`shadow` 档批量与审查链路 OCR 完全失效**——两处只有 `off`/`else` 分支，shadow 落进"只服务 live"的入口并抛错
+>    ⇒ **0 次识别 + 文档被标 failed/pending**，而 HEAD 是正常 OCR；102 条新用例**只覆盖了单文档路径**。
+>    已补统一 shadow 入口 + shadow 批量/审查链路两条用例。
+> ② **live 档 `ocr_text` 被按 span 重建、丢内容**——span 只有本地 OCR 的行级结果 ⇒ **系统性丢弃 VLM 独有文本**，
+>    与 Epic E4 的"无损"直接冲突。**Lead 裁决透传运行原文**，续跑页原文从旧列 + `text_page_ranges` 恢复；
+>    补"live `ocr_text` == run 原文"用例（同桩、layout 少一行：原文 63 字 vs 重建 27 字）。
+> ③ **实现者自查出的第三项**：批量/审查的幂等键 82–85 字符 > `varchar(64)` ⇒ **live 档批量同样会 `DataError`**；已改为 UUID 前 16 位拼键。
+> 另修 6 项：off 档窗口化门控（长文本实测 5 次 LLM 调用 ⇒ 旧为 1 次）、渲染按 scope、
+> **AST 守卫扩面**（覆盖**属性访问**形态，扫描面从 2 个文件扩到 5 个——**恰好是本次出事的两处之前不在扫描面内**）、
+> 缺页行拒绝 done、`attempt_count` 语义、`image_size` 异常路径差异的如实记录。
+>
+> **红线 2 通道已真接上**：人工修正发 `human_correction` run + **新候选**（旧候选追加型、永不 UPDATE），
+> **被删键写 `absent` canonical**，两段式取代后重投影；原文件不可读时**降级保留旧写入并留痕**。
+> 人工修正不再"整字典覆盖" ⇒ 同类修正第二次可见取代链。
+>
+> **登记给后续 Task**：**E4.3**（`word`/`cell` span 与 `table_regions/cells`、`quality_flags` 四码、
+> 文本比较侧的空白/全半角归一化——**证据侧永远逐字**；"没查过"必须判 `not_found` 而非 `absent`）；
+> **E4.4**（`legacy_projection` run：bbox 全 NULL、字段级置信度恒 NULL、按 `text_sha256` 幂等；复用 `ensure_revision/ensure_pages/ensure_run/project_document`）；
+> **E5**（planner 写 plans/needs；检索索引刻意不建；`text_page_ranges` 提供页→行映射；V2 读路径禁旧列的守卫在扩面时同步扩模块清单）；
+> **E8**（页图 GC/孤儿扫描/对象存储、`file_path` 改写导致修订引用陈旧、`prompt_snapshot` 运行期漂移统一为启动快照渲染、退役旧提取的冗余 LLM 调用）。
 
 ## Task E4.3：基础 OCR 覆盖与质量门
 
