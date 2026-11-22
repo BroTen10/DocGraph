@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, ForeignKeyConstraint, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, Float, ForeignKey, ForeignKeyConstraint, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -59,6 +59,16 @@ class Document(TenantOwnedMixin, Base):
     ocr_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # OCR 文本行坐标（归一化 bbox，用于扫描 PDF/图片的前端高亮定位）
     ocr_layout: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    # 兼容投影标记列（Task E4.1 / Q5）：``extracted_fields + ocr_text`` 已降级为**兼容投影**，
+    # 唯一事实源是无损证据层（10 张 ``evidence`` 表）。这里只放"投影到哪里 / 何时投影 /
+    # 是否有漂移"的**标记**；写入者归 E4.2（``services/evidence_projection``）。
+    # 刻意**不进** ``schemas.contract.DocumentBrief`` ⇒ 前端零 DTO 变更。
+    evidence_projection: Mapped[dict] = mapped_column(
+        JSONB,
+        default=dict,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
     # 提取时间
     extracted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

@@ -87,6 +87,7 @@ def init_db() -> None:
         rule_snapshot,  # noqa: F401
         system_setting, # noqa: F401
         graph_projection,  # noqa: F401  (E3.2：第 15 张表，台账)
+        evidence,       # noqa: F401  (E4.1：无损证据层 10 张表 + ORM 守卫注册)
     )
 
     if settings.db_reset_on_startup:
@@ -152,6 +153,11 @@ def init_db() -> None:
     )
 
     apply_graph_projection_comparison_v1_migration(engine)
+    # 无损证据层 v2（Task E4.1 / C2，Q5 / Q8）：documents 加 1 列（兼容投影标记）
+    # + 10 张证据表幂等 create_all + 5 个不可变性触发器；**零存量回填**（归 E4.4）。
+    from .migrations.evidence_v2 import apply_evidence_v2_migration
+
+    apply_evidence_v2_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）

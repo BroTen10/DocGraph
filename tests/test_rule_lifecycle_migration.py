@@ -92,10 +92,38 @@ _PIN_FK_NAMES = (
 _DROP_PIN_FKS_SQL = "ALTER TABLE review_tasks " + ", ".join(
     f"DROP CONSTRAINT IF EXISTS {name}" for name in _PIN_FK_NAMES
 )
+#: E4.1：证据层里**以 NO ACTION DEFERRED 复合外键引用 ``rule_set_versions``** 的 4 张表
+#: （``extraction_plans`` 持版本；``extraction_needs`` → plans；``fact_candidates`` → needs；
+#: ``canonical_facts`` → plans/needs）。它们必须与 12 张生命周期表一起 drop，否则
+#: ``DROP TABLE rule_set_versions`` 会被外键挡住。**按依赖序**（被引用者在前）排列。
+#: 其余 6 张证据表只引用 ``documents`` / ``document_revisions``（本用例不 drop），无需带上。
+_EVIDENCE_PLAN_TABLES = (
+    "canonical_facts",
+    "fact_candidates",
+    "extraction_needs",
+    "extraction_plans",
+)
+#: 改动 2/3：drop 顺序里把证据计划表放在 ``rule_set_versions`` 之前（被引用者后 drop）。
 _TRIGGER_TABLES = (*RULE_LIFECYCLE_TABLES, _PLAN_TABLE)
 _DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(
-    (_PLAN_TABLE, _COMPARISON_TABLE, _PROJECTION_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
+    (
+        *_EVIDENCE_PLAN_TABLES,
+        _PLAN_TABLE,
+        _COMPARISON_TABLE,
+        _PROJECTION_TABLE,
+        *reversed(RULE_LIFECYCLE_TABLES),
+    )
 )
+#: 改动 3/3：S1/S2 两条路径 drop 之后都要把**同一组**表建回来（含证据计划表），
+#: 否则事务内的结构在比较中途是残缺的，后续任务给生命周期表加指向证据表的引用时会
+#: 撞上"表不存在"这种与本用例无关的假失败。
+_RESTORE_TABLES = (
+    *RULE_LIFECYCLE_TABLES,
+    _PLAN_TABLE,
+    _PROJECTION_TABLE,
+    *_EVIDENCE_PLAN_TABLES,
+)
+
 
 
 def _structure_snapshot(conn) -> dict[str, list[tuple]]:
@@ -274,12 +302,17 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
             conn.execute(text(_DROP_TABLES_SQL))
             ensure_rule_lifecycle_tables(conn)
             # 计划表不属那 12 张表（表由 create_all 建），这里补建后才能装它的触发器；
-            # 投影台账同理（无触发器，但要恢复结构让最后的断言成立）
+            # 投影台账同理（无触发器，但要恢复结构让最后的断言成立）；
+            # E4.1 的证据计划表被上面的 drop 一并带走，这里同样按恢复清单建回。
             Base.metadata.create_all(
                 bind=conn,
                 tables=[
                     Base.metadata.tables[_PLAN_TABLE],
                     Base.metadata.tables[_PROJECTION_TABLE],
+                    *[
+                        Base.metadata.tables[name]
+                        for name in _EVIDENCE_PLAN_TABLES
+                    ],
                 ],
             )
             install_rule_lifecycle_triggers(conn)
@@ -296,6 +329,10 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
                     *tables,
                     Base.metadata.tables[_PLAN_TABLE],
                     Base.metadata.tables[_PROJECTION_TABLE],
+                    *[
+                        Base.metadata.tables[name]
+                        for name in _EVIDENCE_PLAN_TABLES
+                    ],
                 ],
             )
             install_review_version_pin_foreign_keys(conn)
