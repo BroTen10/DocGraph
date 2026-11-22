@@ -1275,11 +1275,59 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] 新增 `rule_set_version_id`、`graph_projection_id`、`pipeline_snapshot`。
-- [ ] 启动审查时解析 active published version 并固定；运行中规则发布不影响任务。
-- [ ] 规则、图谱、review intents、prompt/flags 全部从任务快照读取。
-- [ ] 历史任务可重放；找不到版本/图谱时明确失败或从版本重建，不能静默使用当前规则。
-- [ ] 兼容旧 task 的 snapshot_id，标 `legacy_version_mode`。
+- [x] 新增 `rule_set_version_id`、`graph_projection_id`、`pipeline_snapshot`。
+- [x] 启动审查时解析 active published version 并固定；运行中规则发布不影响任务。
+- [x] 规则、图谱、review intents、prompt/flags 全部从任务快照读取。
+- [x] 历史任务可重放；找不到版本/图谱时明确失败或从版本重建，不能静默使用当前规则。
+- [x] 兼容旧 task 的 snapshot_id，标 `legacy_version_mode`。
+
+> **完成记录（2026-11-22）**：commit `02e63b9`（底座与迁移）、`2bd1858`（固定读取与重放）。
+> 新增 `services/review_version_pin.py`、`migrations/review_version_pin_v1.py`、`tests/test_review_version_pinning.py`（44）；
+> 改 `models/review_task.py`、`database.py`、`review_service.py`、`review_intent.py`、`schemas/review.py`、`routers/reviews.py`、
+> `refactor_metrics.py`、`settings_service.py`、`rule_version_backfill.py`（`review_judge.py` **未改**——鸭子类型足够）。
+> 全量 `pytest tests -q` → **1367 passed / 15 skipped**（E3.3 前 1323/14）。独立 Reviewer 结论：**有条件通过**，1 项阻塞已修。
+>
+> **现状取证（三层撕裂的确切路径）**：`start_review` 启动时**既不解析版本也不解析图**；规则来自 `_load_enabled_rules` 读 **live `rules.enabled`**；
+> 图由 `run_graph_review` 与 `_load_graph_data` **各自**调 `resolve_active_graph`（同任务内**解析 2 次**）⇒
+> ① **时间撕裂**（读发生在 worker 线程，一次发布即改变在跑任务口径）；② **来源撕裂**（图来自版本投影、规则来自 live 表）；
+> ③ OCR + 判定窗口（分钟级）内发布 ⇒ 确定性结论与 LLM 意图来自**不同**规则集/图。
+>
+> **Lead 的 Q8 语义裁决（本任务最关键）**：审查读**固定版本的事实**——`RuleSetVersionItem` → `RuleRevision.canonical_ast`
+> + `RuleExecutionPlan` + 版本派生图；**live `Rule` 是 E2.7 的兼容投影，只在 legacy 档读**。理由：
+> `rule_projection.project_version` 是 V2 下 `rules` 的**唯一写者**（会把本版没有的规则置 `enabled=False`、`check_category` 恒置 None、
+> 并打 `provenance.projection.source_version_id`），**把投影反读成事实源违反该模块的职责边界**；且 E1.4 已证明 published `legacy_v0`
+> 与 live Rule **会漂移**。**零重写**：复用 `rule_projection.build_projection_row`（**纯函数**）把 AST 映射成审查视图
+> ⇒ 两条读径**共用同一映射、无语义漂移**。
+>
+> **关键设计**：① **启动时固定**——同一请求事务内、建任务行之前解析**一次**（只读 + 一条 INSERT，**无新事务、无锁**），与任务行同一次 commit；
+> 版本行不可变 + `uq_rule_set_versions_published` ⇒ 解析与提交之间发布**不会使 pin 失效**。② **逐项从快照读取**——规则 ← 版本 AST；
+> 图谱 ← 快照 `graph_id`（**运行期零次 `resolve_active_graph`**）；intents ← pinned 规则 + pin 图数据；prompt/model ← 启动记哈希、运行只校验；
+> flags ← 只读快照。③ **绝不静默使用当前规则**——版本事实缺失 ⇒ 明确失败；图缺失但版本可重建 ⇒ **重建一次**；
+> **跨版本图回退一律拒绝**（要求 `served_version_id == rule_set_version_id`）；`compat_edge_count == 0` 不被静默服务。
+> ④ **唯一放宽**（独立审查判定**未放宽硬约束**）：台账 `failed` 但图内容经**机器验证与该版本应有投影逐字节一致**且 `compat_edge_count>0`
+> ⇒ 以 `projected_verified` 服务、零写；判据是该版本 plan 事实的合取。⑤ **历史重放** `POST /api/reviews/{task_id}/replay` **复制源任务的 pin**；
+> prompt/model 漂移记 `replay_drift`，**如实标注而不假装确定**。⑥ 四列均**不进任何既有哈希**；`legacy_version_mode` 用**独立布尔 + 部分索引**
+> （E8.3 的"一致率 100%"门禁需要可单列聚合，只放 JSONB 会退化成全表扫描）。
+>
+> **本轮修掉的既有缺陷**：① **`off` 档静默降级**（**阻塞项**，独立审查发现）——`mode=="off"` 的早退**先于** `explicit_version_id` 分支
+> 且**丢弃 `pin_source`** ⇒ 默认配置下 `replay` 与"显式指定版本"**静默改用当前 live 规则**跑，任务状态还是 `completed`，**调用方无从判断**。
+> 已修：显式版本优先于 `mode=="off"`（`pin_source` 原样保留）+ pin 不可复现 ⇒ **409 `replay_pin_unavailable`**（绝不静默走 legacy）。
+> ② **pinned 档"用版本规则跑旧检查"是空跑**——版本视图 `check_category` 恒为 None ⇒ 旧 4 类检查产 **0 条**却报 `completed`（**静默少审**）；
+> 让它们"真正可用"只能重新发明 AST→`check_category` 映射，**直接违反 E3.1/E2.7 裁决**，故改为**显式失败**（`version_graph_checks_unavailable`）。
+> ③ **E1.4 的 `REFERENCE_PROBES` 表名写错**（`graph_projections` vs 真表 `rule_graph_projections`）⇒ 该探测**恒为 False**、
+> "版本被投影引用"永远查不到，删除时撞 FK 变 500 而非干净的 409。④ E0.3 的 `capture_task_context` 未传 `rule_set_id` ⇒ 规则集白名单永不命中。
+> ⑤ **第三个真实缺口**——`review_intent` 用 `rule_code`（`R%04d`）关联图谱边，而 V2 图边是 **`rule_key`**（`v2.<atomic_id>`）
+> ⇒ **V2 图上意图永不命中、退化为 `#free` 且 `prelim=None`**；改为 `graph_rule_id or rule_code`（legacy 零影响）。
+>
+> **兼容性取证**：`legacy_version_mode=true` 的旧任务行为与 HEAD **逐字节一致**（`git archive HEAD` 双跑同一探针对比，
+> **唯一差异是多出 `version` 留痕键**）。"不静默"由**列 + API + 指标**承担，**不靠改行为**。
+>
+> **登记给后续 Task**：**E8.3**（门禁必须读 `review_tasks.pipeline_snapshot.runtime.graph.status`——`projected_verified` 时台账行仍是 `failed`，
+> 按 `rule_graph_projections.status` 聚合会把这类任务算成不一致；或 E3.4 让 reconcile 顺手 heal 台账）；**E3.4**（intent↔prelim 关联率指标）；
+> **E8**（回收保护集并入 `review_tasks.graph_projection_id` 与 `snapshot_id`）；**E0.1**（`start_review` 不再走 `register_feature_flags_provider`）。
+>
+> **过程披露**：实现者曾在全量套件后台运行时**并发跑了独立脚本入口**，两者同时对 `doc_review_test` 执行 `DROP SCHEMA`，该次结果作废；
+> 已 kill 并**严格串行**重跑（全部数字来自串行干净运行）。事故**未触及**开发库与开发 Neo4j（跑测前后 **734 节点 / 43 图 → 734 / 43，零增长**）。
 
 ## Task E3.4：双图 shadow 对比与切换
 
