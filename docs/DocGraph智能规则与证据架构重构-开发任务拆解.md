@@ -2011,17 +2011,73 @@ intent 需要证据
 
 **测试场景**：
 
-- [ ] 规则要求检查共计美元，但 DocumentType 未预设该字段。
-- [ ] 基础 OCR 包含该文本，旧 extracted_fields 不包含。
-- [ ] planner 生成金额+币种 need。
-- [ ] retriever 或 targeted VLM 找到事实。
-- [ ] citation 指向正确页/span/bbox。
-- [ ] 金额与币种规范化正确。
-- [ ] 最终判断正确。
-- [ ] 修改字段清单不会导致原有关键字段回归。
+- [x] 规则要求检查共计美元，但 DocumentType 未预设该字段。
+- [x] 基础 OCR 包含该文本，旧 extracted_fields 不包含。
+- [x] planner 生成金额+币种 need。
+- [x] retriever 或 targeted VLM 找到事实。
+- [x] citation 指向正确页/span/bbox。
+- [x] 金额与币种规范化正确。
+- [x] 最终判断正确。
+- [x] 修改字段清单不会导致原有关键字段回归。
+
+> **完成记录（2026-11-22）**：Head `ec71b57` 之上，四个提交组
+> **C1 黄金集口径修正 + 契约比较器**（`tests/golden/manifest.yaml` 改 1 个值、
+> `tests/golden/live_expect.py`、`tests/test_golden_live_contract.py`）、
+> **C2 八条离线机械证明与通用性守卫**（`tests/test_golden_e55_offline.py`、
+> `tests/test_golden_e55_guards.py`）、
+> **C3 live 执行器网关与驱动器**（`backend/app/services/golden_live_executor.py`（**唯一生产新增**，
+> 120 行、零业务逻辑、零第三方 import）、`tests/golden/live_driver.py`、
+> `tests/test_golden_live_executor.py`、`tests/test_golden_live.py` 改 2 处）、
+> **C4 文档**（本节 + `tests/golden/README.md`）。**前三组零生产行为改动**（仅 C3 新增一个默认关闭的网关）。
+>
+> **A4 修订（Q8b）**：`review.expense.remarks_missing` 的 citation `normalized` 由
+> 全角冒号（`备注：合计金额见明细清单`）改为**比较侧口径**（半角 `备注:合计金额见明细清单`）——
+> 该键直取 `fact.normalized_value`，而检索线派生候选恒为比较侧（NFKC 折叠）。
+> **只改这 1 个值**：不动 hash、不跑 `--update-manifest`、不动 `projection_gate`；
+> 比较器仍是**逐字**比较（专门的用例证明全角/半角差异**照样判不等**，不掩盖 A4）。
+>
+> **三层交付边界（如实登记）**：① 可执行 live 执行器（三道门；默认 SKIP、零联网、零真实模型）；
+> ② 八条场景的**离线机械证明**（18 条用例，Postgres `doc_review_test` + 脚本化模型 + 黄金样本）；
+> ③ **只有真模型能证**的部分列为运营前置（见 `tests/golden/README.md` §6 与
+> `tests/test_golden_e55_offline.py::MODEL_ONLY_CLAIMS`）：真模型是否生成金额+币种查询、
+> 是否在语义召回/区域重读里**选中**那一条备注行、给出的引用与判定——
+> 离线只能证"**选中即正确**"（引用可解析、值逐字、规范化可重放、门与判据成立）。
+>
+> **Q6 如实登记**：该备注行**不被检索层 ② 命中**（② 只认声明词或声明币种的 money 形态），
+> 必须靠 ③ 语义召回 / ⑥ 区域重读；黄金用例 `review.expense.remarks_missing` 的
+> 期望判定正是 `fail + 不可为空 citation`。
+>
+> **Q5 结论（E5.4 的墙）**：离线两档取证 —— `absent` / `not_found` / `conflicting` 三值
+> **确实拒收**同槽唯一可引用行（`not_selected_by_canonical`），`present` **不拒收**，
+> 跨文档**不干扰**。但**黄金路径上不成立**：`remarks_missing` 案的引用候选由 ③⑥ 产生，
+> 其 canonical 走"**present**"档（门⑤ 无冲突、E5.4 不写 absent/not_found）；
+> ⇒ "大概率不撞墙、边上会撞"的判断维持。**真结论只能由 live 给出**；
+> **若真撞墙 ⇒ 修复归 E5.4/E8.3，E5.5 绝不自行加特例**（否则即红线 5）。
+>
+> **能力边界（如实登记，运营前置）**：`tests/golden/live_driver.py` 的 pinned 档若遇
+> `ReviewVersionError`（版本图产出不了确定性结论）⇒ 退化为"计划 → 检索 → 缺口 → 判定"
+> 四步直调，并把 `stage2_skipped` **显式**写进 `notes`（不得静默）。离线桩世界固定了
+> 阶段2 的确定性结论源与阶段1/2.5 的模型客户端（与脚本化 LLM 同理），
+> **整条 `_run_review_pipeline` 仍是真实现**（`notes` 无 `stage2_skipped`）。
 
 ---
 
+>
+> **Lead 复核补充（提交号 + 一处取证更正）**：
+> 提交 **`5b7c655`**（C1 黄金集口径 + 契约比较器）、**`ca3a7a2`**（C2 八条离线证明与守卫）、
+> **`09dce0f`**（C3 live 执行器网关与驱动器）、本提交（C4 文档）。
+> Lead 亲跑全量：**`pytest tests -q` → 1983 passed / 15 skipped**（E5.5 前 1928/15；**skipped 未增加**）。
+>
+> **更正实现者报告中的一处取证**：实现者称"开发 Neo4j 未运行（`localhost:7687 Connection refused`）⇒ 无法前后计数"。
+> **实测该结论有误**——Neo4j 一直在运行，只是**主机端口是 17687（容器内 7687）**；
+> `docker exec doc-review-neo4j cypher-shell … "MATCH (n:RuleEntity) RETURN count(n)"` 得 **734**，与既有零增长基线一致。
+> （**同一处端口混淆在本项目已发生两次**，已写进交接说明：**核对开发 Neo4j 必须用 `docker exec` 或主机端口 17687**。）
+>
+> **重要结论（本任务最有价值的一条）**：E5.4 登记的"canonical 会拒收同槽唯一可引用行"风险，
+> 经离线实测确认**机制成立**（`absent`/`not_found`/`conflicting` 三值全部拒收，`present` 不拒收，跨文档不干扰），
+> 但在**该黄金路径上不成立**——`remarks_missing` 案的候选由 ③⑥ 产生、canonical 走 **present** 档
+> （门⑤ 无冲突、E5.4 不写 absent/not_found）⇒ 维持"大概率不撞墙、边上会撞"。
+> **真结论只能由 live 给出**；若撞墙，**修复归 E5.4/E8.3，E5.5 未加任何特例**（加特例即红线 5）。
 # Epic E6：统一例外收件箱与人工决策 UX
 
 ## Task E6.1：统一 Exception Work Item 后端投影

@@ -222,3 +222,83 @@ requested=true + 能力就绪 + 执行器就绪 → RUN（E2/E4/E5 落地后接�
 unverifiable+material_missing / escalated×2）。
 覆盖矩阵（42 个维度）见 `manifest.yaml` 的 `coverage`，
 逐条对应 E0.2 必含项与 E2.2 / E4.1 / E5.3 / E5.4 / E5.5 的字段口径。
+
+---
+
+## 5. live 执行器（Task E5.5）：三道门、驱动器与契约比较器
+
+E5.5 之前，`tests/test_golden_live.py` 的第三条 SKIP 理由是 `live_executor_missing`
+（`app.services.golden_live_executor.run_case` 未落地）。E5.5 补齐了它，并把"结果比对"
+从三条就地断言升级为一份可离线单测的**契约比较器**。
+
+### 5.1 三道门（缺一即 SKIP，绝不 FAIL）
+
+| # | 门 | 开启方式 | 未开时的表现 |
+| --- | --- | --- | --- |
+| ① | 显式开关 | `pytest --live`（`tests/conftest.py` 注册） | 13 条全部 `skip` |
+| ② | 能力门 | `GOLDEN_LIVE_CAPABILITIES="evidence_v2,extraction_plan_v2,…"` | `capabilities_missing` |
+| ③ | 执行器门 | `GOLDEN_LIVE_EXECUTOR=1` | 网关抛 `GoldenExecutorDisabled` ⇒ 宿主 SKIP |
+
+**门禁走环境变量**：不新增任何 mode 键（`MODE_KEYS` 恒 10），不进设置面板 / 快照。
+"模型客户端拿不到"同样只 **SKIP**（否则会产出"看起来通过"的假绿）。
+
+### 5.2 文件与职责
+
+| 文件 | 归属 | 职责 |
+| --- | --- | --- |
+| `backend/app/services/golden_live_executor.py` | **生产（唯一新增）** | 薄网关：门禁 + `kind` 白名单 + 返回键闭集 + `importlib` 委派；零业务逻辑、零第三方 import、**不**静态 import 测试资产 |
+| `tests/golden/live_driver.py` | 测试资产 | 世界构建（**只 `init_db()`、绝不 DROP**、每次新建租户）/ 执行（真 `_run_review_pipeline`）/ 回读（纯函数）；**零** case/source/atomic/need id 字面量 |
+| `tests/golden/live_expect.py` | 测试资产 | 契约比较器（纯函数、离线纯净）；`normalized` **逐字**比较（不做 NFKC），未知 `expect` 键直接判失败 |
+
+宿主协议：`run_case(case_id, manifest, root) -> dict`（返回键是闭集 `RESULT_KEYS`，
+越界 ⇒ `GoldenContractError` = **FAIL**，不当 SKIP）。
+
+### 5.3 A4：citation `normalized` 的比较侧口径（Q8b）
+
+`review.expense.remarks_missing` 的 citation `normalized` 直取 `fact.normalized_value`，
+而检索线派生候选恒为**比较侧**（NFKC + 折叠空白 ⇒ **半角冒号**）。
+E5.5 按 Q8b 只改 manifest 里**那一个值**（不动 hash、不跑 `--update-manifest`）。
+比较器**保留严格逐字比较**——`tests/test_golden_live_contract.py` 有专门用例证明
+"全角/半角冒号差异**仍判不等**"，即修正的是**数据口径**，不是把门降级成纸老虎。
+
+### 5.4 人工执行手册（运营前置）
+
+**前置**：`TEST_DATABASE_URL` 必须 `_test`；`DB_RESET_ON_STARTUP` 必须未设；
+**单进程串行**（`conftest` 会 `DROP SCHEMA`）；**不得**连真实 Neo4j；
+`LLM_API_KEY`（+ `LLM_BASE_URL` / `LLM_MODEL_NAME`）；跑前自检 `get_llm_client_safe() is not None`。
+
+```bash
+cd /Users/bpai/Project/DocGraph
+export PG_PASSWORD=$(grep -E '^PG_PASSWORD=' backend/.env | cut -d= -f2-)
+export TEST_DATABASE_URL="postgresql+psycopg2://postgres:${PG_PASSWORD}@localhost:5432/doc_review_test"
+export GOLDEN_LIVE_EXECUTOR=1
+export GOLDEN_LIVE_CAPABILITIES="evidence_v2,extraction_plan_v2,citation_v2,review_judge_v2,evidence_gap_v2,quality_gate_v2,ocr_layout_v2"
+backend/.venv/bin/python -m pytest tests/test_golden_live.py -q -rs --live \
+    -k "usd_note or remarks_missing"
+```
+
+世界档位四个键（`pipeline.allow_full_on=true` + `evidence.v2_mode` /
+`review.evidence_plan_v2_mode` / `review.evidence_bundle_v2_mode` = `on`）由驱动器写入
+并**读回断言** `effective == on`；混档 ⇒ `GoldenCaseUnsupported`（不给跑黄金）。
+产物由 `generate_samples.py` 确定性生成。驱动器**只调 `init_db()`**（加性），
+每次运行新建 tenant / ruleset / 合同 / 规则版本。
+
+**判定与重跑**：这 2 条应 `PASSED`（其余 11 条仍 SKIP）。失败分级取证看
+`citation_resolution.reason` → `summary["judge"]["gap"]` →
+`plan.stats["retrieval"]["needs"][*].{status,reason,escalations,notes}` → `escalation_log` / `cost`。
+R2 口径：**硬判据**（fail 存在 / citation `ok` / `citation_resolvable_rate==1.0` / 金额币种重放）
+必须过；**软判据**（`reason_code` 字面 / verdict 顺序）失败 ⇒ "不通过但可重试"，允许 1 次重跑；
+两次不一致即登记为**模型不稳定**而非链路缺陷。每次重跑新建 tenant；失败样本先存档
+`summary` + `detail["judge"]` 原文。
+
+### 5.5 **只有真模型能证**的条目（运营前置清单）
+
+1. 真模型是否为该规则生成**金额 + 币种**两条语义查询（离线只证形态与闭键）；
+2. 真模型 / 真 VLM 是否在语义召回或区域重读里**选中**那一条备注行
+   （离线只能证"**选中即正确**"：引用可解析、值逐字、规范化可重放）；
+3. 真模型给出的引用是否落在正确页 / span / bbox；
+4. 真模型给出的 `normalized` 是否与可重放转换链一致；
+5. 真模型给出的最终判定是否为 `fail` + 期望 `reason_code`。
+
+E5.5 完成后**只有这 2 条** live 用例的通过结论可宣称"真模型端到端"；
+其余 11 条仍 SKIP；E5.1–E5.4 的 live 面结论同样必须由人工按本手册执行并存档。
