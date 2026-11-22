@@ -191,7 +191,15 @@ def compile_intents(
     covered_rule_ids: set[str] = set()
 
     for rule in rules:
-        rid = str(getattr(rule, "rule_code", "") or "").strip()
+        # R-intent（Task E3.3）：图谱边的 ``rule_id`` 是**规则身份**，而 ``rule_code``
+        # （``R%04d``）只是 ``rules`` 表的展示流水号。V2 版本图边写的是 identity 的
+        # ``rule_key``（``v2.<atomic_id>``）⇒ 用 ``rule_code`` 关联**永不命中**，
+        # 意图会静默退化成 ``#requirement/#structure/#free`` 且 ``prelim=None``。
+        # ``graph_rule_id`` 是"这张图的边用哪个键"的显式声明（legacy 规则对象没有该属性，
+        # 回落 ``rule_code`` ⇒ 旧链路逐字节不变）。
+        rid = str(getattr(rule, "graph_rule_id", None) or "").strip()
+        if not rid:
+            rid = str(getattr(rule, "rule_code", "") or "").strip()
         if not rid:
             continue
         structure = rule.structure if isinstance(rule.structure, dict) else {}

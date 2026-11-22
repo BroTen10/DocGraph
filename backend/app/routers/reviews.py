@@ -21,6 +21,7 @@ from ..schemas.review import (
     ReviewTaskSummary,
 )
 from ..services import review_service
+from ..services import review_version_pin
 
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
 
@@ -31,7 +32,12 @@ def start_review(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("review.execute")),
 ) -> ReviewTaskSummary:
-    """启动审查任务。"""
+    """启动审查任务。
+
+    Task E3.3：任务在**启动那一瞬**固定规则版本与图谱（``rule_set_version_id`` /
+    ``graph_projection_id`` / ``pipeline_snapshot``），运行中发布不再影响在跑任务。
+    可传 ``rule_set_version_id`` 显式固定到某个具体版本。
+    """
     assert ctx.tenant is not None
     try:
         task = review_service.start_review(
@@ -40,10 +46,44 @@ def start_review(
             ctx.user.id,
             payload.contract_id,
             payload.snapshot_id,
+            rule_set_version_id=payload.rule_set_version_id,
         )
         return ReviewTaskSummary.model_validate(task)
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except review_version_pin.ReviewVersionError as e:
+        # 体例对齐 E2.7：版本事实不可用是"冲突/前置条件不满足"，不是客户端语法错误
+        raise HTTPException(
+            status_code=409,
+            detail={"code": e.code, "message": str(e), "details": e.details},
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{task_id}/replay", response_model=ReviewTaskSummary)
+def replay_review(
+    task_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("review.execute")),
+) -> ReviewTaskSummary:
+    """历史重放：固定源任务的规则版本 / 图谱读径，重跑一次审查（Task E3.3 / Q5）。
+
+    - 权限 ``review.execute``；跨租户 / 未知任务 404；
+    - 源任务的**版本事实缺失** 409（无法重建同一版本语义 ⇒ 明确失败，绝不换当前规则）；
+    - 源任务版本在但图缺 ⇒ 后台重建一次；失败 ⇒ 任务 ``failed`` + ``version_graph_unavailable``。
+    """
+    assert ctx.tenant is not None
+    try:
+        task = review_service.replay_review(db, ctx.tenant.id, ctx.user.id, task_id)
+        return ReviewTaskSummary.model_validate(task)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except review_version_pin.ReviewVersionError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": e.code, "message": str(e), "details": e.details},
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

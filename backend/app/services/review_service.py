@@ -63,9 +63,9 @@ from .ocr_service import (
     resolve_ocr_profile,
 )
 from .doc_normalizer import normalize_document_fields, normalize_party_name
-from .settings_service import get_setting
+from .settings_service import get_setting, get_pipeline_flags
 from .suggestion_service import build_suggestion_llm
-from . import correction_ledger, result_meta
+from . import correction_ledger, result_meta, review_version_pin
 from .refactor_metrics import capture_task_context
 from ..tenant_scope import tenant_get
 
@@ -198,11 +198,20 @@ def start_review(
     snapshot_id: Optional[uuid.UUID] = None,
     *,
     correlation_id: str | None = None,
+    rule_set_version_id: Optional[uuid.UUID] = None,
+    pin_source: str | None = None,
+    snapshot_extra: Optional[dict] = None,
+    force_legacy: bool = False,
 ) -> ReviewTask:
     """启动审查任务（异步后台线程执行，立即返回任务）。
 
     完整流程：OCR → 字段提取 → 4 类检查 → 生成建议 → 持久化结果。
     correlation_id 未给出时读当前请求上下文；线程内显式重新绑定（裸线程不继承）。
+
+    Task E3.3（Q3）：在**同一请求事务内、建任务行之前**解析一次"active published 版本"
+    并固定（``rule_set_version_id`` / ``graph_projection_id`` / ``pipeline_snapshot``），
+    与任务行**同一次 commit**（原子可见）。只读解析 + 一条 INSERT，不引入新事务、不加锁
+    ——版本行不可变 + ``uq_rule_set_versions_published`` 保证解析与提交之间发布不会使 pin 失效。
     """
     contract = tenant_get(db, Contract, contract_id, tenant_id)
     if contract is None:
@@ -220,10 +229,33 @@ def start_review(
         or current_correlation_id()
         or new_correlation_id()
     )
-    # E0.3：线程启动前用请求会话取一次开关快照与流水线版本，与任务行同一次 commit
-    # 落库；线程内不再读设置，保证运行中不漂移（失败回退 {} + legacy-v1，不阻断创建）。
-    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "review")
-    # 创建任务
+    # E0.3 + E3.3：线程启动前用请求会话取**一次**开关快照与流水线版本。E3.3 起同一次
+    # 读取既作为任务启动上下文、也作为版本固定（pin）的开关来源（R-o3：修掉未传 rule_set_id
+    # 导致"规则集白名单永不命中"的既有缺陷），并与任务行同一次 commit 落库。
+    flags = get_pipeline_flags(db, tenant_id, rule_set_id=contract.rule_set_id)
+    flags_snapshot, pipeline_version = capture_task_context(
+        db, tenant_id, "review", rule_set_id=contract.rule_set_id, snapshot=flags
+    )
+    # 版本固定（只读解析；失败按严格档语义抛 ReviewVersionError ⇒ 路由 409）
+    pin = review_version_pin.resolve_review_pin(
+        db,
+        tenant_id,
+        contract.rule_set_id,
+        flags=flags,
+        pipeline_version=pipeline_version,
+        explicit_version_id=rule_set_version_id,
+        # 显式指定版本 ⇒ pin 来源是 explicit（不是"解析到的 active"），重放另给 replay
+        pin_source=pin_source
+        or (
+            review_version_pin.PIN_SOURCE_EXPLICIT
+            if rule_set_version_id is not None
+            else review_version_pin.PIN_SOURCE_ACTIVE
+        ),
+        snapshot_id=snapshot_id,
+        snapshot_extra=snapshot_extra,
+        force_legacy=force_legacy,
+    )
+    # 创建任务（pin 与任务行同一次 commit）
     task = ReviewTask(
         tenant_id=tenant_id,
         contract_id=contract_id,
@@ -236,13 +268,18 @@ def start_review(
         correlation_id=effective_correlation,
         pipeline_version=pipeline_version,
         feature_flags_snapshot=flags_snapshot,
+        rule_set_version_id=pin.version_id,
+        graph_projection_id=pin.projection_id,
+        pipeline_snapshot=pin.snapshot,
+        legacy_version_mode=pin.legacy_version_mode,
     )
     db.add(task)
     db.commit()
     db.refresh(task)
     task_id = task.id
 
-    # 后台线程：使用独立的 DB Session 执行管线（避免请求结束后 session 被关闭）
+    # 后台线程：使用独立的 DB Session 执行管线（避免请求结束后 session 被关闭）。
+    # pin 已经落库 ⇒ 线程只从任务行读（"运行中发布不影响任务"的机械保证）。
     from ..database import SessionLocal as SessionFactory
 
     def _run_in_thread():
@@ -261,6 +298,98 @@ def start_review(
     return task
 
 
+def replay_review(
+    db: Session,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    task_id: uuid.UUID,
+) -> ReviewTask:
+    """历史重放：用一个**新任务**复现源任务的规则 / 图谱读径（Q5 裁决）。
+
+    复制源任务的 **pin**（``rule_set_version_id`` / ``graph_projection_id`` 的语义），
+    **不复制**结果与状态（重放产生新结果行）；``pin_source="replay"``、
+    ``summary["replay_of"]`` 留痕。
+
+    "找不到"的优先级（Q5）：
+
+    - **版本事实缺失 ⇒ 明确失败**（``ReviewVersionError`` ⇒ 409）：无法从原文重建同一个
+      版本语义，绝不静默换用当前规则；
+    - **版本在但图缺 ⇒ 先重建一次**（复用 E3.2 的 ``reconcile_version_graph``，不新增写点），
+      失败 ⇒ 任务 ``failed`` + ``version_graph_unavailable`` + **零结果行、零 live 回退**；
+    - **legacy 源任务 ⇒ 保持 snapshot_id + live 规则**（忠实复现源任务的读法），
+      此时不做任何版本固定。
+
+    prompt / model 漂移只**如实标注**（``replay_drift``），不假装确定。
+
+    Raises:
+        LookupError: 源任务不存在 / 不属于本租户（路由 404）。
+        ReviewVersionError: 源任务的版本事实已不存在（路由 409）。
+    """
+
+    source = tenant_get(db, ReviewTask, task_id, tenant_id)
+    if source is None:
+        raise LookupError(f"审查任务不存在: {task_id}")
+    contract = tenant_get(db, Contract, source.contract_id, tenant_id)
+    if contract is None:  # pragma: no cover - 任务随合同级联删除，正常读不到
+        raise LookupError(f"合同不存在: {source.contract_id}")
+
+    source_snapshot = source.pipeline_snapshot if isinstance(source.pipeline_snapshot, dict) else {}
+    drift = review_version_pin.replay_drift(db, tenant_id, source_snapshot)
+    extra = {
+        "replay_of": str(source.id),
+        "replay_drift": drift,
+        "replay_source": {
+            "legacy_version_mode": bool(source.legacy_version_mode),
+            "legacy_reason": source_snapshot.get("legacy_reason"),
+            "pin_source": source_snapshot.get("pin_source"),
+            "snapshot_id": str(source.snapshot_id) if source.snapshot_id else None,
+        },
+    }
+
+    version_id = source.rule_set_version_id
+    if version_id is not None:
+        # 版本事实必须仍在：不在就明确失败（无法重建同一版本语义）
+        facts = review_version_pin.load_version_facts(
+            db, tenant_id=tenant_id, version_id=version_id
+        )
+        if facts is None:
+            # Q5 / Lead 裁决：**pin 无法复现就显式失败**，绝不静默改用当前 live 规则。
+            # 机读码统一为 ``replay_pin_unavailable``（路由 409），原始原因码进 details。
+            raise review_version_pin.ReviewVersionError(
+                f"源任务的规则版本事实已不存在，无法重放: {version_id}",
+                code=review_version_pin.REASON_REPLAY_PIN_UNAVAILABLE,
+                details={
+                    "reason_code": review_version_pin.REASON_VERSION_FACTS_MISSING,
+                    "version_id": str(version_id),
+                    "source_task_id": str(source.id),
+                },
+            )
+        return start_review(
+            db,
+            tenant_id,
+            user_id,
+            source.contract_id,
+            snapshot_id=None if not source.legacy_version_mode else source.snapshot_id,
+            rule_set_version_id=version_id,
+            pin_source=review_version_pin.PIN_SOURCE_REPLAY,
+            snapshot_extra=extra,
+            # 源任务是 legacy（含 shadow）执行读径 ⇒ 重放也走 legacy，忠实复现
+            force_legacy=bool(source.legacy_version_mode),
+        )
+
+    # legacy 源任务：保持 snapshot_id + live 规则
+    return start_review(
+        db,
+        tenant_id,
+        user_id,
+        source.contract_id,
+        snapshot_id=source.snapshot_id,
+        pin_source=review_version_pin.PIN_SOURCE_REPLAY,
+        snapshot_extra=extra,
+        force_legacy=True,
+    )
+
+
 def _run_review_thread(
     session_factory,
     tenant_id: uuid.UUID,
@@ -268,7 +397,11 @@ def _run_review_thread(
     contract_id: uuid.UUID,
     snapshot_id: Optional[uuid.UUID],
 ) -> None:
-    """后台线程体：执行审查管线并留档终态指标（相关 ID 已在线程入口绑定）。"""
+    """后台线程体：执行审查管线并留档终态指标（相关 ID 已在线程入口绑定）。
+
+    Task E3.3：pin 从**任务行**读（``pipeline_snapshot`` / 三列），线程内不重新解析版本、
+    不重新读开关（"运行中发布不影响任务"的机械保证）。
+    """
     thread_db = session_factory()
     try:
         bind_tenant(thread_db, tenant_id)
@@ -294,7 +427,19 @@ def _run_review_thread(
             thread_task = tenant_get(thread_db, ReviewTask, task_id, tenant_id)
             if thread_task is not None:
                 thread_task.status = "failed"
-                thread_task.error = str(e)
+                if isinstance(e, review_version_pin.ReviewVersionError):
+                    # E3.3：版本事实缺失 / 版本图不可用 ⇒ 显式失败（零结果行、零 live 回退），
+                    # 原因码既进 error 也进 summary（机读），不让运维去猜为什么没结果。
+                    thread_task.error = f"[{e.code}] {e}"
+                    summary = dict(thread_task.summary or {})
+                    summary["version"] = {
+                        **(summary.get("version") or {}),
+                        "failure_reason": e.code,
+                        "failure_details": e.details,
+                    }
+                    thread_task.summary = summary
+                else:
+                    thread_task.error = str(e)
                 thread_task.end_time = datetime.now()
                 thread_db.commit()
                 _emit_review_summary(thread_db, thread_task)
@@ -324,7 +469,15 @@ def _run_review_pipeline(
     docs: list[Document],
     snapshot_id: Optional[uuid.UUID] = None,
 ) -> None:
-    """执行审查管线。"""
+    """执行审查管线。
+
+    Task E3.3：本函数**只从任务行上的 pin 快照读事实**（版本 / 图 / 开关），
+    运行期一次 ``resolve_active_graph`` 都不调（pinned 档）；legacy 档行为与引入前一致。
+    """
+    # pin 来自任务行（不是重新解析）：运行中发布不可能改变在跑任务的口径
+    pin = review_version_pin.pin_from_snapshot(task.pipeline_snapshot)
+    pinned = bool(not pin.legacy_version_mode and pin.version is not None)
+
     total = len(docs)
     results: list[ReviewResult] = []
 
@@ -383,16 +536,29 @@ def _run_review_pipeline(
     task.progress = 60
     db.commit()
 
+    # pinned 档：图来自快照里的 graph_id（缺失/跨版本回退 ⇒ 重建一次 / 显式失败）
+    pinned_graph_id: Optional[str] = None
+    graph_after_rebuild: Optional[review_version_pin.GraphPin] = None
+    rebuilt = False
+    rebuild_reason: Optional[str] = None
+    if pinned:
+        pinned_graph_id, rebuilt, rebuild_reason, graph_after_rebuild = _ensure_pinned_graph(
+            db, tenant_id, pin
+        )
+
     results_from_graph: list[ReviewResult] = []
     graph_used = False
     try:
         from .graph_review_service import run_graph_review_with_contract
+
         results_from_graph = run_graph_review_with_contract(
             db,
             tenant_id,
             contract,
             docs,
-            snapshot_id=snapshot_id,
+            # pinned 档**只**用 pin 的 graph_id：既不传 legacy snapshot，也不做任何解析
+            snapshot_id=(None if pinned else snapshot_id),
+            graph_id=pinned_graph_id,
         )
         if results_from_graph:
             graph_used = True
@@ -406,13 +572,41 @@ def _run_review_pipeline(
         # 图谱查询异常，fallback
         logger.warning("审查任务 %s: 图谱驱动审查失败（%s），fallback 到旧逻辑", task.id, e, exc_info=True)
 
+    checks_source: str
     if graph_used:
         results.extend(results_from_graph)
+        checks_source = "graph"
+    elif pinned:
+        # R-check 的**替代方案**（E3.3 审查修复，理由见报告）：
+        #
+        # pinned 档的确定性层就是**版本图**。旧 4 类检查按 ``(doc_type, check_category)``
+        # 取规则，而版本视图的 ``check_category`` 依 ``rule_projection`` 的设计**恒为 None**
+        # （E3.1/E2.7 裁决：类别不是事实源）⇒ 旧检查拿不到任何"版本规则"绑定，只能退化成
+        # 无规则（``rule=None``）的硬编码业务分支：`_check_completeness` 直接 0 条，
+        # 印章/准确性/时间逻辑产出**不带规则**的结论。那就是"静默少审"——pinned 任务会
+        # 显示 completed 而确定性检查实际上没有按版本规则跑。
+        #
+        # 因此这里**显式失败**（零结果行、零 live 回退），而不是留一个空跑分支：
+        # 版本图读不出结果时，宁可让运维看到明确的失败原因，也不给一份"看起来审过了"的报告。
+        raise review_version_pin.ReviewVersionError(
+            "固定版本的图谱未能产出任何确定性结论（旧 4 类检查无法以版本规则绑定运行）",
+            code=review_version_pin.REASON_CHECKS_UNAVAILABLE,
+            details={
+                "version_id": str(pin.version_id) if pin.version_id else None,
+                "graph_id": pinned_graph_id,
+                "compat_edge_count": int(
+                    graph_after_rebuild.compat_edge_count
+                    if graph_after_rebuild is not None
+                    else (pin.graph.compat_edge_count if pin.graph is not None else 0)
+                ),
+            },
+        )
     else:
-        # 旧逻辑：加载该合同所属规则集下的启用规则（按 doc_type + check_category 索引）
+        # legacy 档：live enabled 规则 + 旧 4 类检查（今天的行为，逐字节不变）
         rules_by_key: dict[tuple[str, str], list[Rule]] = {}
         for rule in _load_enabled_rules(db, contract.rule_set_id):
             rules_by_key.setdefault((rule.doc_type, rule.check_category), []).append(rule)
+        checks_source = "legacy_checks_with_live_rules"
 
         # 检查1：齐套性
         results.extend(_check_completeness(db, docs, rules_by_key, contract))
@@ -434,11 +628,17 @@ def _run_review_pipeline(
     # 一条判定路径：意图编译 → 大模型带引用判定 → Python 验证门 → 绑定沉淀。
     # 判定失败/验证不通过 → 显性标「需人工确认」；任何异常都不影响确定性结果（护栏）。
     judge_metrics: dict = {}
+    intents_total: Optional[int] = None
+    intents_with_prelim: Optional[int] = None
+    prompt_drift: dict = {}
     try:
         from .review_judge import run_unified_judgement
 
-        enabled_rules = _load_enabled_rules(db, contract.rule_set_id)
-        graph_data = _load_graph_data(db, tenant_id, contract, snapshot_id)
+        # pinned 档只送**启用**的版本成员（与 legacy 档 `_load_enabled_rules` 口径一致）
+        enabled_rules = _task_rules(db, tenant_id, contract, pin, pinned)
+        graph_data = _load_graph_data(
+            db, tenant_id, contract, snapshot_id, graph_id=pinned_graph_id
+        )
 
         def _judge_progress(done_batches: int, total_batches: int) -> None:
             """统一判定逐批上报进度：60% → 88%。
@@ -462,6 +662,8 @@ def _run_review_pipeline(
             progress_callback=_judge_progress,
         )
         judge_metrics = report.as_dict()
+        intents_total = int(report.items_total)
+        intents_with_prelim = int(report.items_total) - int(report.items_skipped)
         if report.enabled:
             logger.info(
                 "审查任务 %s: 统一判定 送审 %d/%d 项，验证通过 %d，覆盖确定性结论 %d，"
@@ -470,13 +672,26 @@ def _run_review_pipeline(
                 report.overrides, report.retried, report.escalated, report.created,
                 report.bindings_recorded, report.bindings_promoted,
             )
+    except review_version_pin.ReviewVersionError:
+        # pinned 档的事实读取失败**不允许**被"判定失败不影响确定性结果"这条护栏吞掉：
+        # 那会退化成"任务 completed 但判定从未发生"的静默少审（legacy 档不会走到这里）。
+        raise
     except Exception as e:
         logger.warning("审查任务 %s: 统一判定失败（不影响确定性结果）: %s", task.id, e, exc_info=True)
+
+    # 运行期只**校验**提示词 / 模型是否与启动时一致（漂移只留痕，不改判定行为）
+    if pinned:
+        prompt_drift = review_version_pin.detect_prompt_drift(db, tenant_id, pin.snapshot)
 
     # ============ 阶段3：生成建议 + 持久化 ============
     task.stage = "生成报告中（结果落库）"
     task.progress = 90
     db.commit()
+
+    # 每条结果都带版本 provenance（E8.3 的"规则与图谱版本一致率"要能逐条核对）。
+    # 图 id 用**实际服务**的那张（重建后可能不同于启动快照里的 graph_id）。
+    effective_graph_id = pinned_graph_id or pin.graph_id
+    _apply_version_provenance(results, pin, graph_id=effective_graph_id)
 
     total_results = len(results)
     # 失败项要逐条调用 LLM 生成整改建议，这一段同样可能跑很久；按约 20 次提交流水
@@ -509,12 +724,278 @@ def _run_review_pipeline(
     }
     if judge_metrics:
         summary["judge"] = judge_metrics
+    summary["version"] = _version_summary(
+        pin, pinned=pinned, graph_id=effective_graph_id
+    )
     task.summary = summary
     task.status = "completed"
     task.progress = 100
     task.stage = "完成"
     task.end_time = datetime.now()
+    # 运行期事实只**追加**在 pipeline_snapshot.runtime（启动时冻结的键不被重写）
+    _append_runtime_block(
+        task,
+        pin,
+        graph_after_rebuild=graph_after_rebuild,
+        rebuilt=rebuilt,
+        rebuild_reason=rebuild_reason,
+        checks_source=checks_source,
+        intents_total=intents_total,
+        intents_with_prelim=intents_with_prelim,
+        results_total=len(results),
+        prompt_drift=prompt_drift,
+    )
     db.commit()
+
+
+def _ensure_pinned_graph(
+    db: Session,
+    tenant_id: uuid.UUID,
+    pin: review_version_pin.ReviewPin,
+) -> tuple[str, bool, Optional[str], Optional[review_version_pin.GraphPin]]:
+    """pinned 档取图：**只接受同版本自己的成功投影**，缺失/跨版本回退时重建**一次**。
+
+    R-critical：``resolve_version_graph`` 会回退"同规则集最近一次成功投影"（可能是别的
+    版本）。那正是 E3.3 要消灭的"旧图 + 新规则"撕裂 ⇒ 这里要求
+    ``served_version_id == rule_set_version_id``，否则视为 ``active_projection_not_ready``，
+    用 E3.2 的既有白名单入口（``reconcile_version_graph``）重建一次。
+
+    R-rebuild：重建放在 **worker**（pin 已在请求内落库），不引入新写点、不新增事务语义。
+
+    Raises:
+        ReviewVersionError: 版本事实缺失 / 重建后仍不可用（**显式失败，零 live 回退**）。
+    """
+
+    graph = pin.graph
+    if graph is not None and graph.usable and graph.graph_id:
+        return str(graph.graph_id), False, None, None
+
+    version = pin.version
+    # 失败码按 pin 来源分派：replay 的失败对调用方是"这次重放复现不了"（409 语义），
+    # 不是泛化的"版本图不可用"。
+    unavailable_code = (
+        review_version_pin.REASON_REPLAY_PIN_UNAVAILABLE
+        if pin.pin_source == review_version_pin.PIN_SOURCE_REPLAY
+        else review_version_pin.REASON_GRAPH_REBUILD_FAILED
+    )
+    if version is None:
+        raise review_version_pin.ReviewVersionError(
+            "pinned 任务缺少版本事实，无法确定图谱",
+            code=(
+                unavailable_code
+                if pin.pin_source == review_version_pin.PIN_SOURCE_REPLAY
+                else review_version_pin.REASON_VERSION_FACTS_MISSING
+            ),
+            details={"task_pin_source": pin.pin_source},
+        )
+    reason = (graph.reason_code if graph is not None else None) or (
+        review_version_pin.REASON_GRAPH_NOT_READY
+    )
+    logger.warning(
+        "审查任务 pinned 图不可用（reason=%s），按 E3.2 路径重建一次: version=%s",
+        reason,
+        version.version_id,
+    )
+    try:
+        from . import versioned_graph_service as vgs
+
+        report = vgs.reconcile_version_graph(
+            db,
+            tenant_id=tenant_id,
+            version_id=version.version_id,
+            dry_run=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - 重建失败 ⇒ 显式失败（绝不回退 live）
+        raise review_version_pin.ReviewVersionError(
+            f"版本图重建失败: {exc}",
+            code=unavailable_code,
+            details={"version_id": str(version.version_id), "reason_code": reason},
+        ) from exc
+
+    refreshed = review_version_pin.resolve_graph_pin(
+        db,
+        tenant_id=tenant_id,
+        version_id=version.version_id,
+        rule_set_id=version.rule_set_id,
+    )
+    if refreshed.usable and refreshed.graph_id:
+        return str(refreshed.graph_id), True, reason, refreshed
+
+    # 台账行没被 heal 的情形：图内容**本来就与应有投影逐字节一致**时，
+    # ``reconcile_version_graph`` 早返回（dry_run=False 也只报告，因为无项可修），
+    # 不会把 ``failed`` 台账改回 ``projected``。此时"重建一次"已经完成且结论是
+    # "图正确"——服务它是可证的（digest / counts / plan_set_hash 全部相等），
+    # 但有一个**硬条件**：``compat_edge_count > 0``。没有兼容边的版本图会让旧消费者
+    # **静默少审**（R2），那种情况宁可显式失败。
+    expected_compat = int(report.get("expected_compat_edge_count") or 0)
+    if (
+        bool(report.get("graph_consistent"))
+        and expected_compat > 0
+        and report.get("graph_id")
+    ):
+        accepted = review_version_pin.GraphPin(
+            graph_id=str(report["graph_id"]),
+            asked_version_id=str(version.version_id),
+            served_version_id=str(version.version_id),
+            projection_id=(
+                refreshed.projection_id
+                or (graph.projection_id if graph is not None else None)
+            ),
+            projector_version=refreshed.projector_version
+            or (graph.projector_version if graph is not None else ""),
+            status="projected_verified",
+            fallback=False,
+            reason_code=None,
+            read_mode="version",
+            node_count=int(report.get("expected_node_count") or 0),
+            edge_count=int(report.get("expected_edge_count") or 0),
+            plan_count=int(report.get("expected_plan_count") or 0),
+            compat_edge_count=expected_compat,
+            needs_rebuild=False,
+        )
+        return str(report["graph_id"]), True, reason, accepted
+
+    raise review_version_pin.ReviewVersionError(
+        "版本图在重建后仍不可用（零 live 回退）",
+        code=unavailable_code,
+        details={
+            "version_id": str(version.version_id),
+            "reason_code": refreshed.reason_code or reason,
+            "status": refreshed.status,
+            "compat_edge_count": int(refreshed.compat_edge_count),
+            "rebuild": {
+                k: report.get(k)
+                for k in (
+                    "graph_consistent",
+                    "ledger_projected",
+                    "reason_code",
+                    "expected_compat_edge_count",
+                )
+            },
+        },
+    )
+
+
+def _task_rules(
+    db: Session,
+    tenant_id: uuid.UUID,
+    contract: Contract,
+    pin: review_version_pin.ReviewPin,
+    pinned: bool,
+) -> list[Rule]:
+    """本次任务的规则来源（pinned = 版本 AST；legacy = live enabled 规则）。"""
+
+    if pinned and pin.version is not None:
+        try:
+            loaded = review_version_pin.load_pinned_rules(
+                db, tenant_id=tenant_id, version=pin.version
+            )
+        except review_version_pin.ReviewVersionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 版本事实读不出来 ⇒ 明确失败，不用 live 兜
+            raise review_version_pin.ReviewVersionError(
+                f"读取固定版本的规则事实失败: {exc}",
+                code=review_version_pin.REASON_VERSION_FACTS_MISSING,
+                details={"version_id": str(pin.version.version_id)},
+            ) from exc
+        logger.info(
+            "审查任务规则来源＝固定版本 %s：启用 %d / 成员 %d（身份映射缺失 %d 条）",
+            pin.version.version_id,
+            len(loaded.enabled_rules),
+            len(loaded.rules),
+            loaded.missing_rule_rows,
+        )
+        # 与 legacy 档 `_load_enabled_rules` 口径一致：只送**启用**的版本成员
+        # （``RuleSetVersionItem.enabled`` 的语义对齐 live ``Rule.enabled``）
+        return list(loaded.enabled_rules)
+    # legacy 档：今天的行为（live enabled 规则），逐字节一致
+    return _load_enabled_rules(db, contract.rule_set_id)
+
+
+def _version_summary(
+    pin: review_version_pin.ReviewPin,
+    *,
+    pinned: bool,
+    graph_id: Optional[str] = None,
+) -> dict:
+    """写进 ``task.summary.version`` 的版本摘要（人读；机读事实在 pipeline_snapshot）。
+
+    ``graph_id`` 必须是**实际服务**的那张图（重建后可能不同于启动冻结值）——否则
+    摘要与每条结果的 ``detail.version.graph_id`` 会互相打脸（E3.3 审查修复）。
+    """
+
+    effective_graph_id = graph_id if graph_id is not None else pin.graph_id
+    return {
+        "legacy_version_mode": bool(pin.legacy_version_mode),
+        "legacy_reason": pin.legacy_reason,
+        "pin_source": pin.pin_source,
+        "mode": pin.mode,
+        "execution": pin.execution,
+        "rule_set_version_id": str(pin.version_id) if pin.version_id else None,
+        "graph_id": effective_graph_id if pinned else None,
+        "projection_id": str(pin.projection_id) if pin.projection_id else None,
+    }
+
+
+def _apply_version_provenance(
+    results: list[ReviewResult],
+    pin: review_version_pin.ReviewPin,
+    *,
+    graph_id: Optional[str] = None,
+) -> None:
+    """给每条结果写 ``detail.version``（E8.3 的版本一致率要能逐条核对）。"""
+
+    payload = {
+        "rule_set_version_id": str(pin.version_id) if pin.version_id else None,
+        "served_version_id": (
+            str(pin.version_id)
+            if pin.version_id is not None
+            else (pin.graph.served_version_id if pin.graph is not None else None)
+        ),
+        "graph_id": graph_id if graph_id is not None else pin.graph_id,
+        "projector_version": (
+            pin.graph.projector_version if pin.graph is not None else None
+        ),
+        "legacy_version_mode": bool(pin.legacy_version_mode),
+    }
+    for r in results:
+        detail = dict(r.detail or {})
+        detail[review_version_pin.RESULT_VERSION_KEY] = payload
+        r.detail = detail
+
+
+def _append_runtime_block(
+    task: ReviewTask,
+    pin: review_version_pin.ReviewPin,
+    *,
+    graph_after_rebuild: Optional[review_version_pin.GraphPin],
+    rebuilt: bool,
+    rebuild_reason: Optional[str],
+    checks_source: str,
+    intents_total: Optional[int],
+    intents_with_prelim: Optional[int],
+    results_total: int,
+    prompt_drift: dict,
+) -> None:
+    """把运行期事实**追加**到 ``pipeline_snapshot.runtime``（启动时冻结的键不被重写）。
+
+    为什么不是就地改启动快照：``pipeline_snapshot.version`` / ``.graph`` / ``.flags`` 是
+    "任务启动那一瞬"的事实，worker 重写它们就等于把 E3.3 要消灭的漂移重新引回快照。
+    """
+
+    snapshot = dict(task.pipeline_snapshot or {})
+    graph = graph_after_rebuild if graph_after_rebuild is not None else pin.graph
+    snapshot["runtime"] = review_version_pin.runtime_block(
+        graph=graph,
+        rebuilt=rebuilt,
+        rebuild_reason=rebuild_reason,
+        checks_source=checks_source,
+        intents_total=intents_total,
+        intents_with_prelim=intents_with_prelim,
+        results_total=results_total,
+        prompt_drift=prompt_drift,
+    )
+    task.pipeline_snapshot = snapshot
 
 
 def _load_graph_data(
@@ -522,28 +1003,36 @@ def _load_graph_data(
     tenant_id: uuid.UUID,
     contract: Contract,
     snapshot_id: Optional[uuid.UUID],
+    *,
+    graph_id: Optional[str] = None,
 ) -> Optional[dict]:
     """读取本次审查所用图谱的节点与边，供意图编译使用（失败返回 None，不阻塞审查）。
 
     E3.2：与 ``run_graph_review`` 走**同一条**读侧解析（开关四态 + 回退），
     否则"审查用版本图、意图编译读 legacy 图"会出现两张图混用的静默撕裂。
+
+    E3.3（Q4）：pinned 档传入 ``graph_id``（来自任务快照），**运行期零次**
+    ``resolve_active_graph``——意图编译与确定性判定必然读同一张图。
     """
     try:
         from ..neo4j_client import get_neo4j_client
         from . import versioned_graph_service
 
-        graph_id: Optional[str] = None
+        if graph_id:
+            return get_neo4j_client().get_graph_data(graph_id, tenant_id)
+
+        resolved: Optional[str] = None
         if snapshot_id is not None:
             snapshot = tenant_get(db, RuleSnapshot, snapshot_id, tenant_id)
-            graph_id = snapshot.graph_id if snapshot is not None else None
+            resolved = snapshot.graph_id if snapshot is not None else None
         else:
             resolution = versioned_graph_service.resolve_active_graph(
                 db, tenant_id, contract.rule_set_id
             )
-            graph_id = resolution.graph_id
-        if not graph_id:
+            resolved = resolution.graph_id
+        if not resolved:
             return None
-        return get_neo4j_client().get_graph_data(graph_id, tenant_id)
+        return get_neo4j_client().get_graph_data(resolved, tenant_id)
     except Exception as e:
         logger.info("图谱数据读取失败（意图编译将退化到规则结构/条款）: %s", e)
         return None

@@ -31,6 +31,7 @@ from app.migrations.rule_lifecycle_v2 import (
     rule_lifecycle_maintenance,
     rule_lifecycle_trigger_installed,
 )
+from app.migrations.review_version_pin_v1 import install_review_version_pin_foreign_keys
 from app.models import (
     RuleCompilationStage,
     RuleRevision,
@@ -72,6 +73,19 @@ _PLAN_TABLE = "rule_execution_plans"
 #: 生命周期表里（表由 create_all 建、无触发器），但 drop 时必须一起带上，否则
 #: ``DROP TABLE rule_set_versions`` 会被它的外键挡住。
 _PROJECTION_TABLE = "rule_graph_projections"
+#: E3.3：``review_tasks`` 以 NO ACTION DEFERRED 复合外键引用 ``rule_set_versions``
+#: （任务固定的版本不允许被删除）与 ``rule_graph_projections``（固定的投影台账行）。
+#: ``review_tasks`` 本身不在 12 张生命周期表里、也不参与 S1/S2 结构快照，但它的两个
+#: 外键会挡住 ``DROP TABLE``；因此本用例在 drop 前**显式卸下**这两个约束，重建后用
+#: 生产迁移入口 ``install_review_version_pin_foreign_keys`` 原样装回。整个过程仍在
+#: **同一个可回滚事务**里 ⇒ 回滚后结构与数据原样恢复。
+_PIN_FK_NAMES = (
+    "fk_review_tasks_rule_set_version_tenant",
+    "fk_review_tasks_graph_projection_tenant",
+)
+_DROP_PIN_FKS_SQL = "ALTER TABLE review_tasks " + ", ".join(
+    f"DROP CONSTRAINT IF EXISTS {name}" for name in _PIN_FK_NAMES
+)
 _TRIGGER_TABLES = (*RULE_LIFECYCLE_TABLES, _PLAN_TABLE)
 _DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(
     (_PLAN_TABLE, _PROJECTION_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
@@ -250,6 +264,7 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
         trans = conn.begin()
         try:
             # --- S2：逆依赖序 drop 这 11 张表后"只跑迁移" ---
+            conn.execute(text(_DROP_PIN_FKS_SQL))
             conn.execute(text(_DROP_TABLES_SQL))
             ensure_rule_lifecycle_tables(conn)
             # 计划表不属那 12 张表（表由 create_all 建），这里补建后才能装它的触发器；
@@ -262,10 +277,12 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
                 ],
             )
             install_rule_lifecycle_triggers(conn)
+            install_review_version_pin_foreign_keys(conn)
             snapshot_s2 = _structure_snapshot(conn)
             triggers_s2 = _trigger_names(conn)
 
             # --- S1：再 drop，纯 create_all（不装触发器） ---
+            conn.execute(text(_DROP_PIN_FKS_SQL))
             conn.execute(text(_DROP_TABLES_SQL))
             Base.metadata.create_all(
                 bind=conn,
@@ -275,6 +292,7 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
                     Base.metadata.tables[_PROJECTION_TABLE],
                 ],
             )
+            install_review_version_pin_foreign_keys(conn)
             snapshot_s1 = _structure_snapshot(conn)
             triggers_s1 = _trigger_names(conn)
 
