@@ -1781,11 +1781,59 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现要求**：
 
-- [ ] 重读产生新的 OcrRun/FactCandidate，不覆盖旧证据。
-- [ ] 每次升级记录触发原因和成本。
-- [ ] 对长文分页，不截断到前 4000 字后静默结束。
-- [ ] `USD 1,234.50` 拆成 amount/currency，同时保留 raw。
-- [ ] `not_found` 与 `absent` 必须区分；没有 JSON key 不能等价于票面不存在。
+- [x] 重读产生新的 OcrRun/FactCandidate，不覆盖旧证据。
+- [x] 每次升级记录触发原因和成本。
+- [x] 对长文分页，不截断到前 4000 字后静默结束。
+- [x] `USD 1,234.50` 拆成 amount/currency，同时保留 raw。
+- [x] `not_found` 与 `absent` 必须区分；没有 JSON key 不能等价于票面不存在。
+
+> **完成记录（2026-11-22）**：commit `51046bc`（七层检索与重读）、`2752dd0`（接线与守卫扩面）。
+> 新增 `services/evidence_retriever.py`、`services/targeted_vision_reader.py`、
+> `tests/test_evidence_retriever.py`（42）、`tests/test_targeted_vision_reader.py`（12）；
+> 改 `prompt_templates.py`（+4 键）、`evidence_ingest_service.py`（**仅** `persist_spans(ordinal_offset=0)` 一个加性参数）、
+> `review_service.py`（1 hook）、`tests/test_page_evidence_ingest.py`（守卫**纯扩面**）。前端零改动。
+> **零 schema 迁移、零新表、零新 mode 键**；五个冻结断言（`MODE_KEYS=10`/`EVIDENCE_TABLES=10`/`TRIGGER_SPECS=5`/
+> `ALL_TRIGGER_SPECS=6`/`COMPILER_PROMPT_KEYS=12`）**全部未改**。
+> 全量 `pytest tests -q` → **1852 passed / 15 skipped**（E5.2 前 1798/15）。
+> 独立 Reviewer **首轮判「不通过」**（**6 项阻塞全部真实**），修复后通过。
+>
+> **现状取证**：E5.1 的 need **零生产消费方**（`review_service:630` 丢弃返回值）；门的 `reread_pages()` **全库零调用**；
+> 七层里只有 ①⑥ 各半个、②③④⑤⑦ 全为零。**E5.2 是第一条读 `ExtractionPlan` 的生产代码**。
+>
+> **关键设计**：
+> 1. **停止条件是"产出可接受证据才停"**（不是"命中就停"）：`accepted ⇔ present ∧ 值非空 ∧ 无低置信标记 ∧
+>    门对该槽无 `blocking_codes()` ∧ 非 legacy 投影 ∧ 质量基线 run 有 `stats.quality``；命中但低置信/冲突 ⇒ **继续升级**。
+>    `risk_level=high` **只放大预算、不改判据**。
+> 2. **成本记账领域中立、不货币化**（17 闭键 + `est_tokens=ceil(chars/4)`）；图片用计数作代理；
+>    **绝不引入单价/供应商价格表**（红线 1，有守卫断言）。权威账本在 `ocr_runs.stats["retrieval"]`（不建表）。
+>    **逐次升级**记 `escalation_log[{from,to,reason_code,cost}]`（**不去重**）。
+> 3. **`absent ⇔ 六布尔全真 ∧ searched_rows>0 ∧ query_source=="llm" ∧ terms 非空 ∧ 无 legacy 字段命中**；
+>    **`absent` 只算不写**（E5.2 **零 `CanonicalFact`**）。**"没有 JSON key 不能等价于票面不存在"**落成代码。
+> 4. **重读的四重"追加不覆盖"保证**：新 run／不可变守卫 + DB 触发器禁 UPDATE／
+>    **span 用 `ordinal_offset` 偏移**（否则同 ordinal 会被**修订级指纹吞掉**）／**绝不调用 `project_document`、绝不写旧列**。
+> 5. **金额/币种单一来源** = 门模块的 `extract_key_tokens`（**不写第二套正则**），与门比较键**同源等价**（用例钉死）；
+>    `raw_text` **逐字**。
+>
+> **审查打回的 6 项阻塞（全部真实，其中 4 项违反我的裁决）**：
+> ① **⑤ PDF 区域裁剪在生产路径上永远返回 None** —— 传 `vision.Box` 而 `box_of()` **只收 list/tuple**
+>    ⇒ **整条裁剪能力死掉**（单元用例只传 list、集成只走页图 PIL 路径 ⇒ 无人覆盖）。已兼容 `Box` 并补**真 PDF 集成用例**。
+> ②③④ **`absent` 在三种情形下仍成立，直接违反 Q6**：**legacy 投影**（且 `legacy_skipped` 在字段匹配**之前**自增
+>    ⇒ 计的是全修订行数、**不能用于字段级判据**）／need **无声明字段**／**门报同字段多页冲突**；
+>    且 `ESCALATION_REASONS` 里 `conflict_unresolved`/`illegible_unrecoverable` **全库零生产者**（只有 4 值会被 emit）。
+>    已逐条修，并让**每个码都有真实生产者**。
+> ⑤ **`quality_run` 的修法引入"陈旧质量掩蔽"（违反 R2）**：会跳过**更新的**无 quality/失败基线 run
+>    ⇒ "最新基线 run 没跑门"仍可判 `absent`。已收口到 `base_run()` 且它没 `stats.quality` 即返回 None。
+> ⑥ **接线未注入 client ⇒ ③⑤⑥ 不可达，且把"没接线"记成 `provider_failure`**（伪装成供应商故障）。
+>    已注入并提供**诚实的** `client_unavailable`（确定性层照常工作）。
+> 另修 7 项：`>200` 行截断**不进穷尽判据**（尾部从未进语义层却宣称"票面没有"）／升级且零新证据不写 run／
+> 无逐次 from-to-cost／同事务打平排序不是时间序（父指针可能指错）／两条写路径校验面漂移／词表守卫只扫部分函数／一处无牙断言。
+>
+> **登记给后续 Task**：
+> - **E5.3/E5.4**：`absent` 的**写者只有 E5.4/人工**；E5.4 消费 `outcome.status`/`reason_code` 写
+>   `ExtractionNeed.status`/`attempt_count`，写 canonical **必须复用** `upsert_conflicting_canonical_fact`。
+> - **E4.5**：**低于 `min_confidence=0.35` 的本地行根本不入库** ⇒ 唯一恢复路径是 L5 对该**区域**重读，而 L5 依赖 bbox
+>   ⇒ **无 bbox 时该内容不可恢复**（本轮把后果落成 `geometry_unavailable` 判据与"只有图页才升级"的口径）。
+> - **E5.5**：真模型黄金端到端（本轮只取证"形态可满足"）。
 
 ## Task E5.3：Evidence Bundle V2 与不可变 Citation
 
