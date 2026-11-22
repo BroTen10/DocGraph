@@ -1640,12 +1640,59 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] `ocr_text` 按行生成 legacy span，未知 bbox 为 null。
-- [ ] `extracted_fields` 生成 legacy FactCandidate，source 标 `legacy_projection`。
-- [ ] 不把整体 ocr_confidence 伪造成字段级置信度。
-- [ ] 支持按合同批量回填、断点续跑、幂等。
+- [x] `ocr_text` 按行生成 legacy span，未知 bbox 为 null。
+- [x] `extracted_fields` 生成 legacy FactCandidate，source 标 `legacy_projection`。
+- [x] 不把整体 ocr_confidence 伪造成字段级置信度。
+- [x] 支持按合同批量回填、断点续跑、幂等。
 
 ---
+
+> **完成记录（2026-11-22）**：commit `105dcba`（回填服务 C1–C2）、`bfec9cc`（批量/续跑/CLI C3）。
+> 新增 `services/evidence_backfill.py`、`scripts/backfill_evidence.py`、`tests/test_evidence_backfill.py`（64）；
+> 改 `services/evidence_ingest_service.py`（**两个加性参数**，默认路径逐字不变）。
+> **零 schema 变更**（`models/evidence.py` 与 `migrations/` **一字未动**）、**零新开关**（`MODE_KEYS` 恒 10）；前端零改动。
+> 全量 `pytest tests -q` → **1758 passed / 15 skipped**（E4.4 前 1694/15）。
+> 独立 Reviewer 结论：**通过（未发现阻塞问题）**。
+>
+> **头号裁决：不调用 `project_document`、不写 `CanonicalFact`**（E4.1 登记的"复用"**显式作废**）。
+> 规划者给出三条 clobber 证据，经审查者独立复核：**② 按 span 重建 `ocr_text` 会丢空行、③ 把 `ocr_layout` 写成空
+> ⇒ 存量 0-1 坐标被清空——这两条无条件为真**；① （丢 `__inferred_doc_type__`）**仅在调用方未把该键放进 `run_fields` 时成立**
+> （**本计划原表述过度，此处更正**）。⇒ E4.4 的验收是"**不伪造**"，**绝不能以破坏旧列为代价**。
+> **四条"不破坏旧列"保证**：源码 AST（旧列名只许出现在 `_legacy_payload_of`，**无任何属性赋值**，审查者用**植入突变源码**验证有牙齿）/
+> 打桩 `project_document` raise **仍成功** / `legacy_row_snapshot` 前后七字段**逐字节相等** / **不写标记列**（保持 `{}`）。
+>
+> **"不伪造"的落地**：span 的 `bbox` 四值与 `bbox_source` **全 NULL**、`confidence` NULL；
+> 候选**文档级** `present`、`confidence` **恒 NULL**、`source_span_ids` **恒 `[]`**；
+> `ocr_confidence`（**文档级**）**绝不下放**（只进 `run.stats` + `confidence_scope="document"`）；
+> **页轴只在可证时给出**（layout 行块拼接**逐字节等于** `ocr_text` 才算分页，否则 `page_count=0` + 容器页 + `page_axis="unknown"`）——
+> 审查者自造五种"layout≠text"场景**全部回落容器页**，**没有**按 layout 猜边界。
+> **零 `CanonicalFact`**：`CANDIDATE_STATUSES` 明确禁 `absent`/`not_found`（四态"只能出现在裁决上"）
+> ⇒ **"票面没有"在 E4.4 一条都不写**；`absent`/`not_found` 的槽位集合由规则/E5 决定（回填不知道"要问什么"）。
+>
+> **内容身份而非文件字节**：`content_hash = sha256_spec({"scheme":"legacy_projection.v1","ocr_text_sha256":…})`。
+> 理由：`sha256_file` 的纪律是"读不了就抛（**不伪造内容身份**）"，而**文件即使还在也可能被替换过** ⇒
+> 用当前字节哈希会把旧文本绑到新内容上（**更隐蔽的伪造**）；统一 scheme 还保证"文件在/文件没了"两台环境得到**同一修订**。
+>
+> **回填 run 不跑质量门**（`stats` 无 `quality` 键）：五条门对"无坐标/无置信/纯文本页"**几乎全部 inert**
+> ⇒ 会得到 `decision="ready"`，即"**没人量过任何东西被报成绿**"，与 E4.3"没查过绝不 ready"的纪律直接冲突；
+> 而用 `page_count=0` 去换一个颜色等于**为了要颜色篡改页数**。
+>
+> **实现者自审发现并修掉一处真实缺陷**：`claim_run` 的 `_utcnow` 实为**本机墙钟** ⇒ 陈旧判定在 UTC+8 下要 **8.5 小时**才成立、
+> **断点续跑形同失效**（与 E1.2 的时区缺陷同类）。已改为复用写入方时钟，并配**承重用例**
+> （审查者复核：**换回真 UTC 实现则该用例失败**）。
+>
+> **登记给后续 Task**：
+> - **E5/E8**：`project_document` 的**三条 clobber 路径**（pop 后读内部键、按 span 重建文本丢空行、layout 写空）——
+>   E5 若真要重投影**必须先修它们**。
+> - **E5**：`run_kind=='legacy_projection'` **或** run 缺 `stats.quality` ⇒ 视为 `gate_ran=False` ⇒ **按"没查过"处理，绝不 ready**；
+>   引用必须看 `page_count==0` **抑制容器页号**；
+>   **页行只存在于有行内容的页**（可证分页下"整页全空行"不建页行，会出现 `page_count` 与页行数不一致——审查者已探针复现）；
+>   E5.3 的旧列名扫描扩面时按 `LEGACY_BACKFILL_READER_FUNCTIONS` 白名单豁免。
+> - **E5/E6**：有修订但旧列又变的文档（`--include-with-revision` 保留开关位、本轮显式拒绝）。
+> - **E8**：`evidence_ingest_service._utcnow` **名实不符**（与 `evidence_projection._utcnow` 的真 UTC 不一致，今日各模块自洽）；
+>   CLI 的 `--allow-non-test-database` 是**新的逃生口**（既有闸门无豁免）⇒ 建议复用 `db_safety` 常量并在 `--apply` 时打印醒目审计行；
+>   并发对同一文档回填会撞幂等键唯一约束（单写者运维工具，需要时加 savepoint 重试）。
+> - **运营前置（未完成）**：本机四个库 `documents` **全 0 行** ⇒ 目标库上的真实 dry-run（layout 形态命中率、`file_path` 存活率、全空行页占比）**必须重测并留档**再放量。
 
 # Epic E5：规则驱动证据规划与判定接入
 
