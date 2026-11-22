@@ -12,8 +12,12 @@ import type { ColumnsType } from 'antd/es/table'
 import { docTypesApi, getErrorMessage } from '../api/client'
 import type { DocTypeItem, DocTypeCreate, DocTypeUpdate, AnalyzeSampleResult } from '../types'
 import { useAuth } from '../auth/AuthContext'
+import OntologyResolutionCard from '../components/OntologyResolutionCard'
 
 const { Title, Text, Paragraph } = Typography
+
+/** 文档类型页一次拉两类候选：`doc_type`（页面级）+ `field`（按当前类型过滤）。 */
+const DOC_TYPE_ONTOLOGY_KINDS = ['doc_type', 'field']
 const { TextArea } = Input
 const { Dragger } = Upload
 
@@ -478,6 +482,19 @@ export default function DocTypesPage() {
                   loading={loading}
                   pagination={false}
                   size="small"
+                  // Task E6.3 C4：每个文档类型可展开「本体候选」——
+                  // doc_type 候选（页面级）+ **只归属本类型**的 field 候选；
+                  // 卡片自身按 rules.manage 判定读写，权限不足/网络失败只渲染只读/错误态。
+                  expandable={{
+                    expandedRowRender: (record: DocTypeItem) => (
+                      <OntologyResolutionCard
+                        kinds={DOC_TYPE_ONTOLOGY_KINDS}
+                        ownerName={record.name}
+                        title={`「${record.name}」的本体候选（文档类型 / 字段）`}
+                        onResolved={loadData}
+                      />
+                    ),
+                  }}
                 />
               ),
             },

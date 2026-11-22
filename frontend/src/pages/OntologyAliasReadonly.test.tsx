@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { checkIntentsApi, docTypesApi } from '../api/client'
+import { checkIntentsApi, docTypesApi, ontologyCandidatesApi } from '../api/client'
 import type { CheckIntentItem, DocTypeItem } from '../types'
 import CheckIntentsPage from './CheckIntentsPage'
 import DocTypesPage from './DocTypesPage'
@@ -52,6 +52,19 @@ const cancelButton = () => screen.getByRole('button', { name: /取\s*消|Cancel/
 
 afterEach(() => {
   vi.restoreAllMocks()
+})
+
+beforeEach(() => {
+  // Task E6.3 C4：两页新增「本体候选」卡片，挂载即拉候选列表。
+  // 本文件只关心"别名只读"，故**显式 mock** 该请求：既不发真实网络请求，
+  // 也不让卡片停留在 loading（卡片自身的 403/网络 error 态由 OntologyResolutionCard.test.tsx 钉住）。
+  vi.spyOn(ontologyCandidatesApi, 'list').mockResolvedValue({
+    candidates: [],
+    total: 0,
+    escalated: 0,
+    mode: 'live',
+    shadow: false,
+  })
 })
 
 describe('DocTypesPage：别名只读 + 请求体不含别名字段', () => {

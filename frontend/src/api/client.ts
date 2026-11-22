@@ -43,6 +43,9 @@ import type {
   OcrProfileItem,
   OcrTask,
   OcrTaskBrief,
+  OntologyCandidate,
+  OntologyCandidateListResponse,
+  OntologyResolutionRequest,
   OntologyResolutionResponse,
   PromptOptimizeResult,
   ProfileUpdateResponse,
@@ -716,20 +719,30 @@ export const exceptionsApi = {
 }
 
 /**
- * 本体候选裁决（**既有**端点，E6.2 不新建写通道）。
+ * 本体候选治理（Task E6.3 C4：列表 / 详情 / 裁决三端点）。
  *
- * 需求 ⑦ 的"撤销尚未发布的 Resolution"在收件箱 `allowed_actions` 里**没有** `undo`
- * （八个源一个都不含）⇒ ② 的撤销只能走这里；`undo` 之外的动作仍由收件箱代理。
+ * - 列表与详情是**只读**（`rules.view` 起；本页沿用 `rules.manage`），响应自带 `mode`/`shadow`
+ *   与**服务端算出的** `allowed_actions` / `recommended_canonical`（前端不自算、不自选 top1）；
+ * - 裁决（`rules.manage`）：`shadow` 档 ⇒ 后端 409 `ontology_write_disabled`（零知识资产写入）；
+ * - 请求体只有动作 + 规范名 + 理由：**永不**出现别名清单（Q7：请求面枚举见
+ *   `types.ts` 的 `ONTOLOGY_RESOLUTION_REQUEST_KEYS`）。
  */
 export const ontologyCandidatesApi = {
-  resolve: (
-    candidateId: string,
-    payload: {
-      action: 'undo' | 'provide_term' | 'reject'
-      canonical?: string | null
-      reason?: string
-    },
-  ) =>
+  list: (params?: {
+    kind?: string
+    status?: string
+    escalated_only?: boolean
+    limit?: number
+  }) =>
+    http
+      .get<OntologyCandidateListResponse>('/ontology-candidates', { params })
+      .then((r) => r.data),
+  get: (candidateId: string) =>
+    http
+      .get<OntologyCandidate>(`/ontology-candidates/${encodeURIComponent(candidateId)}`)
+      .then((r) => r.data),
+  /** 人工裁决：动作**必须**取自该候选的 `allowed_actions`（否则后端 422）。 */
+  resolve: (candidateId: string, payload: OntologyResolutionRequest) =>
     http
       .post<OntologyResolutionResponse>(
         `/ontology-candidates/${encodeURIComponent(candidateId)}/resolution`,

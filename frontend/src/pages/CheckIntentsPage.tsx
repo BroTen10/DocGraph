@@ -9,8 +9,12 @@ import { checkIntentsApi, getErrorMessage } from '../api/client'
 import type { CheckIntentItem } from '../types'
 import { useAuth } from '../auth/AuthContext'
 import PageHeader from '../components/PageHeader'
+import OntologyResolutionCard from '../components/OntologyResolutionCard'
 
 const { Text } = Typography
+
+/** 本页只裁决检查项候选；常量数组保证 `React.memo` 的 props 身份稳定。 */
+const CHECK_INTENT_KINDS = ['check_intent']
 
 const SOURCE_LABEL: Record<string, string> = {
   seed: '内置',
@@ -300,6 +304,22 @@ export default function CheckIntentsPage() {
           pagination={false}
         />
       </Card>
+
+      {/*
+        Task E6.3 C4：检查项本体候选（人工裁决）。
+        别名由服务生成（只读展示在上方表格），人只在这里给结论；
+        动作集合逐字来自后端 allowed_actions，本页不新建写通道。
+      */}
+      <div style={{ marginTop: 16 }}>
+        <OntologyResolutionCard
+          kinds={CHECK_INTENT_KINDS}
+          title="检查项本体候选（人工裁决）"
+          onResolved={load}
+          // 本页 canManage 与卡片同源（rules.manage）⇒ 显式把页面口径传下去
+          // （卡片缺该权限时也自行只读，这里是双保险，不放宽任何权限）
+          readOnly={!canManage}
+        />
+      </div>
 
       <Modal
         title={editing ? `编辑检查项：${editing.name}` : '新建检查项'}

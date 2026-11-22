@@ -1113,6 +1113,12 @@ export interface ExceptionResolveRequest {
   validation?: Record<string, unknown>
   reason_code?: string | null
   canonical?: string | null
+  /**
+   * ③ `provide_term` 的规范字段选择器（E6.3 C2 契约；与 `canonical` 二选一）。
+   *
+   * 只接受 `source_ref.rule_fields` 里的冲突字段；**不是**别名字段（Q7 第四层面枚举）。
+   */
+  rule_field?: string | null
   scope?: string | null
   expires_at?: string | null
   has_stamp?: boolean | null
@@ -1231,14 +1237,102 @@ export interface ExceptionAuditHistoryResponse {
   channels: Record<string, unknown>
 }
 
+// ---------------------------------------------------------------------------
+// 本体候选治理面（Task E6.3 C4：逐字镜像后端 `routers/ontology_candidates.py`）
+// ---------------------------------------------------------------------------
+
+/**
+ * 本体候选的人工动作闭集（E6.3：3 → 5）。
+ *
+ * 逐字镜像后端 `ONTOLOGY_RESOLUTION_ACTIONS`；按钮/选项集合一律来自响应里的
+ * `allowed_actions`（不在集合内 ⇒ 后端 422），本类型只用于**请求体**的类型约束。
+ */
+export type OntologyResolutionAction =
+  | 'undo'
+  | 'provide_term'
+  | 'new_provisional'
+  | 'reject'
+  | 'request_sample'
+
+/**
+ * 候选行只读视图（逐字镜像 `OntologyCandidateOut`）。
+ *
+ * E6.3 C3 的三个**服务端算出**字段：
+ * - `allowed_actions`：该状态下合法且可达的动作闭集（前端按钮**逐字**取它）；
+ * - `recommended_canonical`：召回清单里的推荐规范名（`null` = 没有可用候选，不编造）；
+ * - `mode` / `shadow`：本租户编译档（`off`/`shadow`/`live`）；`shadow` ⇒ 只读。
+ */
+export interface OntologyCandidate {
+  id: string
+  kind: string
+  owner_name: string
+  observed_name: string
+  normalized_name: string
+  status: string
+  matched_canonical: string | null
+  confidence: number
+  confidence_gap: number | null
+  basis: string
+  recall_components: Record<string, unknown>
+  recall_candidates: Array<Record<string, unknown>>
+  evidence: Array<Record<string, unknown>>
+  observation_count: number
+  distinct_source_count: number
+  collision_count: number
+  tombstone_hits: number
+  alias_written: boolean
+  promoted_alias: string | null
+  source_kind: string
+  source_ref: string | null
+  confidence_version: string
+  last_run_id: string | null
+  resolution_id: string | null
+  resolution_action: string | null
+  resolver_type: string | null
+  resolver_id: string | null
+  rationale: Record<string, unknown>
+  observed_at: string | null
+  escalated_at: string | null
+  resolved_at: string | null
+  allowed_actions: string[]
+  recommended_canonical: string | null
+  mode: string
+  shadow: boolean
+}
+
+/** 候选列表信封（镜像 `OntologyCandidateListResponse`；空列表也带档位）。 */
+export interface OntologyCandidateListResponse {
+  candidates: OntologyCandidate[]
+  total: number
+  escalated: number
+  mode: string
+  shadow: boolean
+}
+
+/**
+ * 本体裁决请求（镜像 `OntologyResolutionRequest`，`extra="forbid"`）。
+ *
+ * **绝不接受裸别名清单**：人只给结论（动作 + 规范名/理由），数据变更由服务生成。
+ */
+export interface OntologyResolutionRequest {
+  action: OntologyResolutionAction
+  canonical?: string | null
+  reason?: string
+  resolver_id?: string | null
+}
+
 /** 本体裁决响应（镜像 `OntologyResolutionResponse`；② 的撤销唯一真实通道）。 */
 export interface OntologyResolutionResponse {
-  candidate: Record<string, unknown>
+  candidate: OntologyCandidate
   action: string
   status: string
   canonical: string | null
   removed: string[]
   resolution_id: string | null
+  /** `request_sample` 的累计请求次数（零知识资产写入；`status` 不变）。 */
+  sample_request_count: number | null
+  mode: string
+  shadow: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,6 +1450,122 @@ export const EXCEPTION_AUDIT_HISTORY_KEYS = [
   'channels',
 ] as const
 
+/** ③ 处置请求（镜像 `ResolveRequest`）的字段名 —— 写侧面的**请求 DTO 面**（Q7 第四层）。 */
+export const EXCEPTION_RESOLVE_REQUEST_KEYS = [
+  'action',
+  'rationale',
+  'source_ref',
+  'fields',
+  'verdict',
+  'patch',
+  'validation',
+  'reason_code',
+  'canonical',
+  'rule_field',
+  'scope',
+  'expires_at',
+  'has_stamp',
+  'update_has_stamp',
+] as const
+
+/**
+ * **本体注册表**的四个写 DTO 面（Task E2.6 去字段后的现状；Q7 第四层要一起扫）。
+ *
+ * 这四个面是"人手写别名表"的旧入口，E2.6 已把别名字段从 DTO 删净（传了即 422）；
+ * 本数组让前端侧也能机械断言"它们至今没有别名字段"。
+ */
+export const DOC_TYPE_CREATE_KEYS = [
+  'name',
+  'description',
+  'key_fields',
+  'stamp_required',
+  'business_meaning',
+  'ocr_extract_instructions',
+  'ocr_extra_fields',
+  'source',
+] as const
+
+export const DOC_TYPE_UPDATE_KEYS = [
+  'name',
+  'description',
+  'key_fields',
+  'stamp_required',
+  'business_meaning',
+  'ocr_extract_instructions',
+  'ocr_extra_fields',
+] as const
+
+export const CHECK_INTENT_CREATE_KEYS = ['name', 'description', 'sort_order', 'status'] as const
+
+export const CHECK_INTENT_UPDATE_KEYS = ['name', 'description', 'sort_order', 'status'] as const
+
+// ---- 本体候选治理面（Task E6.3 C4）：键集合逐字对齐后端 pydantic ----
+
+export const ONTOLOGY_CANDIDATE_KEYS = [
+  'id',
+  'kind',
+  'owner_name',
+  'observed_name',
+  'normalized_name',
+  'status',
+  'matched_canonical',
+  'confidence',
+  'confidence_gap',
+  'basis',
+  'recall_components',
+  'recall_candidates',
+  'evidence',
+  'observation_count',
+  'distinct_source_count',
+  'collision_count',
+  'tombstone_hits',
+  'alias_written',
+  'promoted_alias',
+  'source_kind',
+  'source_ref',
+  'confidence_version',
+  'last_run_id',
+  'resolution_id',
+  'resolution_action',
+  'resolver_type',
+  'resolver_id',
+  'rationale',
+  'observed_at',
+  'escalated_at',
+  'resolved_at',
+  'allowed_actions',
+  'recommended_canonical',
+  'mode',
+  'shadow',
+] as const
+
+export const ONTOLOGY_CANDIDATE_LIST_KEYS = [
+  'candidates',
+  'total',
+  'escalated',
+  'mode',
+  'shadow',
+] as const
+
+export const ONTOLOGY_RESOLUTION_REQUEST_KEYS = [
+  'action',
+  'canonical',
+  'reason',
+  'resolver_id',
+] as const
+
+export const ONTOLOGY_RESOLUTION_RESPONSE_KEYS = [
+  'candidate',
+  'action',
+  'status',
+  'canonical',
+  'removed',
+  'resolution_id',
+  'sample_request_count',
+  'mode',
+  'shadow',
+] as const
+
 /** 双向键对齐断言：任一侧多/少一个键 ⇒ 该类型退化为 `never` ⇒ `tsc -b` 失败。 */
 type AssertSameKeys<T, K extends readonly string[]> = [keyof T] extends [K[number]]
   ? [K[number]] extends [keyof T]
@@ -1372,4 +1582,20 @@ export const EXCEPTION_TYPE_KEY_GUARDS: [
   AssertSameKeys<ExceptionResolveResponse, typeof EXCEPTION_RESOLVE_RESPONSE_KEYS>,
   AssertSameKeys<ExceptionAuditEvent, typeof EXCEPTION_AUDIT_EVENT_KEYS>,
   AssertSameKeys<ExceptionAuditHistoryResponse, typeof EXCEPTION_AUDIT_HISTORY_KEYS>,
-] = [true, true, true, true, true, true, true, true]
+  AssertSameKeys<ExceptionResolveRequest, typeof EXCEPTION_RESOLVE_REQUEST_KEYS>,
+] = [true, true, true, true, true, true, true, true, true]
+
+export const ONTOLOGY_TYPE_KEY_GUARDS: [
+  AssertSameKeys<OntologyCandidate, typeof ONTOLOGY_CANDIDATE_KEYS>,
+  AssertSameKeys<OntologyCandidateListResponse, typeof ONTOLOGY_CANDIDATE_LIST_KEYS>,
+  AssertSameKeys<OntologyResolutionRequest, typeof ONTOLOGY_RESOLUTION_REQUEST_KEYS>,
+  AssertSameKeys<OntologyResolutionResponse, typeof ONTOLOGY_RESOLUTION_RESPONSE_KEYS>,
+] = [true, true, true, true]
+
+/** 本体**注册表**四个写 DTO 面的键对齐（Q7 第四层；别名字段一旦回来就 `tsc -b` 失败）。 */
+export const ONTOLOGY_REGISTRY_TYPE_KEY_GUARDS: [
+  AssertSameKeys<DocTypeCreate, typeof DOC_TYPE_CREATE_KEYS>,
+  AssertSameKeys<DocTypeUpdate, typeof DOC_TYPE_UPDATE_KEYS>,
+  AssertSameKeys<CheckIntentCreate, typeof CHECK_INTENT_CREATE_KEYS>,
+  AssertSameKeys<CheckIntentUpdate, typeof CHECK_INTENT_UPDATE_KEYS>,
+] = [true, true, true, true]
