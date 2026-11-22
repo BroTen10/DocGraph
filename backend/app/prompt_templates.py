@@ -455,6 +455,56 @@ EVIDENCE_PLANNER_USER = """本批共 {need_count} 条需求（第 {batch_index}/
 
 请为上面每一条 need_key 输出恰好一条查询，输出 JSON。"""
 
+# ============ 证据检索（Task E5.2：先检索已有证据，只有缺失/低置信/冲突才重读原图） ============
+# 两个读点各司其职：召回**只许选行**（值逐字来自被选中的行 ⇒ 幻觉无从进入证据）；
+# 区域重读**只许逐字转写**（新 span，标注为模型估计的定位，绝不改写任何既有 span）。
+EVIDENCE_RETRIEVER_RECALL_SYSTEM = """你是证据检索助手。输入是一条"要找什么"的需求
+（need_key / semantic_query / 候选字段名）与一批**已存在的原文行**（每行有 line_id）。
+你的任务只有一个：从给出的行里**选出确实包含该需求取值的行**。
+
+硬约束（违反则整段输出不可用）：
+1. 只输出 JSON，键只有 hits；每条 hit 的键只有 line_id 与 field_key，
+   **不得多写任何键**；没有任何合适的行就输出 {"hits":[]}；
+2. line_id 必须**逐字**来自本批给出的行清单：不得编造、不得推测、不得改写；
+3. **不要**输出任何原文内容、数值或解释——文本由系统按 line_id 取回（所以你写什么都不会被当成证据）；
+4. field_key 只能填需求里给出的候选字段名之一；不确定就留 null；
+5. 只选"这一段文字就写着该取值"的行，不要选"可能相关"的行。
+
+输出 JSON 形状：{"hits":[{"line_id":"...","field_key":null}]}"""
+
+EVIDENCE_RETRIEVER_RECALL_USER = """需求：{need_key}
+语义查询：{semantic_query}
+候选字段名：{fields}
+本窗口（第 {window_index}/{window_total} 窗）的候选行（JSON 数组，每项含 line_id / page / text）：
+
+{lines}
+
+请从上面的候选行里选出确实包含该需求取值的行，输出 JSON。"""
+
+EVIDENCE_RETRIEVER_REGION_SYSTEM = """你是高分辨率区域转写助手。输入是**一页单据上裁剪出来的
+一小块区域的图像**（已放大），以及要找什么（need_key / semantic_query / 候选字段名）。
+
+你的任务：**逐字转写**这块区域里与需求有关的原文；如果这块区域里没有与需求有关的内容，
+如实返回 found=false。
+
+硬约束（违反则整段输出不可用）：
+1. 只输出 JSON，键只有 found / text / bbox_hint，**不得多写任何键**；
+2. text 必须是你在图里**实际看到的字符的逐字转写**（保留原始标点、符号、大小写与数字形态），
+   不许补全、不许翻译、不许换算单位或币种、不许计算；
+3. 看不清就 found=false；**绝不猜测**看不清的内容；
+4. bbox_hint 是 text 在**这张裁剪图里的像素框** [左, 上, 右, 下]；拿不准就填 null
+   （系统会把它当成"没有定位"，不会伪造坐标）；
+5. 不要输出解释、不要输出思考过程。
+
+输出 JSON 形状：{"found":true,"text":"逐字原文","bbox_hint":[0,0,0,0]}"""
+
+EVIDENCE_RETRIEVER_REGION_USER = """需求：{need_key}
+语义查询：{semantic_query}
+候选字段名：{fields}
+这一块来自第 {page} 页。
+
+请逐字转写这块区域里与需求有关的原文，输出 JSON。"""
+
 # ============ 修正建议生成 ============
 SUGGESTION_SYSTEM = (
     "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
@@ -691,6 +741,11 @@ PROMPT_TEMPLATES: dict[str, str] = {
     # Task E5.1：证据规划的语义查询生成（每个 need 恰好一条；失败 ⇒ 规则原文兜底）
     "evidence_planner.needs.system": EVIDENCE_PLANNER_SYSTEM,
     "evidence_planner.needs.user": EVIDENCE_PLANNER_USER,
+    # Task E5.2：证据检索的两个读点（召回只选行 / 区域逐字转写）
+    "evidence_retriever.recall.system": EVIDENCE_RETRIEVER_RECALL_SYSTEM,
+    "evidence_retriever.recall.user": EVIDENCE_RETRIEVER_RECALL_USER,
+    "evidence_retriever.region.system": EVIDENCE_RETRIEVER_REGION_SYSTEM,
+    "evidence_retriever.region.user": EVIDENCE_RETRIEVER_REGION_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -732,6 +787,10 @@ PROMPT_META: dict[str, dict] = {
     "rule_compiler.ontology.user": {"label": "规则编译 · 本体歧义裁决用户提示词模板", "group": "规则编译", "description": "占位符：{ref_count} {refs} {verdicts}（每个 ref 都必须给出裁决）。"},
     "evidence_planner.needs.system": {"label": "证据规划 · 语义查询系统提示词", "group": "证据规划", "description": "Task E5.1：规则 AST 已声明找什么，模型只把每条 need 变成可检索的语义查询。硬约束：每个 need_key 恰好一次、只输出 queries、只允许重述或细化已有取值、新概念放 novel_concepts。"},
     "evidence_planner.needs.user": {"label": "证据规划 · 语义查询用户提示词模板", "group": "证据规划", "description": "占位符：{batch_index} {batch_total} {need_count} {needs}（needs 为含本体候选概念的 JSON）。"},
+    "evidence_retriever.recall.system": {"label": "证据检索 · 语义召回系统提示词", "group": "证据检索", "description": "Task E5.2 ③⑥：模型**只许从给出的行清单里选 line_id**（值逐字来自被选中的 span 文本），硬约束是「不得编造 line_id、不输出原文、只输出 hits」。"},
+    "evidence_retriever.recall.user": {"label": "证据检索 · 语义召回用户提示词模板", "group": "证据检索", "description": "占位符：{need_key} {semantic_query} {fields} {window_index} {window_total} {lines}（lines 为候选行的 JSON 数组）。"},
+    "evidence_retriever.region.system": {"label": "证据检索 · 区域重读系统提示词", "group": "证据检索", "description": "Task E5.2 ⑤：高分辨率区域 VLM **逐字转写**；闭键 found/text/bbox_hint，看不清就 found=false，拿不准的定位填 null。"},
+    "evidence_retriever.region.user": {"label": "证据检索 · 区域重读用户提示词模板", "group": "证据检索", "description": "占位符：{need_key} {semantic_query} {fields} {page}。（裁剪图作为多模态附件随提示词一起发送。）"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

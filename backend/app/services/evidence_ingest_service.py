@@ -660,9 +660,20 @@ def persist_spans(
     pages_by_no: Mapping[int, DocumentPage],
     run: OcrRun | None,
     materials: Iterable[PageMaterial],
+    ordinal_offset: int = 0,
 ) -> dict[int, list[EvidenceSpan]]:
-    """逐页落 ``kind='line'`` 的 span（指纹幂等；**逐字存 OCR 原文，不改写**）。"""
+    """逐页落 ``kind='line'`` 的 span（指纹幂等；**逐字存 OCR 原文，不改写**）。
 
+    ``ordinal_offset``（**E5.2 加性参数**，默认 ``0`` ⇒ 默认路径逐字不变）：新运行要给
+    同一页追加 span 时必须偏移 ordinal —— ``span_fingerprint`` 是**修订级**的
+    （``revision, page_no, kind, ordinal, text_sha256``），同 ordinal 同文本的新 run
+    会被旧指纹吞掉（丢 run 溯源）。偏移量由调用方给（``evidence_retriever`` 取该页
+    现有最大 ordinal + 1）。
+    """
+
+    offset = int(ordinal_offset)
+    if offset < 0:
+        raise ValueError("ordinal_offset 不能为负")
     known = {
         str(row)
         for row in db.execute(
@@ -678,10 +689,11 @@ def persist_spans(
         if page is None:
             continue
         bucket: list[EvidenceSpan] = []
-        for ordinal, line in enumerate(material.lines or []):
+        for index, line in enumerate(material.lines or []):
             text = str(line.get("text") or "")
             if not text:
                 continue
+            ordinal = offset + index
             text_hash = sha256_text(text)
             fingerprint = span_fingerprint(
                 revision_id=revision.id,
