@@ -1643,6 +1643,81 @@ def _load_registry(db: Any, tenant_id: uuid.UUID) -> _RegistryView:
     )
 
 
+@dataclass(frozen=True)
+class OntologyView:
+    """本体注册表的**只读视图**（Task E5.1 / Q4）。
+
+    ``targets`` / ``tombstones`` / ``alias_index`` 就是 :func:`recall_ontology` 与
+    :func:`decide_resolution` 吃的那份数据；``digest`` 是**内容摘要**（进计划摘要，
+    本体一变计划摘要就变）。
+
+    **绝不读** ``DocumentType.ocr_extra_fields`` / ``ocr_extract_instructions``
+    （E8.2 的退役对象）：本视图只由注册行的名称 / 别名 / 关键字段 / 来源构出。
+    """
+
+    targets: Mapping[str, tuple[RecallTarget, ...]]
+    tombstones: Mapping[str, tuple[Tombstone, ...]]
+    alias_index: Mapping[tuple[str, str], str]
+    digest: str
+    counts: Mapping[str, int] = field(default_factory=dict)
+
+    def canonical_for(self, kind: str, name: Any) -> str | None:
+        """别名 / 规范名 → 规范名（查不到如实 ``None``，绝不猜）。"""
+
+        text = str(name or "")
+        if not text:
+            return None
+        return self.alias_index.get((str(kind), fold_name(text)))
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "digest": self.digest,
+            "counts": dict(self.counts),
+            "canonical": {
+                kind: [str(item.canonical) for item in items]
+                for kind, items in sorted(self.targets.items())
+            },
+        }
+
+
+def registry_view(db: Any, *, tenant_id: uuid.UUID) -> OntologyView:
+    """读一份**只读**的本体视图（零写、零 LLM；读失败由调用方按"本体查不到"处理）。"""
+
+    registry = _load_registry(db, tenant_id)
+    counts = {kind: len(items) for kind, items in sorted(registry.targets.items())}
+    payload = {
+        "targets": {
+            kind: [
+                {
+                    "canonical": str(item.canonical),
+                    "owner_name": str(item.owner_name or ""),
+                    "active": bool(item.active),
+                    "aliases": sorted(str(alias) for alias in (item.aliases or ())),
+                }
+                for item in items
+            ]
+            for kind, items in sorted(registry.targets.items())
+        },
+        "tombstones": {
+            kind: sorted(
+                f"{item.observed_name}|{item.owner_name}|{item.canonical}" for item in items
+            )
+            for kind, items in sorted(registry.tombstones.items())
+        },
+        "aliases": sorted(
+            f"{kind}|{name}|{canonical}"
+            for (kind, name), canonical in registry.alias_index.items()
+        ),
+    }
+    return OntologyView(
+        targets=registry.targets,
+        tombstones=registry.tombstones,
+        alias_index=registry.alias_index,
+        digest=digest_payload(payload),
+        counts=counts,
+    )
+
+
 def _load_candidate_rows(db: Any, tenant_id: uuid.UUID) -> dict[tuple[str, str, str], Any]:
     from sqlalchemy import select
 
@@ -2900,6 +2975,7 @@ __all__ = [
     "WEAK_SOURCE_CAP",
     "WEAK_SOURCE_KINDS",
     "ObservedRef",
+    "OntologyView",
     "OntologyAdjudication",
     "OntologyBatchOutcome",
     "OntologyVerdictSpec",
@@ -2932,6 +3008,7 @@ __all__ = [
     "ontology_publish_blockers_for_run",
     "pedigree_score",
     "recall_ontology",
+    "registry_view",
     "resolve_observations",
     "scan_alias_assignment_violations",
     "scan_router_schema_violations",

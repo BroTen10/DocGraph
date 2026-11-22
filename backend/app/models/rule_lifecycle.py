@@ -139,6 +139,8 @@ FINDING_STATUSES: tuple[str, ...] = (
 )
 
 #: Finding 指向的目标种类。
+#: ``need`` 由 E5.1 追加（``target_ref="need:<need_id>"``，对齐黄金集的 ``need:`` 形状）；
+#: ``rule_findings.target_kind`` 列是 ``String(24)`` 且**无 DB CHECK** ⇒ 零迁移。
 FINDING_TARGET_KINDS: tuple[str, ...] = (
     "candidate",
     "rule",
@@ -146,6 +148,7 @@ FINDING_TARGET_KINDS: tuple[str, ...] = (
     "source_block",
     "run",
     "ontology",
+    "need",
 )
 
 #: 结构化提案种类（``proposals[].kind``，也是 ``recommended_action`` 的取值域）。

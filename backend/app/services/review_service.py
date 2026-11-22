@@ -68,6 +68,7 @@ from .suggestion_service import build_suggestion_llm
 from . import (
     correction_ledger,
     evidence_ingest_service,
+    evidence_planner,
     ocr_task_service,
     result_meta,
     review_version_pin,
@@ -579,6 +580,31 @@ def ocr_stage_for_doc(
     db.commit()
 
 
+def _plan_evidence_for_task(
+    db: Session, tenant_id: uuid.UUID, task: ReviewTask
+) -> Optional[evidence_planner.PlanResult]:
+    """Task E5.1 的**唯一接线点**：按任务启动快照的模式编译一次抽取计划。
+
+    - 模式只读 ``task.feature_flags_snapshot``（运行期绝不读设置）；
+    - ``off`` / ``legacy_version_mode`` / 无 ``version_id`` ⇒ ``plan_for_review_task``
+      第一步就返回 ``None``（零 LLM / 零写 / 零 Finding）——闸门在计划器里，接线不判模式；
+    - 计划失败**只降级**（保存点回滚 + warning）：证据规划不得把审查任务打挂。
+    """
+
+    mode = evidence_planner.resolve_planner_mode(task.feature_flags_snapshot)
+    try:
+        with db.begin_nested():
+            result = evidence_planner.plan_for_review_task(
+                db, tenant_id=tenant_id, task=task, mode=mode
+            )
+        return result
+    except Exception:  # noqa: BLE001 - 规划是加性能力：失败退回"没有计划"
+        logger.warning(
+            "证据规划失败（任务继续，本条按无计划处理）: task=%s", task.id, exc_info=True
+        )
+        return None
+
+
 def _run_review_pipeline(
     db: Session,
     tenant_id: uuid.UUID,
@@ -599,6 +625,9 @@ def _run_review_pipeline(
     evidence_mode = evidence_ingest_service.resolve_evidence_mode(
         task.feature_flags_snapshot
     )
+    # Task E5.1：pin 解析之后、阶段1 之前编译一次抽取计划（规则决定找什么信息）。
+    # off / legacy / 无版本 ⇒ None（零 LLM / 零写 / 零 Finding）；失败只降级，不打断审查。
+    _plan_evidence_for_task(db, tenant_id, task)
 
     total = len(docs)
     results: list[ReviewResult] = []

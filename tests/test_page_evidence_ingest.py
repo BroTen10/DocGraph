@@ -419,6 +419,8 @@ MODE_BRANCH_ALLOWED: dict[str, set[str]] = {
     "contract_service.py": {"update_doc_ocr_fields"},
     # E4.3：质量门跟随 evidence.v2_mode（唯一 mode 分支在落库入口里）
     "evidence_quality_gate.py": {"evaluate_and_record"},
+    # E5.1：计划器跟随 review.evidence_plan_v2_mode（分支只在声明入口里：解析 + 编译）
+    "evidence_planner.py": {"resolve_planner_mode", "plan_for_review_task"},
 }
 
 _MODE_LITERAL_RE = re.compile(r"\bMODE_[A-Z_]+\b|['\"](off|shadow|live)['\"]")
@@ -1436,6 +1438,9 @@ OCR_STATUS_WRITERS: dict[str, set[str]] = {
     # 审查链路的旧写点（off 档）
     "review_service.py": {"ocr_stage_for_doc"},
     "contract_service.py": set(),
+    # E5.1：规划器只写 extraction_plans / extraction_needs / rule_findings，
+    # **不碰** documents.ocr_status（登记为"零写点"⇒ 将来真去写就会变红）
+    "evidence_planner.py": set(),
     # E4.3 质量门**永远不写** ocr_status（只写 run.stats 与 canonical conflicting）
     "evidence_quality_gate.py": set(),
 }
