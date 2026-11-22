@@ -1351,6 +1351,56 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 ---
 
+> **完成记录（2026-11-22）**：commit `531858d`（对比服务与第 16 张表）、`b16aa26`（切换门与黄金集门禁数据）。
+> 新增 `models/graph_projection_comparison.py`（第 16 张表）、`services/graph_projection_compare.py`、
+> `migrations/graph_projection_comparison_v1.py`、`scripts/update_projection_gate.py`、
+> `tests/test_graph_projection_compare{,_models}.py`、`tests/test_golden_projection_gate.py`；
+> 改 `settings_service.py`、`routers/{settings,rule_versions}.py`、`schemas/rule_publish.py`、
+> `services/rule_execution_compiler.py`（再导出闭集）、`rule_version_backfill.py`、
+> `tests/golden/{manifest.yaml,README.md}`、`tests/test_rule_lifecycle_migration.py`。
+> 全量 `pytest tests -q` → **1439 passed / 15 skipped**（E3.4 前 1367/15）。
+> 独立 Reviewer 结论：**有条件通过**，2 项阻塞已修（见下）。
+>
+> **⚠️ 必须如实声明的验收边界（Lead R1 裁决）**：实测 **15/20 条黄金关键规则 legacy 不可表达**
+> （`multi_witness_all` 5 / `field_pair` 4 / `at_least` 3 / `semantic` 2 / `any_of_options` 1）
+> ⇒ legacy 兼容分母只剩 **5**，"100%" 近乎空转。因此门禁**拆成两条并列**：
+> **(A) V2 覆盖 100%——永不扣除**（任何关键规则在版本/计划/图里缺失**直接阻断**，这才是"证明没漏规则"）；
+> **(B) legacy 兼容扣除后 100%**（今天 5/5）。
+> **E3.4 只能证明"V2 图不漏规则 + 例外显式记账"，不能证明"不少审"**——真正的"不少审"要等 **E5** 的计划驱动判定
+> （Tier B 的 review 黄金集 `expect.verdicts` 在 E5 之前**无法机械复算**，已显式 `cases_skipped[{golden_review_live_gated, owner_task: E5}]`，**不伪造通过**）。
+> 是否把本门禁当作切流依据之一，由 **E8.3** 决定。
+>
+> **六项指标**：① 规则覆盖数（`present_in_version`/`present_in_plan_rows`/`present_in_graph`）；② 五类节点覆盖（**expected 由计划事实派生**，分母 0 ⇒ `not_applicable`）；
+> ③ execution plan 数（**搬运** `plan_census_for_version`，不重算）；④ 无计划/semantic 数（含 `undeclared_semantic`）；
+> ⑤ 同一黄金集判定差异（Tier A 默认：8 个合成场景 × 边驱动检查，零 LLM/零 OCR）；⑥ 旧图空转换与低置信边（含孤儿边）。
+>
+> **关键设计**：
+> 1. **第二道独立闸门**（与 `pipeline.allow_full_on` **并列、缺一不可**）：`graph.projection_v2_mode ∈ {canary,on}` ⇒
+>    范围内每个规则集的 active published 版本要有 `gate_status=passed` 且摘要不陈旧；否则 **400 + rejected 明细**（不是异常/500）；
+>    **门禁自身异常 fail-closed**。E3.2 的"开关前置序"由此**机器化**（无 published 版本 ⇒ 拒）。
+> 2. **fail-closed 且不冒充有解释**：`unexplained > 0` ⇒ blocked；LLM 解释**默认关闭**，开启时**逐条解析引用**
+>    （`plan_hash` 必须存在于该版本计划行、`graph_edge` 必须能在图里命中、空引用集**不过门**），解析不到 ⇒ **保持 unexplained**（与 E2.5 `undecided` 同口径）。
+> 3. **豁免清单是数据**：写进 `manifest.yaml` 的 `projection_gate` 块，**由脚本按实测产出**（人只提交 diff）；
+>    与实时 census **双重对账**（census 有而 manifest 无 ⇒ `exemption_missing_in_manifest`；manifest 有而 census 已可表达 ⇒ `exemption_stale`；**都 blocking**）。
+> 4. **零写图**：全程只读，`allow_v2_write` 关键字 0；`diffs` 上限 500 + `truncated`（**绝不静默截断**，超限不得 passed）。
+> 5. **不新增 stage、不新增 mode 键**（`MODE_KEYS` 仍 10）；对比服务**不受**读侧开关门控（否则 `off` 档永远产不出门禁数据），但**结论门控该开关的写入**。
+>
+> **审查发现并修掉的 2 项阻塞**：
+> - **切换门禁对任何真实租户版本一律 blocked**——运行时读的是仓库黄金集 manifest，分母 = 20 条黄金 `atomic_id`，
+>   **真实租户版本里根本不存在** ⇒ `present_in_version=0`、ratio 0.0 ⇒ 门禁**恒不可通过**、`graph.projection_v2_mode` **永远打不到 canary/on**，
+>   E8.3 的"单租户白名单开启"**无法执行**；且缺省范围是**全租户所有规则集**，任何只有 draft 的规则集都会把整租户挡死。
+>   **Lead 裁决选最小修正**：运行时门禁分母改为"**被问版本自身 plan rows 的 `atomic_id` 全集**"（门禁回答"**这个版本**有没有漏规则"），
+>   **黄金集门禁保留为 CI/manifest 门禁**；缺省范围收紧为"只纳入有 active published 版本的规则集"；`gate.boundary` 按作用域如实改写。
+> - **生产路径在 CI 里完全不可见**（67 条用例全用自造 manifest）⇒ 已补"端点路径 + 真实租户版本（含 **0 条**黄金 `atomic_id`）⇒
+>   按该版本自身分母判 passed 且 `PUT mode=on` 成功"与"只有 draft 的规则集不阻断整租户"两条守边界用例。
+> - 另修 6 项：机械引用门**真的解析引用**、`rule_text` 改用**多重集 + 序数**比对（不再静默丢弃同文本规则）、
+>   `pairs_compared` 计数并写明"`cases_compared` 的真实强度"、确认按稳定 `diff_id` **合并**（重跑不再丢）、
+>   400 detail 带上报告已存的 `reason_codes`、闭集守卫改强（去恒真断言）。
+>
+> **登记给后续 Task**：**E5**（Tier B 的 review 黄金集判定复算；`diff → Finding` 登记通道，使"经确认"能落 E1.2 `Resolution`）；
+> **E8.3**（本门禁是否作切流依据；`routers/settings.py` 对整批返回 400 但同批被接受项**已 commit** ⇒ 批量部分生效、UI/DB 漂移，**既有行为**非本任务引入）；
+> **E8.1**（`legacy_graph.branch_hits` 四键位已建好，E3.4 写 0 不伪造）。
+
 # Epic E4：无损文档证据层
 
 ## Task E4.1：定义页面、OCR Run、Span、Table Cell 与 Fact 模型
