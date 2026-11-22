@@ -1192,7 +1192,8 @@ observed → escalated_collision → merged | new | rejected_tombstone
 > - `EXECUTION_PRIMITIVES` 里有 12 个原语**永不作为节点 `primitive` 出现**（聚合落 `aggregate` 属性）——
 >   已在注释写明"值域 ≠ 节点原语集合，E5 不得期望在 `primitive_histogram` 见到 `sum`/`count`"。
 > - 计划行 UPDATE 由 ORM 守卫 + 触发器双拒，**DELETE 在维护上下文放行**（与既有 8 张不可变表同口径，已单测钉住两种强度）。
-> - 影子投影按裁决**无开关**无条件执行：Neo4j 缺失时每次发布会多一次连接尝试（本机为即时 refused）；
+> - 影子投影按裁决**无开关**无条件执行：每次发布会多一次连接尝试（**E3.2 更正**：E3.1 当时误判为"Neo4j 不可达"，
+>   实为探针端口写错——容器一直在跑，宿主端口是 **17687**（容器内才是 7687）。E3.2 起已加 `neo4j_connection_timeout=2.0` 缓解）；
 >   E3.2 接 `graph.projection_v2_mode` 时建议同时评估 `connection_timeout`。
 >
 > **登记给后续 Task**：**E3.2**（图 reconcile、读侧开关、`GET …/plan-census`、真实 Neo4j 影子写入）；
