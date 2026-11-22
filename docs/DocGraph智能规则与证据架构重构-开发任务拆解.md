@@ -1212,12 +1212,52 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] graph_id 包含或关联 rule_set_version_id 和 content hash。
-- [ ] 同一版本重复构建幂等，节点/边/hash 一致。
-- [ ] 不再在构建新图后删除历史图。
-- [ ] 构建失败保留上一 active graph，并将新 projection 标 failed。
-- [ ] 图谱节点/边保存 rule_revision_id、version_id、schema_version。
-- [ ] 图谱编辑入口对 V2 图只读；修改必须回到 Finding/Resolution/新版本。
+- [x] graph_id 包含或关联 rule_set_version_id 和 content hash。
+- [x] 同一版本重复构建幂等，节点/边/hash 一致。
+- [x] 不再在构建新图后删除历史图。
+- [x] 构建失败保留上一 active graph，并将新 projection 标 failed。
+- [x] 图谱节点/边保存 rule_revision_id、version_id、schema_version。
+- [x] 图谱编辑入口对 V2 图只读；修改必须回到 Finding/Resolution/新版本。
+
+> **完成记录（2026-11-22）**：commit `8c4a7fa`（版本化图与只读入口）、`128ed27`（**测试污染止血**）、`fa812fa`（前端）。
+> 新增第 15 张表 `rule_graph_projections`、`services/versioned_graph_service.py`、`models/graph_projection.py`、
+> `migrations/rule_graph_projection_v1.py`、`tests/neo4j_fakes.py`、`tests/test_versioned_graph_projection.py`（43）；
+> 改 `rule_graph_projector.py`、`graph_builder_service.py`、`graph_review_service.py`、`review_service.py`、
+> `neo4j_client.py`、`config.py`、`routers/{graph,rule_sets,rule_versions,rules}.py`、`schemas/rule_publish.py`、
+> `rule_publish_service.py` + `tests/conftest.py` / `pytest.ini` + 前端两文件。
+> 全量 `pytest tests -q` → **1323 passed / 15 skipped**（E3.2 前 1281/14）。
+> 独立 Reviewer 结论：**有条件通过**（**无阻塞问题**；六步 + 两条验收 + 零增长被 36 条自建探针独立复现），7 项非阻塞已全部修复。
+>
+> **关键设计**：
+> 1. `graph_id = rule_set_version:<version>:<content_hash[:16]>:p<projector_token>`，**纯函数、可由版本重算**；
+>    `projector_token` 带哈希后缀 ⇒ **单射**（不同原始版本串必得不同图，防"投影器升级后产物变小、MERGE 只增不删留陈旧节点"）。
+> 2. **active 不引入新指针**：active version 已由 `uq_rule_set_versions_published` 唯一确定 ⇒ 主动图纯派生；
+>    台账表是"投影尝试的终态事实"而非指针，step④ 的"保留上一 active"由"台账非 `projected` 时回退最近一次 `projected`"实现。
+> 3. **删掉 `graph_builder_service` 里"构建新图后删历史图"的 `clear_graph` 循环**（全仓唯一"重建即删"点）——
+>    这是"历史版本仍可查询"的前提。回收交给 `prune_projections`（默认 `keep_all`，**published 与最近 N 版永不删**，
+>    且把"读侧正在回退服务的那一行"并入保护集）；**legacy 快照图同样需要回收**，登记 **E8**。
+> 4. **共享节点不带 `rule_revision_id`**：`Field`/`doctype:` 被同版本多条规则共享，合并语义是"最后写入者胜"，
+>    塞 revision 会得到**假精确**；**绝不把 version 编进节点名**（节点爆炸 + 让 E3.4 的双图对比失效）。
+> 5. **`assert_graph_writable` fail-closed**（白名单前缀 `("graph_",)`，未知前缀也拒）；**规则禁用不再改图**；
+>    AST 守卫按**精确 `ast.Call`** 判定并把 `**kwargs` 展开、非白名单字面量 `allow_v2_write=True` 判违规。
+> 6. **读侧不抛 500**：解析失败回退 legacy + 原因码；`compat_edge_count == 0` ⇒ 回退 legacy（宁可保守，不静默少审）。
+>
+> **⚠️ 又一起同类事故（已处置）**：E3.1 的 `test_rule_publish.py` 用真 `TestClient` 打真路由，
+> post-commit 投影走真 `get_neo4j_client()` ⇒ 在**开发 Neo4j** 留下 **39 个孤儿 V2 图**（734 个 `:RuleEntity` / 43 图）。
+> 与开发库 `DROP SCHEMA` 同类，只是没毁数据。已用两层闸门堵住（每用例 autouse 替换全部 module-level 绑定 +
+> `Neo4jClient.__init__`；`pytest_collection_finish` 在**任何夹具执行前**封死驱动工厂——这层必需，
+> 因为 module 级 `api_client` 会先触发 lifespan 的 backfill），并暴露修掉 5 处隐藏真库依赖（**断言一条未删**）。
+> **验收：跑测前后 734/43 → 734/43，零增长**（Reviewer 独立复点一致）。孤儿图清理登记 **E8**。
+>
+> **运维约束（E8.3 切换必须遵守）——开关前置序**：`rules.publish_v2_mode` **必须先于** `graph.projection_v2_mode`；
+> 否则会出现"`projection_v2_mode=canary` 命中但没有已发布版本可读"的空窗（此时读侧回退 legacy 并给 `no_published_version`）。
+> 另：**写侧不分档**（`graph.projection_v2_mode=off` 仍写影子图 + 落台账），因为 §1.3 的 `off` 定义是**读侧**只跑旧链路；
+> 若 off 零写入，E3.4 的对比样本会永远滞后一版。代价是每次发布多一次连接尝试，已用 `neo4j_connection_timeout=2.0` 缓解。
+>
+> **登记给后续 Task**：**E3.4**（把 plan-census 的 `legacy_incompatible` 搬进 `manifest.yaml` 并在门禁分母扣除；
+> 双图对比）；**E8**（孤儿图清理、legacy 快照图回收、`prune_projections` 的回退链契约、`keep_last=0` 边界）；
+> **E8.3**（把上面前置序写进切换 runbook）；**CI**（用一次性 Neo4j 容器开 `--neo4j` 跑"写-读-删-删边"闭环——
+> 目前新增的 `delete_relationship` 与 `backfill_graph_tenant` 的写闸门**无默认开启的真库覆盖**）。
 
 **验收**：从数据库完整版本可重建相同图；历史版本仍可查询。
 
