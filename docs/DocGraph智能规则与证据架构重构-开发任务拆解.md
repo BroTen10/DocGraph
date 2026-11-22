@@ -1431,6 +1431,63 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **验收**：同一字段多页多值可并存，不再最后一个值无留痕覆盖。
 
+> **完成记录（2026-11-22）**：commit `ddb9a92`（十张表与不可变契约）、`8920dc7`（幂等迁移与接线）、`5903d46`（既有缺陷修复）。
+> 新增 `models/evidence.py`（10 张表）、`migrations/evidence_v2.py`、`tests/evidence_world.py`、
+> `tests/test_evidence_models.py`（56）、`tests/test_evidence_migration.py`（31）；
+> 改 `models/{__init__,document}.py`、`database.py`、`services/rule_version_backfill.py`、
+> `tests/test_rule_lifecycle_migration.py`（补依赖序 3 处）、`tests/test_rule_version_backfill.py`。
+> 全量 `pytest tests -q` → **1528 passed / 15 skipped**（E4.1 前 1439/15）。
+> 独立 Reviewer 结论：**通过（未发现阻塞问题）**——这是 Epic E4 的良好开局。
+>
+> **现状取证（"最后一个值无留痕覆盖"的确切位置）**：`services/ocr_service.py:460-464` 的
+> `for k, v in (r.get("fields") or {}).items(): ... merged_fields[k] = v` —— 第 N 页直接覆盖先前页值，**无页号、无候选、无冲突记录**；
+> 随后 `_ensure_fields`（:241-242）**整字典替换**、旧值全丢。次生无痕覆盖另有三处
+> （`doc_normalizer.py:648-655` 同名 `continue`、`field_extraction_service.py:120-123` 丢弃、`contract_service.py:294` 人工修正整字典覆盖）。
+> **另发现 `pages[].lines` 与读侧结构 4 处不一致**：`review_evidence.py:103-108` 读**顶层** `layout.get("lines")`，
+> 而写侧只有 `pages[].lines` ⇒ `_layout_lines()` **恒为 `[]`**、`_bbox_of` 恒 None ⇒ **证据包从来没有 bbox**（零测试覆盖）；
+> 另有页号漂移（只对成功页 append 再按列表索引重编号）、页边界丢失（`"\n".join(all_text)`，行号无法回映射页号）、
+> VLM `low_confidence_fields` 在扫描件路径被丢弃、文本路径 `text[:4000]` **静默截断**。
+> 且 `ocr_confidence` 是**文档级均值**，**无字段级置信度**。
+>
+> **Lead 裁决要点**：
+> 1. **10 张表**（`TableRegion`/`TableCell` **拆开**——单元级 citation 与"合并单元格"都需要；
+>    `FactCandidate`/`CanonicalFact` **不合**——合并必然让"选中"覆盖候选，**正是本次要消灭的形态**；
+>    **不额外建 `ocr_page_runs`**，页级 checkpoint 放 `document_pages` 状态列 + **内容列冻结守卫**）。
+> 2. **5 张追加型进不可变族**（判据"单次 INSERT 即终态、无 `updated_at`、内容是事实而非状态"），
+>    其余 5 张是可变状态机；证据族用**自己的** `EVIDENCE_*` 元组、`evidence_immutable_guard` 与 `app.evidence_maintenance` GUC
+>    （**与规则生命周期的不通用**，已双向实测）；规则族三个不变量（`TRIGGER_SPECS=9`/函数 3 个/`APPEND_ONLY_TABLES` 集合）**逐字不动**。
+> 3. **多页多值并存的结构保证**：唯一键在 `(tenant, ocr_run, candidate_fingerprint)`，**任何 `(document, field)` 维度唯一键都不存在**
+>    （有**反向断言**扫全库索引——审查者独立复扫 138 个唯一索引确认）；选中 = `selected_candidate_id` + `supporting_candidate_ids`
+>    + `slot_key` 上的 **active 部分唯一** + 取代链 ⇒ 一个槽同时留 N 条候选 + 1 条裁决 + 历史链。
+> 4. **无损与不伪造**：旧文档无坐标 ⇒ bbox **全 NULL**；页级/文档级置信度**不下放**到字段级；截断 ⇒ `status='truncated'`；
+>    `raw_text` 三种状态**必填**；**10 张表 0 个思维链列**；`prompt_snapshot` **只存 key/哈希/来源、不存正文**，
+>    且因 `PROMPT_META` **没有 version 字段** ⇒ **不伪造版本号**（内容身份＝`rendered_sha256`）。
+> 5. **E4.1 零运行期逻辑、零新开关、零存量回填**：模型层无模式分支，只在 docstring 冻结四态语义；
+>    `MODE_KEYS` 仍 10、`evidence.v2_mode` 默认 `off`、迁移**不 import `settings_service`**。
+> 6. **保留复合 FK**（不学 E2.6 的"无 FK"退让——那已登记为长期债）⇒ E1.1 的 drop 用例改 3 处（**原断言一字未改**）。
+> 7. **`conflicting` 字段不投影值**（旧审查判 `unverifiable`）。**明确否决"投影选中值"**：那需要同时投影状态标记，
+>    而前端 `DocumentCompare.tsx:660,796` **只过滤 `__inferred_doc_type__`** 且 `saveFields` 会**回传** ⇒ 状态标记会被当成真实字段写回。
+>
+> **本轮顺手修掉的既有缺陷**（`5903d46`）：`rule_version_backfill.REFERENCE_PROBES` **有 probe 无 query**
+> ⇒ 仅被引用（双图对比结论 / 证据计划）的版本被判"未引用"，删除时**放行**、`COMMIT` 撞 FK ⇒ **500** 而非干净的 **409**。
+> 审查者独立复核：修复后抛 `referenced_by_review_task`；换回修复前形态可**复现**旧 500 路径 ⇒ 修复承重。
+>
+> **如实登记的边界与登记给后续 Task**：
+> - **E4.1 不回填存量**（归 E4.4）⇒ **E5 读路径必须把"没有 V2 证据"判 `not_found`（没查过）而非 `absent`（票面没有）**；
+>   部分黄金用例在 E4.4 前只能走旧链路。
+> - **E4.2**：`evidence_projection` 写入者与三条投影守卫的第三/四条、`prompt_identity`、
+>   修 `pages[].lines` 的 4 处不一致、页级 checkpoint、**建议给 `document_pages` 内容列加 DB 触发器**
+>   （当前冻结列只在 ORM 层，Core/raw SQL 可绕——审查者实测）、`prompt_snapshot` 形状校验用例。
+> - **E4.3**：`quality_flags`/`quality_anomalies` 四码。
+> - **E4.4**：`legacy_backfill` run（bbox 全 NULL、字段级置信度恒 NULL、按 `text_sha256` 幂等）。
+> - **E5**：planner 写 plans/needs；检索索引**刻意不建**（避免过早锁检索策略）；`completion_condition` 的 schema。
+> - **E8**：`source_span_ids`/`supporting_candidate_ids` **无 FK** 的孤儿清理；旧列退役；
+>   `database.py:656-664` 的启动期键归一（**已登记的第二写者** ⇒ drift 检测须先套同一 `normalize_extracted_keys`，差异记 `key_normalized` 而**不是错误**）。
+> - **红线 2 通道**：`human_correction` 已在 `RUN_KINDS`/`CANDIDATE_ORIGINS`/`REVISION_INGEST_SOURCES` 明示，
+>   但**尚未接线**（`contract_service.py:294` 的整字典覆盖仍在生效）⇒ E4.2/E5 必须真接上，否则停在"有结构无写入者"。
+> - **守卫边界**：源码扫描守卫可被动态构造绕过（`getattr(doc, "extracted"+"_fields")`、`importlib` 实测不命中）——
+>   E5.3 扩面时须在提交说明写明。
+
 ## Task E4.2：实现页级基础证据采集
 
 **目标**：每页都有处理状态和可恢复 checkpoint。
