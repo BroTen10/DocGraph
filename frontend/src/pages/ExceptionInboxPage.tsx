@@ -53,15 +53,29 @@ import RuleFindingDiff, { formatDetailValue } from '../components/RuleFindingDif
 
 const { Text, Paragraph } = Typography
 
-/** 需求 ④ 的六个动作 → 中文（**只用于展示**；可选动作一律来自 `allowed_actions`）。 */
+/** 需求 ④ 的六个动作 + E6.3 新增三个 → 中文（**只用于展示**；可选动作一律来自 `allowed_actions`）。 */
 const ACTION_LABELS: Record<string, string> = {
   accept_auto_fix: '采纳自动修复',
   manual_ast_patch: '人工改判（补丁）',
   edit_source: '编辑原文',
-  provide_term: '提供术语解释',
+  provide_term: '提供术语解释 / 选定规范字段',
   waive: '风险豁免',
   reject: '拒绝',
+  // E6.3 C5：③ 的 provide_term 与 undo、以及本体面的新动作（逐字映射，不新增判据）
+  new_provisional: '作为新概念（provisional）',
+  request_sample: '请求补样例',
+  undo: '撤销上次裁决',
 }
+
+/**
+ * ⑧ 的**语义拉伸注记**（E6.2 登记，E6.3 C5 必办；**逐字**，不修饰、不隐藏）。
+ *
+ * 该来源今天**没有**原始生产者：`sources[]` 报 0 条目 + `no_producer`，投影出来的是
+ * `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实**。必须写在
+ * **来源筛选 label** 与**来源报告卡**两处，否则人会把它读成"知识晋升失败已归零"。
+ */
+export const KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH =
+  '该源 0 条目 + `no_producer`；显示的是 `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实**（语义拉伸），不是知识晋升失败的原始生产者'
 
 const REVIEW_SOURCES = [
   'review_evidence_gap',
@@ -133,6 +147,46 @@ function revalidatePlan(
 /** 后端无 `response_model` ⇒ 缺失字段显示"—（后端未返回）"，**不拿 false 充数**。 */
 function rawField(value: unknown): string {
   return value === undefined || value === null ? '—（后端未返回）' : String(value)
+}
+
+/**
+ * ③ 的冲突字段清单（`source_ref.rule_fields`，后端投影的**冲突字段**选择器来源）。
+ *
+ * 取不到就**不提供选项**（`rule_field` 缺省 + `canonical` 缺省 ⇒ 后端 422），
+ * 绝不为"让弹窗看起来完整"而编造字段名。
+ */
+function fieldBindingRuleFields(item: ExceptionWorkItem): string[] {
+  const ref = (item.source_ref || {}) as Record<string, unknown>
+  const raw = ref.rule_fields
+  const fields = Array.isArray(raw) ? raw.map((value) => String(value)).filter(Boolean) : []
+  if (fields.length) return fields
+  return (item.candidates || [])
+    .map((row) => String((row as Record<string, unknown>).rule_field ?? ''))
+    .filter(Boolean)
+}
+
+/** ③ 无主键 ⇒ 必须回传 `source_ref.source_ref_digest`（服务端重算比对）。 */
+function fieldBindingDigest(item: ExceptionWorkItem): string {
+  return String(((item.source_ref || {}) as Record<string, unknown>).source_ref_digest ?? '').trim()
+}
+
+/**
+ * ③ 的**适用范围**候选：**只读后端投影** `source_ref.allowed_scopes`（E6.3 C2 闭集）。
+ *
+ * 前端不写死 `doc_type`——闭集由 `field_binding_service.BINDING_SCOPES` 决定并经投影带上来；
+ * 投影缺失（老后端/异常载荷）才回退成 `['doc_type']`（引擎唯一读取的粒度）。
+ */
+function fieldBindingAllowedScopes(item: ExceptionWorkItem): string[] {
+  const ref = (item.source_ref || {}) as Record<string, unknown>
+  const raw = ref.allowed_scopes
+  const scopes = Array.isArray(raw) ? raw.map((value) => String(value)).filter(Boolean) : []
+  return scopes.length ? scopes : ['doc_type']
+}
+
+/** 适用范围选项文案：`doc_type` 有白话解释，其余**原样**（不替后端编语义）。 */
+function scopeOptionLabel(scope: string): string {
+  if (scope === 'doc_type') return 'doc_type（本类型全部规则共用；引擎唯一读取的粒度）'
+  return `${scope}（后端投影的适用范围）`
 }
 
 function rawBool(value: unknown): string {
@@ -227,6 +281,9 @@ export default function ExceptionInboxPage() {
   const [resolveAction, setResolveAction] = useState<string | undefined>(undefined)
   const [resolveRationale, setResolveRationale] = useState('')
   const [resolveCanonical, setResolveCanonical] = useState('')
+  // E6.3 C5：③ 的规范字段选择器与适用范围（只给 `doc_type`；别的值后端 422 binding_scope_unsupported）
+  const [resolveRuleField, setResolveRuleField] = useState<string | undefined>(undefined)
+  const [resolveScope, setResolveScope] = useState<string>('doc_type')
   const [resolveVerdict, setResolveVerdict] = useState<string | undefined>(undefined)
   const [resolveFields, setResolveFields] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -364,6 +421,9 @@ export default function ExceptionInboxPage() {
     )
     setResolveRationale('')
     setResolveCanonical('')
+    setResolveRuleField(undefined)
+    // 默认选中后端投影的第一个适用范围（不写死 doc_type；投影缺失时才回退）
+    setResolveScope(fieldBindingAllowedScopes(item)[0])
     setResolveVerdict(undefined)
     setResolveFields('')
     setActionError(null)
@@ -402,6 +462,32 @@ export default function ExceptionInboxPage() {
       rationale: { summary: resolveRationale.trim() },
     }
     if (resolveAction === 'provide_term') payload.canonical = resolveCanonical.trim() || null
+    // ③ 无主键来源：必须回传 source_ref_digest（后端重算比对，缺 ⇒ 422 source_ref_required）；
+    // 规范字段走显式 rule_field 选择器 + 适用范围（只给 doc_type）——**绝不传别名清单**。
+    if (String(item.source) === 'field_binding_conflict') {
+      const digest = fieldBindingDigest(item)
+      if (!digest) {
+        setActionError(
+          '该来源没有主键：source_ref.source_ref_digest 缺失 ⇒ 后端必然 422 source_ref_required，本页不提交',
+        )
+        return
+      }
+      payload.source_ref = { source_ref_digest: digest }
+      if (resolveAction === 'provide_term') {
+        if (!resolveRuleField) {
+          setActionError(
+            '请从冲突字段清单里选一个规范字段（后端 rule_field/canonical 都缺 ⇒ 422 action_payload_invalid）',
+          )
+          return
+        }
+        payload.rule_field = resolveRuleField
+        // 适用范围**只**从后端投影的 `allowed_scopes` 里选（前端不写死；投影空则回退 doc_type）。
+        // 不在闭集内的值后端 422 `binding_scope_unsupported` ⇒ 本页不提供这种选项。
+        payload.scope = resolveScope || fieldBindingAllowedScopes(item)[0]
+        // ③ 用 rule_field 表达选择，不再传 canonical（避免两个字段同时出现歧义）
+        payload.canonical = null
+      }
+    }
     if (resolveAction === 'manual_ast_patch' && REVIEW_SOURCES.includes(String(item.source))) {
       if (!resolveVerdict) {
         setActionError('人工改判必须给出结论（pass / fail / unverifiable）')
@@ -719,7 +805,26 @@ export default function ExceptionInboxPage() {
   ]
 
   const sourceColumns: ColumnsType<ExceptionSourceReport> = [
-    { title: '来源', dataIndex: 'source', key: 'source' },
+    {
+      title: '来源',
+      dataIndex: 'source',
+      key: 'source',
+      render: (value: unknown, report) => (
+        <Space direction="vertical" size={2}>
+          <Text>{String(value)}</Text>
+          {/* ⑧ 的语义拉伸：**逐字**写在来源报告卡里（与筛选 label 同一常量） */}
+          {report.source === 'knowledge_promotion_failure' && (
+            <Text
+              type="warning"
+              style={{ fontSize: 12 }}
+              data-testid="knowledge-promotion-semantic-stretch"
+            >
+              {KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}
+            </Text>
+          )}
+        </Space>
+      ),
+    },
     {
       title: '状态',
       dataIndex: 'status',
@@ -827,13 +932,21 @@ export default function ExceptionInboxPage() {
         extra={
           <Space>
             <Select
+              id="inbox-source-filter"
               aria-label="按来源筛选"
               style={{ width: 210 }}
               value={filters.source ?? ''}
               onChange={(value) => changeFilters({ ...filters, source: value || undefined })}
               options={[
                 { value: '', label: '全部来源' },
-                ...ALL_SOURCES.map((source) => ({ value: source, label: source })),
+                ...ALL_SOURCES.map((source) => ({
+                  value: source,
+                  // ⑧：只在 label 里逐字注明语义拉伸，value 仍是后端闭集原串（不改判据）
+                  label:
+                    source === 'knowledge_promotion_failure'
+                      ? `${source}｜${KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}`
+                      : source,
+                })),
               ]}
             />
             <Select
@@ -1362,6 +1475,7 @@ export default function ExceptionInboxPage() {
                 动作
               </Text>
               <Select
+                id="exception-resolve-action"
                 aria-label="处置动作"
                 style={{ width: '100%' }}
                 placeholder="请手动选择动作"
@@ -1384,7 +1498,8 @@ export default function ExceptionInboxPage() {
                 onChange={(event) => setResolveRationale(event.target.value)}
               />
             </div>
-            {resolveAction === 'provide_term' && (
+            {resolveAction === 'provide_term' &&
+              String(resolveTarget.source) !== 'field_binding_conflict' && (
               <div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   规范名（留空 ⇒ 后端按观察名建新概念；本页不传别名清单）
@@ -1394,6 +1509,66 @@ export default function ExceptionInboxPage() {
                   value={resolveCanonical}
                   onChange={(event) => setResolveCanonical(event.target.value)}
                 />
+              </div>
+            )}
+            {String(resolveTarget.source) === 'field_binding_conflict' && (
+              <div data-testid="field-binding-resolve-payload">
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      source_ref_digest（③ 无主键 ⇒ 随请求回传，服务端重算比对）
+                    </Text>
+                    <div>
+                      <Text code style={{ fontSize: 12 }}>
+                        {fieldBindingDigest(resolveTarget) || '—（后端未投影，无法处置）'}
+                      </Text>
+                    </div>
+                  </div>
+                  {resolveAction === 'provide_term' && (
+                    <>
+                      <div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          规范字段（选择器来源 = `source_ref.rule_fields` 冲突字段清单；
+                          本页不传别名清单）
+                        </Text>
+                        <Select
+                          id="field-binding-rule-field"
+                          aria-label="规范字段"
+                          style={{ width: '100%' }}
+                          placeholder="请选择要采纳的规范字段"
+                          value={resolveRuleField}
+                          onChange={setResolveRuleField}
+                          options={fieldBindingRuleFields(resolveTarget).map((field) => ({
+                            value: field,
+                            label: field,
+                          }))}
+                        />
+                        {fieldBindingRuleFields(resolveTarget).length === 0 && (
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            source_ref.rule_fields 为空 ⇒ 没有可选项（不编造字段名）
+                          </Text>
+                        )}
+                      </div>
+                      <div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          适用范围（scope；选项**逐字来自后端** source_ref.allowed_scopes，
+                          不在闭集内的值后端 422 `binding_scope_unsupported`）
+                        </Text>
+                        <Select
+                          id="field-binding-scope"
+                          aria-label="适用范围"
+                          style={{ width: '100%' }}
+                          value={resolveScope}
+                          onChange={setResolveScope}
+                          options={fieldBindingAllowedScopes(resolveTarget).map((scope) => ({
+                            value: scope,
+                            label: scopeOptionLabel(scope),
+                          }))}
+                        />
+                      </div>
+                    </>
+                  )}
+                </Space>
               </div>
             )}
             {resolveAction === 'manual_ast_patch' && REVIEW_SOURCES.includes(String(resolveTarget.source)) && (

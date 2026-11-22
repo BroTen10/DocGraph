@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import ExceptionInboxPage, { describeValidationFailure } from './ExceptionInboxPage'
+import { listSelectOptions, pickSelectOption } from '../test/antdSelect'
+import ExceptionInboxPage, {
+  describeValidationFailure,
+  KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH,
+} from './ExceptionInboxPage'
 import type {
   ExceptionCluster,
   ExceptionInboxListResponse,
@@ -1005,5 +1009,344 @@ describe('T16/T17 空集与审计', () => {
     expect(screen.getByText('审计历史计数口径（后端值）')).toBeInTheDocument()
     // 未重验时详情里的失败验证点如实说明
     expect(screen.getByText('尚未重验（处置后会自动重验一次）。')).toBeInTheDocument()
+  })
+})
+
+// ============================================================================
+// Task E6.3 C5：③ 的处置载荷（source_ref_digest + rule_field + scope）与 ⑧ 的语义拉伸注记
+// ============================================================================
+
+const FIELD_BINDING_ITEM_ID = 'wi1:field_binding_conflict:示例单据|合计'
+const FIELD_BINDING_DIGEST = 'digest-3f2a'
+
+function makeFieldBindingItem(overrides: Partial<ExceptionWorkItem> = {}): ExceptionWorkItem {
+  return makeItem({
+    source: 'field_binding_conflict',
+    work_item_id: FIELD_BINDING_ITEM_ID,
+    subject_token: '示例单据|合计',
+    reason_code: 'field_binding_conflict',
+    cluster_key: 'cluster-3',
+    allowed_actions: ['provide_term'],
+    recommended_action: 'provide_term',
+    source_ref: {
+      doc_type: '示例单据',
+      doc_key: '合计',
+      rule_fields: ['金额', '价税合计'],
+      binding_ids: ['b-1', 'b-2'],
+      source_ref_digest: FIELD_BINDING_DIGEST,
+      registry_alias: null,
+      prior_decision: null,
+      allowed_scopes: ['doc_type'],
+    },
+    candidates: [
+      { rule_field: '金额', binding_id: 'b-1', evidence_count: 3, status: 'observed', origin: 'binding_row' },
+      { rule_field: '价税合计', binding_id: 'b-2', evidence_count: 1, status: 'observed', origin: 'binding_row' },
+    ],
+    ...overrides,
+  })
+}
+
+/** 打开某条目处置弹窗（不提交）。 */
+async function openResolveDialog() {
+  await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+  return screen.findByRole('dialog')
+}
+
+
+describe('T18/T19 ③ 冲突绑定的处置载荷（E6.3 C5）', () => {
+  it('T18 provide_term：回传 source_ref_digest + rule_field 选择器；scope 只给 doc_type', async () => {
+    const item = makeFieldBindingItem()
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({
+            cluster_key: 'cluster-3',
+            sources: ['field_binding_conflict'],
+            recommended_action: 'provide_term',
+            common_actions: ['provide_term'],
+            work_item_ids: [FIELD_BINDING_ITEM_ID],
+          }),
+        ],
+      }),
+    )
+    mocks.resolve.mockResolvedValue({
+      ...resolveOk(item, 'provide_term'),
+      status: 'merged',
+      dispatched: [
+        {
+          channel: 'field_binding_service.resolve_binding_conflict',
+          doc_type: '示例单据',
+          doc_key: '合计',
+          rule_field: '金额',
+          scope: 'doc_type',
+          excluded: ['价税合计'],
+        },
+      ],
+    })
+    renderPage()
+
+    const dialog = await openResolveDialog()
+    // 动作由 recommended_action 预选（它在 allowed_actions 内）
+    expect(within(dialog).getByText(/后端允许：provide_term/)).toBeInTheDocument()
+    // ③ 无主键 ⇒ digest 必须可见并随请求回传
+    expect(within(dialog).getByTestId('field-binding-resolve-payload')).toHaveTextContent(
+      FIELD_BINDING_DIGEST,
+    )
+    // 规范字段选择器：选项**逐字**来自 source_ref.rule_fields（不是别名字段）
+    const ruleFieldCombobox = within(dialog).getByRole('combobox', { name: '规范字段' })
+    expect(await listSelectOptions(ruleFieldCombobox)).toEqual(['金额', '价税合计'])
+    await pickSelectOption(ruleFieldCombobox, '价税合计')
+    // 适用范围：选项**逐字**来自后端投影 source_ref.allowed_scopes（不是前端写死）
+    const scopeCombobox = within(dialog).getByRole('combobox', { name: '适用范围' })
+    expect(await listSelectOptions(scopeCombobox)).toEqual(['doc_type'])
+    await pickSelectOption(scopeCombobox, 'doc_type')
+
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '按证据数采纳金额')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+
+    const payload = mocks.resolve.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.action).toBe('provide_term')
+    expect(payload.source_ref).toEqual({ source_ref_digest: FIELD_BINDING_DIGEST })
+    expect(payload.rule_field).toBe('价税合计')
+    expect(payload.scope).toBe('doc_type')
+    expect(payload.canonical).toBeNull()
+    // 面枚举（Q7 第四层）：请求体永不出现别名/绑定字段
+    const keys = Object.keys(payload)
+    expect(keys.filter((key) => ['aliases', 'field_aliases', 'alias_list'].includes(key))).toEqual([])
+    expect(keys.filter((key) => key.startsWith('alias'))).toEqual([])
+  })
+
+  it('T18b digest 缺失 ⇒ 前端如实拦下且不发请求（后端必然 422 source_ref_required）', async () => {
+    const item = makeFieldBindingItem({ source_ref: { doc_type: '示例单据', doc_key: '合计' } })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({
+            cluster_key: 'cluster-3',
+            sources: ['field_binding_conflict'],
+            recommended_action: 'provide_term',
+            common_actions: ['provide_term'],
+            work_item_ids: [FIELD_BINDING_ITEM_ID],
+          }),
+        ],
+      }),
+    )
+    renderPage()
+
+    const dialog = await openResolveDialog()
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '试图提交')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+    expect(await within(dialog).findByText(/source_ref_digest 缺失/)).toBeInTheDocument()
+    expect(mocks.resolve).not.toHaveBeenCalled()
+  })
+
+  it('T18c 适用范围回退：后端未投影 allowed_scopes ⇒ 回退到 doc_type（仍只一项）', async () => {
+    const item = makeFieldBindingItem({
+      source_ref: {
+        doc_type: '示例单据',
+        doc_key: '合计',
+        rule_fields: ['金额'],
+        source_ref_digest: FIELD_BINDING_DIGEST,
+        // 故意**不带** allowed_scopes（老后端/异常载荷）
+      },
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({
+            cluster_key: 'cluster-3',
+            sources: ['field_binding_conflict'],
+            recommended_action: 'provide_term',
+            common_actions: ['provide_term'],
+            work_item_ids: [FIELD_BINDING_ITEM_ID],
+          }),
+        ],
+      }),
+    )
+    mocks.resolve.mockResolvedValue({ ...resolveOk(item, 'provide_term'), status: 'merged' })
+    renderPage()
+
+    const dialog = await openResolveDialog()
+    const scopeCombobox = within(dialog).getByRole('combobox', { name: '适用范围' })
+    expect(await listSelectOptions(scopeCombobox)).toEqual(['doc_type'])
+    const ruleFieldCombobox = within(dialog).getByRole('combobox', { name: '规范字段' })
+    await pickSelectOption(ruleFieldCombobox, '金额')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '回退用例')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    expect((mocks.resolve.mock.calls[0][1] as Record<string, unknown>).scope).toBe('doc_type')
+  })
+
+  it('T18d 适用范围**由数据决定**：后端投影 [doc_type, rule] ⇒ 两个选项，选 rule 即传 rule', async () => {
+    const item = makeFieldBindingItem({
+      source_ref: {
+        doc_type: '示例单据',
+        doc_key: '合计',
+        rule_fields: ['金额'],
+        source_ref_digest: FIELD_BINDING_DIGEST,
+        allowed_scopes: ['doc_type', 'rule'],
+      },
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({
+            cluster_key: 'cluster-3',
+            sources: ['field_binding_conflict'],
+            recommended_action: 'provide_term',
+            common_actions: ['provide_term'],
+            work_item_ids: [FIELD_BINDING_ITEM_ID],
+          }),
+        ],
+      }),
+    )
+    mocks.resolve.mockResolvedValue({ ...resolveOk(item, 'provide_term'), status: 'merged' })
+    renderPage()
+
+    const dialog = await openResolveDialog()
+    const scopeCombobox = within(dialog).getByRole('combobox', { name: '适用范围' })
+    // 前端没有写死 doc_type：后端投影什么就出现什么
+    expect(await listSelectOptions(scopeCombobox)).toEqual(['doc_type', 'rule'])
+    await pickSelectOption(scopeCombobox, 'rule')
+    const ruleFieldCombobox = within(dialog).getByRole('combobox', { name: '规范字段' })
+    await pickSelectOption(ruleFieldCombobox, '金额')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '按后端投影选 rule')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    expect((mocks.resolve.mock.calls[0][1] as Record<string, unknown>).scope).toBe('rule')
+  })
+
+  it('T19 已有裁决 ⇒ allowed_actions 含 undo；中文名按动作逐字映射，undo 不传 rule_field', async () => {
+    const item = makeFieldBindingItem({
+      allowed_actions: ['provide_term', 'undo'],
+      source_ref: {
+        doc_type: '示例单据',
+        doc_key: '合计',
+        rule_fields: ['金额', '价税合计'],
+        source_ref_digest: FIELD_BINDING_DIGEST,
+        prior_decision: { candidate_id: 'cand-prior', action: 'provide_term' },
+        allowed_scopes: ['doc_type'],
+      },
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({
+            cluster_key: 'cluster-3',
+            sources: ['field_binding_conflict'],
+            recommended_action: 'provide_term',
+            common_actions: ['provide_term', 'undo'],
+            work_item_ids: [FIELD_BINDING_ITEM_ID],
+          }),
+        ],
+      }),
+    )
+    mocks.resolve.mockResolvedValue({
+      ...resolveOk(item, 'undo'),
+      status: 'provisional_active',
+      dispatched: [{ channel: 'field_binding_service.undo_binding_conflict', removed: ['金额'], restored_binding_ids: ['b-1'] }],
+    })
+    renderPage()
+
+    const dialog = await openResolveDialog()
+    const actionCombobox = within(dialog).getByRole('combobox', { name: '处置动作' })
+    // 可选动作**逐字** = 后端 allowed_actions（两个，不多不少）
+    expect(await listSelectOptions(actionCombobox)).toEqual(['provide_term', 'undo'])
+    await pickSelectOption(actionCombobox, 'undo')
+    // 中文名按动作逐字映射（选中后控件显示 label；不新增判据）
+    await waitFor(() =>
+      expect(screen.getAllByText('撤销上次裁决（undo）').length).toBeGreaterThan(0),
+    )
+    // undo 不需要规范字段选择器，但 digest 仍回传
+    expect(within(dialog).queryByRole('combobox', { name: '规范字段' })).not.toBeInTheDocument()
+    expect(within(dialog).getByTestId('field-binding-resolve-payload')).toHaveTextContent(
+      FIELD_BINDING_DIGEST,
+    )
+
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '重选规范字段')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    const payload = mocks.resolve.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.action).toBe('undo')
+    expect(payload.source_ref).toEqual({ source_ref_digest: FIELD_BINDING_DIGEST })
+    expect(payload.rule_field).toBeUndefined()
+    expect(payload.scope).toBeUndefined()
+  })
+})
+
+describe('T20 ⑧ knowledge_promotion_failure 的语义拉伸注记（逐字，两处）', () => {
+  it('T20 来源筛选 label 与来源报告卡都逐字注明；原串保持原文', async () => {
+    mocks.listInbox.mockResolvedValue(
+      makePayload({ sources: [ruleSourceReport, knowledgeNoProducerReport] }),
+    )
+    renderPage()
+
+    // ① 来源报告卡（sources[] 原样表）：注记紧跟在来源名旁
+    const note = await screen.findByTestId('knowledge-promotion-semantic-stretch')
+    expect(note).toHaveTextContent(KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH)
+    expect(KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH).toBe(
+      '该源 0 条目 + `no_producer`；显示的是 `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实**（语义拉伸），不是知识晋升失败的原始生产者',
+    )
+
+    // ② 来源筛选 label：value 仍是后端闭集原串，label 逐字带上注记
+    await pickSelectOption(
+      screen.getByRole('combobox', { name: '按来源筛选' }),
+      'knowledge_promotion_failure',
+    )
+    await waitFor(() =>
+      expect(
+        screen.getAllByText(
+          `knowledge_promotion_failure｜${KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}`,
+        ).length,
+      ).toBeGreaterThan(0),
+    )
+    // 其余来源的 label 不被污染（不会挂上注记）
+    expect(
+      screen.queryByText(`rule_finding｜${KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}`),
+    ).toBeNull()
+    // 筛选真的按后端闭集原串发出去（value 没被 label 污染）
+    await waitFor(() =>
+      expect(
+        mocks.listInbox.mock.calls[mocks.listInbox.mock.calls.length - 1]?.[0],
+      ).toMatchObject({ source: 'knowledge_promotion_failure' }),
+    )
+  })
+})
+
+describe('T21 ② 跨页身份串与本体卡片一致', () => {
+  it('T21 wi1:ontology_collision:<candidate.id> 在收件箱逐字可见（与卡片同一字符串）', async () => {
+    const item = makeItem({
+      source: 'ontology_collision',
+      work_item_id: ONTOLOGY_ITEM_ID,
+      subject_token: 'cand-1',
+      source_ref: { candidate_id: 'cand-1', ontology_kind: 'doc_type' },
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [
+          makeCluster({ sources: ['ontology_collision'], work_item_ids: [ONTOLOGY_ITEM_ID] }),
+        ],
+      }),
+    )
+    mocks.get.mockResolvedValue({
+      item,
+      cluster: null,
+      cluster_size: 1,
+      counts_exact: false,
+      mode: 'on',
+      shadow: false,
+    })
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: /^详\s*情$/ }))
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith('wi1:ontology_collision:cand-1'))
+    expect(await screen.findByText('wi1:ontology_collision:cand-1')).toBeInTheDocument()
   })
 })
