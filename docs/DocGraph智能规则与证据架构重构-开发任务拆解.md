@@ -2244,7 +2244,7 @@ intent 需要证据
 人工动作写 Resolution，服务生成 alias/binding 数据；UI 不提供裸别名表编辑作为主流程。
 
 >
-> **进度记录（2026-11-23，后端部分完成，前端待做 ⇒ 本 Task 尚未完成，故不勾选）**：
+> **完成记录（2026-11-23）**：前端 C4/C5 已补齐，本 Task 完成。commit `7225c7f`（后端 C1）、`132fc05`（后端 C2）、`7a3b934`（后端 C3）、`6582ee1`（前端 C4）、`c65abf8`（前端 C5）。**`[x]` 即五动作与铁律均已落地。**
 > commit `7225c7f`（C1 服务与八处缺陷）、`132fc05`（C2 字段绑定例外）、`7a3b934`（C3 契约与闸门）。
 > 改 `ontology_resolver.py`、`check_intent_service.py`、`field_binding_service.py`、`exception_inbox_service.py`、
 > `review_judge.py`、`routers/ontology_candidates.py`、`routers/exceptions.py`、`schemas/exception_inbox.py`；
@@ -2293,6 +2293,26 @@ intent 需要证据
 > **E8** `off` 档仍可写本体（与 shadow 的不对称）与 `audit_logs` 无索引。
 > **如实登记的边界**：`existing_mapping_differs` **生产不可达**（与 `conflict_group` 同源同一次 DB 状态，先被后者命中；
 > **该情形现在进 ③ 收件箱，更好**）⇒ docstring 已改为**不再宣称"三处静默路径全部生产可达"**；
+
+>
+> **前端补充（C4/C5，`6582ee1`/`c65abf8`）**：新增 `components/OntologyResolutionCard.tsx`（嵌入 `DocTypesPage` 可展开行 + `CheckIntentsPage` 页面级）
+> 与"**面枚举断言**"（Q7 第四层）；收件箱 ③ 补 `source_ref_digest` + `rule_field` 选择器；⑧ 语义拉伸注记两处逐字。
+> `npm --prefix frontend test -- --run` → **21 files / 200 passed**（E6.3 前 19/160）；`npm run build` 通过；`git diff --stat -- backend` = **0 个文件**。
+> 前端独立 Reviewer 结论：**通过（未发现阻塞问题）**（12 条自建探针）。2 项已修：
+> **面枚举的"防空转"原是全局计数 ⇒ 删掉整面仍全绿**（已改**逐面非空 + 面名逐字固定**，**删面即红**）；
+> 边界口径原写"无论在哪一面"**偏宽**（已扩面 5→9 并**如实收窄声明**）。
+> 另修 4 项：`scope` 改为**读后端 `allowed_scopes`**（**让数据决定可选项**）、`promoted_alias` **真的渲染**（Q1 的产物视图）、
+> `readOnly` 死参数真的用上 / `destroyOnClose` 废弃 API / `rowKey` 撞 key、脆弱断言改 **ARIA/键盘语义**（不依赖 rc-select 内部 class）。
+>
+> **`reject` 前端必填理由（后端可空）—— 有意从严，登记为偏离**：动作仍在 `allowed_actions` 内、未被隐藏 ⇒ **不构成红线 1**；
+> 但"**拒绝一条知识却不写理由**"正是日后最会后悔的那种负知识，故从严。后端 `reason` 可空的兜底行为未被前端依赖。
+>
+> **`testTimeout` 20000→30000 —— Lead 接受，登记为环境放宽而非掩盖**：审查者实测 20s 下**恰好 1 条超时**
+> （`OntologyAliasReadonly.test.tsx` 的检查项用例，逐字符 `userEvent.type`），卡片成本 ≈1.7s，
+> 且**证明无多余请求、无重渲染风暴、无重挂载**。**后续**：把该用例改为一次性 `change`/paste 夺回余量，**不再加超时**（登记）。
+>
+> **残留风险（如实登记）**：② 的身份串 `wi1:ontology_collision:<candidate.id>` 在**前端与后端测试里各只钉一次字面量**
+> ⇒ **后端改格式不会让这两条测试变红**（跨页一致性目前靠约定而非机械联动）。
 > 键口径三套（写入 `normalize_field_name`／判据**原始 `doc_key`**／索引 `fold_name`）在 doc_key 含大小写/标点时可能漏判。
 ## Task E6.4：拆开规则内容、执行态、缺陷和 waiver
 
