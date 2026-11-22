@@ -1570,12 +1570,64 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **质量门**：
 
-- [ ] 页数/渲染完整性。
-- [ ] 空白区域和文本覆盖异常。
-- [ ] 本地 OCR 与 VLM 对关键数字、日期、币种 token 的差异。
-- [ ] 输出截断、未处理区域、低置信区域。
-- [ ] 多页同字段冲突。
-- [ ] 产生通用 anomaly，不手写“备注栏/美元/某单据”分支。
+- [x] 页数/渲染完整性。
+- [x] 空白区域和文本覆盖异常。
+- [x] 本地 OCR 与 VLM 对关键数字、日期、币种 token 的差异。
+- [x] 输出截断、未处理区域、低置信区域。
+- [x] 多页同字段冲突。
+- [x] 产生通用 anomaly，不手写“备注栏/美元/某单据”分支。
+
+> **完成记录（2026-11-22）**：commit `9059743`（五条质量门）、`a649725`（接线与页级归一修复）。
+> 新增 `services/evidence_quality_gate.py`、`tests/test_evidence_quality_gate.py`（58）；
+> 改 `models/evidence.py`（+四码与通用码词表，**不加列**）、`settings_service.py`（+4 个 KNOB 新分组"证据质量门"）、
+> `ocr_task_service.py`（2 处调用点）、`evidence_ingest_service.py`、`evidence_projection.py`。
+> **零迁移、零新表、零新列、零新开关**；前端零改动。
+> 全量 `pytest tests -q` → **1694 passed / 15 skipped**（E4.3 前 1636/15）。
+> 独立 Reviewer 结论：**有条件通过（未发现阻塞问题）**，3 项必修 + 4 项清理已全部处理。
+>
+> **先纠正任务书的三处前提（实读核证）**：`models/evidence.py` **没有** `QUALITY_FLAG_CODES`（全仓零命中）；
+> `document_pages` **没有** `quality_flags` 列（E4.1 只落了 `quality` JSONB 且是**内容列**，
+> ORM + DB 触发器双重冻结）⇒ 四码今天**只存在于黄金集 manifest**；本任务需**自建词表与落点**。
+> 计划书也**没有 E4.5**（只有 E4.1–E4.4）。
+>
+> **原始目标场景的取证**：**"本地 OCR 看到但 VLM 没返回"今天是静默的**——本地 OCR 文本**只用于 bbox/行序**
+> （`spans_px = _line_spans_px(...)`），**从不作为文本或字段来源**；VLM 该页返回空文本时本地 OCR **不会补位**；
+> 且**没有任何代码把两者对照**。实测目标场景（本地行 `备注：共计美元 USD 1,234.50`、VLM 文本空、字段空）现在产出
+> `token_coverage_gap@1` warning + `decision=awaiting_evidence` + `token_gaps[].fact_state="not_found"`，且该 span **逐字入库**。
+>
+> **五条门**：① 页数/渲染完整性；② 空白与文本覆盖（覆盖率 vs **同文档中位数**，单页跳过）；
+> ③ 本地 OCR 与 VLM 的关键 token 差异；④ 截断/未处理/低置信；⑤ 多页同字段冲突。
+> **零业务词表**：③ 用**纯形态闭集**（date/金额/币种，复用 `rule_ir` 的"3 位大写＝币种形态"语义），
+> 非 ASCII 白名单**只有** `年月日` + 币符，**禁 import** 四个历史硬编码模块（AST 守卫 + 植入探针反证，3531 个字面量违规 0）。
+> **比较侧归一化只用于比较**（NFKC/空白折叠/Decimal/ISO），**证据侧 `span.text` 永远逐字**。
+> **裸整数不是关键 token**；歧义上下文**不报**。
+>
+> **纪律**：**未登记码 ⇒ `info` ⇒ 不进 `anomalies[]` 只计数**（**新码零改动生效**）；
+> **"没查过" ≠ "票面没有"**——`gate_ran=False` 或任何缺失类结论 ⇒ **`decision` 强制 `awaiting_evidence`，绝不 ready**。
+> **明确禁止为迁就黄金期望而关掉门③**：审查者另造"应当报警而黄金没期望"的场景，门**仍然报警**（无放水反证）。
+> 结果落 `ocr_runs.stats["quality"]`（**绝不写** `document_pages.quality`）；
+> `EVIDENCE_TABLES=10`/`TRIGGER_SPECS=5`/`ALL_TRIGGER_SPECS=6`/`MODE_KEYS=10` **四个既有断言全部未改**。
+>
+> **审查指出并已修的关键一条**：门③"未评"仍可**回落 `ready`**（重算/续跑档不传 `page_texts` 时）——
+> 这违反 Q8 的裁决。已新增第 6 个 incomplete reason `token_comparison_not_evaluated`，
+> 并让重算档从**投影的 marker 回填**逐页原文（**`text_sha256` 校验相符才回填**，否则宁可"没查过"）；
+> 这同时修掉"续跑档 done 页读了却没人评"的少评。
+>
+> **顺带修掉一个 E4.2 真实缺陷**：`ingest_after_legacy` 把**文档级**归一值灌进**有页级字段**的页 ⇒
+> 既**伪造"这一页看到了这个值"**（`raw_text` 是本页的、`normalized_value` 是别页的），
+> 又让**门⑤ 在 shadow 档永远看不见冲突**。已改为语义自明写法并补回归（此前全库**无任何测试**断言这一点）。
+>
+> **登记给后续 Task**：
+> - **E0.2 owner**：`tests/golden/manifest.yaml` 目前**没有 `allowed_extra` 字段** ⇒ 门一旦在真实夹具上产出通用形态码，
+>   黄金比较**无处登记**（本轮未改 manifest）。
+> - **E4.5（新登记）**：`word`/`cell` 粒度 span 与 `table_regions`/`table_cells`、**表格抽取**、**XLSX 进 OCR**（`page_kind='sheet'` 今天根本不产生）。
+>   理由：E4.3 的验收是五条门；表格抽取是另一个数量级。**门算法只读 span/region 而不假设 kind** ⇒ `kind='cell'` 与 `table_regions` 出现即自动纳入 ②③④，**零后续改动**。
+> - **E5**：门③ 的两条**检出面边界**（VLM 原文**任意位置**出现同值即视为覆盖 ⇒ 会掩盖"值在、位置错/该抽未抽"；
+>   本地 token 出现在 VLM 原文而**结构字段为空**时门③ **不报**——属 E5 的字段抽取缺口）；投影缺失的存量文档续跑仍会落"未评"
+>   ⇒ 读路径应按 bundle 组装、不再依赖门自证回填。E5.4 消费 `decision`/`blocking_codes()`，E5.2 消费 `reread_pages()`；
+>   **门不发起重读 run**；E5 若自行写 canonical **必须复用** `upsert_conflicting_canonical_fact`（否则撞 active 唯一索引）。
+> - **E8**：`stats.quality` 无按页/按码 SQL 索引（异常量或查询需求上升时升级为第 11 张追加型表，需同时改三处他人冻结断言）；
+>   **低于 `min_confidence=0.35` 的本地行不入库** ⇒ 门③ 的死角（可选 E4.5 补计数）。
 
 ## Task E4.4：存量文档证据回填
 
