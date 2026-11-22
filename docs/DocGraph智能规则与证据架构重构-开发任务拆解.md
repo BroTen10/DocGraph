@@ -2167,13 +2167,59 @@ intent 需要证据
 
 **UI 要求**：
 
-- [ ] 顶部只显示需人决策数，自动处理显示摘要。
-- [ ] 按语义簇显示“37 条同类，只需决策一次”。
-- [ ] 展示原文↔候选 AST 差异、失败验证点，不要求通读全部 JSON。
-- [ ] 动作：采纳自动修复、退回重编译、提供术语解释、编辑原文、风险豁免、拒绝。
-- [ ] bulk action 仅允许同 cluster、同推荐动作、同风险等级；可排除个例。
-- [ ] 操作后自动 revalidate；验证失败不能进入 accepted。
-- [ ] 支持撤销尚未发布的 Resolution。
+- [x] 顶部只显示需人决策数，自动处理显示摘要。
+- [x] 按语义簇显示“37 条同类，只需决策一次”。
+- [x] 展示原文↔候选 AST 差异、失败验证点，不要求通读全部 JSON。
+- [x] 动作：采纳自动修复、退回重编译、提供术语解释、编辑原文、风险豁免、拒绝。
+- [x] bulk action 仅允许同 cluster、同推荐动作、同风险等级；可排除个例。
+- [x] 操作后自动 revalidate；验证失败不能进入 accepted。
+- [~] 支持撤销尚未发布的 Resolution。
+
+> **完成记录（2026-11-23）**：commit `7d179dd`（契约镜像与客户端 C1）、`081b0af`（差异组件 C2）、`527bf44`（页面与路由 C3–C4）。
+> 新增 `pages/ExceptionInboxPage.tsx`、`components/RuleFindingDiff.tsx` 及各自测试；改 `types.ts`、`api/client.ts`、
+> `App.tsx`、`layouts/AppLayout.tsx`、`auth/permissions.ts`。**零后端改动**（`git diff --stat` 0 个 `backend/**`）、**零新依赖**。
+> 全量 `npm --prefix frontend test -- --run` → **19 files / 160 passed**（E6.2 前 17/111）；`npm run build` 通过。
+> 独立 Reviewer 结论：**有条件通过**（2 项阻塞已修）。
+>
+> **`[~]` = 部分满足，不得视为已完成**（见下方"部分未满足"一节）。
+>
+> **关键设计**：
+> 1. **置顶完整性横幅在任何条目可见之前**（E6.1 硬要求）——否则"只渲染 `items` 会把 `no_producer` 读成没问题"，
+>    而**这正是收件箱最危险的失效模式**；`no_producer`/`unavailable`/`truncated_sources` 三条告警带**后端原文**。
+> 2. **不显示"自动处理 N 条"**（**没有字段可依据**——`scanned - items` 的差额是 ① 的联动合并、**或同槽位/同 need 折叠**、
+>    以及每源 top-K 截断）⇒ 写死口径"**未入箱 ≠ 自动处理**"；`counts_exact=false` 常驻；**`sources[].items` 不得求和当总数**。
+> 3. **按钮集合 = `item.allowed_actions` 逐字**（后端 `not in allowed_actions ⇒ 422`）；**前缀全部只读展示后端值**，前端**绝不自算**。
+> 4. **`shadow` ⇒ 只读横幅 + 禁用全部写操作，但列表与详情照常渲染**（影子档的意义就是可预读）；**`off` ⇒ 整页"未启用"态**。
+> 5. **验证失败不得 accepted**：红条 + `failed_stages` 表 + 条目移除 + 回执；**`reopen_skipped` 时如实显示"未打回"**；
+>    `rerun` 的 **202 显示"已受理"而非"已完成"**。
+>
+> **审查打回的 2 项阻塞 —— 都是"界面在替后端说它没说过的话"**：
+> ① **`passed=false` 但后端未打回时，横幅仍断言"已回到 open、候选已降级"**（从不读 `reopened`/`candidate_demoted`，
+>    而**下一行描述里却打印** `reopened=false · candidate_demoted=false` —— **自相矛盾**）。后端**确实**会产出该组合
+>    （无 pending Resolution ⇒ `not_applicable`；候选未 `accepted` ⇒ `candidate_demoted=false`）。已改为**按字段分派**
+>    （打回与降级**各自成行**，字段缺失显示"—（后端未返回）"，**不再拿 `false` 充数**）。
+> ② **`atomic=true` 的 409 上 UI 自加"不可回滚"，与后端"已整体回滚"直接打架**（页面同时渲染两句相反的话）。已按 `atomic` 分派。
+>
+> **更正一条因果记录**：不是"最常见簇 `bulk_ready` 恒 false"，而是
+> **item 级恒 false（`recommended_action_not_allowed`）但簇级仍为 `true`**（`build_clusters` 的簇级 blockers 不含该码）
+> ⇒ **整簇按钮会出现、提交必在后端 409 且零写入**。**用后端簇级 `bulk_ready` 裁决没错，错的是因果记录**。
+> 本页已在簇卡片用后端值只读展示 **item 级** `bulk_ready`/`bulk_blockers` 便于提交前可见；**后端判据错位归 E6.1 登记**。
+>
+> **本轮如实登记的"部分未满足"（`[~]`）**：
+> - **需求 ⑦ 撤销：部分未满足。** 八个来源的 `allowed_actions` **均不含 `undo`**，且 `revalidate` **恒不返回 `pending`**
+>   （两条后端事实审查者已独立核证）⇒ 只有 ② 走**既有** ontology 端点，"**未消费即可撤销**"属**放宽但唯一可达**的表述；
+>   ①④⑤⑥⑦ 一律 disabled + Tooltip 原文，**未在 UI 或注释里假装支持**；"尚未发布"在收件箱侧**无字段可判定**。
+> - **需求 ③ 的"原文 ↔ 候选 AST 差异"无数据源**：`source_span`/`ast_diff` **全仓零生产者** ⇒ ① 如实降级并标注；
+>   真差异只在 ④（`raw_text` ↔ `normalized_value`），名字级在 ②。
+> - **需求 ④ 的"退回重编译"无对应动作**（`recompile`/`ast_patch` 不在 `FINDING_ACTIONS` 里）⇒ 只提示、**绝不映射**成别的动作（红线 1）。
+> - **需求 ① 的"自动处理摘要"无字段可依据** ⇒ 只渲染 `sources[]` 原样表 + 写死口径。
+>
+> **登记给后续 Task**：
+> - **E6.3/E6.4（后端）**：收件箱动作词表**缺 `undo`**（需求 ⑦ 的退出路径）；`revalidate` 端点**缺 `response_model`**（前端已有全可选类型兜底）；
+>   503 应透出 `reason`（当前只有 `inbox_disabled`，规则集白名单场景无法区分）。
+> - **E6.1（后端，登记项）**：`build_clusters` 的**簇级** blockers **缺 `recommended_action_not_allowed`**，
+>   而 item 级有 ⇒ 簇级 `bulk_ready=true` 但提交必 409，**判据错位**（本轮零后端改动）。
+> - **E6.3（前端契约）**：来源名旁注明 ⑧ 的**语义拉伸**（`alias_write_skipped` 挂在 `knowledge_promotion_failure` 名下）。
 
 ## Task E6.3：本体冲突、拒绝负知识与字段绑定治理
 
