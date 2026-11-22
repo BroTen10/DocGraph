@@ -6,7 +6,7 @@
 状态机（四路径）::
 
     observed → matched_existing        （唯一高置信 + 无冲突 ⇒ 自动沉淀别名）
-    observed → provisional_active → active   （观测数 + 独立来源数达标后晋升，不阻塞编译）
+    observed → provisional_active → active   （观测数 + 独立来源数达标后晋升；**不阻塞编译**）
     observed → escalated_collision → merged | new | rejected_tombstone
     observed → rejected_tombstone      （负知识：不建不升级，只 tombstone_hits+1）
 
@@ -17,6 +17,13 @@
    **删除/收紧一律放行**）。人只提供 Resolution，由服务生成数据变更。
 2. **解析器内不出现业务字面量 / 别名表**：五维召回的语料全部是入参（``ObservedRef`` /
    ``RecallTarget`` / ``Tombstone``），归一化只有一个入口 :func:`fold_name`。
+**发布门与"不阻塞编译"的关系（E6.3 复审裁决，行为变更已登记）**：``provisional_active``
+    **不阻塞编译**（阶段照跑、候选照记），但 E6.3 起发布门除状态外**还要求该 ref 的注册目标
+    存在且 ``active``**（见 :func:`ontology_publish_blockers_for_run` 的 ①b）。方向是刻意的：
+    人工裁决必须**真的解锁**（D2），但"解锁到一个引擎用不了的目标"比阻塞更糟——那会让规则
+    带着一个不可用概念发布出去。代价：field ref 的归属文档类型缺失/停用时，``provisional_active``
+    **由放行变为阻塞**（旧行为放行），已在 E6.3 完成记录里登记该行为变更与风险。
+
 3. **零歧义 ⇒ 零 LLM 调用**：LLM 只裁决歧义带（``floor ≤ top1 < auto`` 或边际不足），
    四值闭集 ``{match_existing, new_provisional, reject_tombstone, undecided}``；
    LLM 失败 / 漏答一律 blocking，**绝不冒充 matched_existing 或 novel**；只 upsert 不 delete。
@@ -38,7 +45,7 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -1080,6 +1087,34 @@ def _lifecycle_validation_error(message: str, *, code: str, details: Mapping[str
     return LifecycleValidationError(message, code=code, details=dict(details))
 
 
+def _field_alias_payload(
+    before_raw: Any, before_map: Mapping[str, str], after_map: Mapping[str, str]
+) -> dict[str, Any]:
+    """``field_aliases`` 的**保值**回写载荷（D3 修复）。
+
+    dict 形取值的条目（``{"field": "数量", "aggregate": "SUM"}``）里，``field`` 之外的键
+    （``aggregate`` 等）是**读侧语义**：旧实现一律 ``dict(after_map)`` 回写 ⇒ 只要写**任一**
+    字段别名，同表的 ``aggregate=SUM`` 全部静默丢失。这里逐条保留：
+
+    - 该别名的语义没变（``before_map[alias] == after_map[alias]``）⇒ **原值原样保留**；
+    - 语义变了（改指到别的规范字段）⇒ 保留其余键、只改 ``field``；
+    - 新增条目 / 原本是字符串 ⇒ 写成字符串（与既有形态一致）。
+    """
+
+    raw = dict(before_raw) if isinstance(before_raw, Mapping) else {}
+    payload: dict[str, Any] = {}
+    for alias, canonical in after_map.items():
+        original = raw.get(alias)
+        if isinstance(original, Mapping):
+            if before_map.get(alias) == canonical:
+                payload[alias] = dict(original)
+            else:
+                payload[alias] = {**dict(original), "field": canonical}
+        else:
+            payload[alias] = canonical
+    return payload
+
+
 def apply_alias_mutation(
     db: Any,
     *,
@@ -1133,7 +1168,8 @@ def apply_alias_mutation(
             },
         )
     if kind == "field":
-        row.field_aliases = dict(after_map)
+        # D3：``aggregate`` 等 dict 形语义**保值回写**（不是 ``dict(after_map)``）
+        row.field_aliases = _field_alias_payload(before_raw, before_map, after_map)
     else:
         row.aliases = list(after_map)
     try:
@@ -2008,6 +2044,80 @@ def _ref_payload(
     }
 
 
+@dataclass(frozen=True)
+class _PlannedRef:
+    """规划阶段的**逐 ref 结论**（落库阶段只读它，绝不复用循环外的游离变量）。
+
+    历史缺陷（E6.3 复审）：``self_canonical`` / ``self_registry_id`` / ``prior_observations``
+    曾由**规划循环**赋值、**落库循环**读取 ⇒ 落库时读到的永远是**本批最后一个 ref** 的值：
+    ``matched_canonical`` 被写成别的概念名（发布门误报），``observation_count`` 被写成别的
+    ref 的计数（概念**过早晋升 active 并建出 live 注册行**）。把它们钉进每一条 plan 记录里，
+    这类"陈旧变量"泄漏**由构造消除**，而不是靠人眼复查。
+    """
+
+    ref: ObservedRef
+    outcome: RecallOutcome
+    decision: ResolutionDecision
+    row: Any
+    self_canonical: str | None
+    self_registry_id: Any
+    prior_observations: int
+
+
+def _new_concept_registry_row(
+    db: Any, *, tenant_id: uuid.UUID, observed: ObservedRef
+) -> Any:
+    """``new_provisional`` / ``provide_term``（无 canonical）的注册行：**只复用 active**。
+
+    复审阻塞项（D4 残留）：``_ensure_registry_row`` 按 fold 复用**任何**非 rejected 同名行，
+    于是同一名字若已在 ``pending_review``，人工动作会"复用"它并把候选写成
+    ``matched_canonical`` 指向一个**不可用**的概念——动作承诺（"作为新概念 provisional"）
+    没有兑现，下游只能靠发布门 ①b 拦住。
+
+    这里把口径补齐（**只在本函数内**改变复用策略，自动路径 `resolve_observations` 不动）：
+
+    - ``active`` ⇒ 原样复用；
+    - ``pending_review`` ⇒ **人工动作即确认**：置为 ``active``（这正是"人工确认待审概念"）；
+    - ``rejected`` ⇒ **明确拒绝**（``ontology_target_rejected``）：绝不能靠一次"新建"动作
+      悄悄复活一条负知识，人应先撤销该拒绝（``undo``）或换一个规范名。
+    """
+
+    name = str(observed.observed_name or "").strip()
+    if observed.kind in ("doc_type", "check_intent"):
+        # ``_load_registry`` **跳过 rejected 行** ⇒ ``_ensure_registry_row`` 看不到它，
+        # 会尝试 INSERT 同名行并撞 ``uq_*_tenant_name``（Ungrouped IntegrityError ⇒ 502）。
+        # 所以拒绝态必须在建行之前按**精确名**先查一次。
+        exact = _find_registry_row(
+            db, tenant_id=tenant_id, kind=observed.kind, canonical=name, active_only=False
+        )
+        if exact is not None and str(exact.status) == "rejected":
+            raise _lifecycle_validation_error(
+                f"同名概念 {name!r} 已被拒绝（rejected）：不能借新建动作复活负知识；"
+                "请先 undo 该拒绝，或换一个规范名",
+                code="ontology_target_rejected",
+                details={"kind": observed.kind, "name": name},
+            )
+    created = _ensure_registry_row(
+        db,
+        tenant_id=tenant_id,
+        observed=observed,
+        registry=_load_registry(db, tenant_id),
+    )
+    status = str(getattr(created, "status", "") or "")
+    if created is None or not status or status == "active":
+        return created
+    if status == "rejected":
+        raise _lifecycle_validation_error(
+            f"同名概念 {str(getattr(created, 'name', '') or '')!r} 已被拒绝（rejected）："
+            "不能借新建动作复活负知识；请先 undo 该拒绝，或换一个规范名",
+            code="ontology_target_rejected",
+            details={"kind": observed.kind, "name": str(getattr(created, "name", "") or "")},
+        )
+    created.status = "active"
+    db.flush()
+    return created
+
+
 def resolve_observations(
     db: Any,
     *,
@@ -2054,7 +2164,7 @@ def resolve_observations(
         if str(field_name or "").strip():
             gap_fields.setdefault(fold_name(object_type), set()).add(str(field_name))
 
-    plans: list[tuple[ObservedRef, RecallOutcome, ResolutionDecision, Any]] = []
+    plans: list[_PlannedRef] = []
     findings: list[Mapping[str, Any]] = []
     if incomplete:
         # 漏检纪律：超限**绝不静默**——run 级 blocking Finding（Q6）
@@ -2157,23 +2267,34 @@ def resolve_observations(
                 ref, outcome, llm_verdict="match_existing", mapping_conflict=True
             )
             counts["conflicts"] += 1
-        plans.append((ref, outcome, decision, row))
+        plans.append(
+            _PlannedRef(
+                ref=ref,
+                outcome=outcome,
+                decision=decision,
+                row=row,
+                self_canonical=self_canonical,
+                self_registry_id=self_registry_id,
+                prior_observations=prior_observations,
+            )
+        )
 
     # ---- 歧义带：**单次** LLM 调用（零歧义 ⇒ 零调用） ----
-    ambiguous = [item for item in plans if item[2].action == "llm_required"]
+    ambiguous = [item for item in plans if item.decision.action == "llm_required"]
     llm_calls = 0
     if ambiguous:
         adjudication = adjudicate_ambiguous(
-            [(ref.ref_id, ref, outcome) for ref, outcome, _, _ in ambiguous],
+            [(item.ref.ref_id, item.ref, item.outcome) for item in ambiguous],
             llm=llm,
             prompts=prompts,
             call_params=call_params,
         )
         llm_calls += adjudication.calls
-        resolved: list[tuple[ObservedRef, RecallOutcome, ResolutionDecision, Any]] = []
-        for ref, outcome, decision, row in plans:
+        resolved: list[_PlannedRef] = []
+        for plan in plans:
+            ref, outcome, decision = plan.ref, plan.outcome, plan.decision
             if decision.action != "llm_required":
-                resolved.append((ref, outcome, decision, row))
+                resolved.append(plan)
                 continue
             verdict = adjudication.verdicts.get(ref.ref_id)
             if verdict is None:
@@ -2190,13 +2311,12 @@ def resolve_observations(
                     llm_failed=reason == "ontology_llm_failed",
                     llm_verdict=None if reason == "ontology_llm_failed" else "not_a_verdict",
                 )
-                resolved.append((ref, outcome, failed, row))
+                resolved.append(replace(plan, decision=failed))
                 continue
             resolved.append(
-                (
-                    ref,
-                    outcome,
-                    decide_resolution(
+                replace(
+                    plan,
+                    decision=decide_resolution(
                         ref,
                         outcome,
                         auto_threshold=auto_threshold,
@@ -2204,7 +2324,6 @@ def resolve_observations(
                         llm_verdict=verdict,
                         promote_after=promote_after,
                     ),
-                    row,
                 )
             )
         plans = resolved
@@ -2215,7 +2334,9 @@ def resolve_observations(
 
     # ---- 落库（live 写注册表与别名；shadow 只写候选行） ----
     ref_payloads: list[dict[str, Any]] = []
-    for ref, outcome, decision, row in plans:
+    for plan in plans:
+        ref, outcome, decision, row = plan.ref, plan.outcome, plan.decision, plan.row
+        self_canonical, self_registry_id = plan.self_canonical, plan.self_registry_id
         if decision.hard_filtered and row is not None:
             # 精确 tombstone：**不建不升级**，只 `tombstone_hits+1`（Q3b 第一档）
             row.tombstone_hits = int(row.tombstone_hits or 0) + 1
@@ -2242,7 +2363,7 @@ def resolve_observations(
         ontology_row.last_run_id = run_id
         if ontology_row.first_run_id is None:
             ontology_row.first_run_id = run_id
-        ontology_row.observation_count = prior_observations
+        ontology_row.observation_count = plan.prior_observations
         evidence = list(ontology_row.evidence or [])
         sources = {
             str(item.get("source_kind") or "")
@@ -2429,20 +2550,32 @@ def undo_alias_mutation(
 ) -> dict[str, Any]:
     """撤销一次自动匹配：删别名（**删除一律放行**）并把候选打回 provisional。"""
 
-    from sqlalchemy import select
-
-    from ..models import CheckIntent, DocumentType
-
     kind = str(ontology_row.kind)
     alias = str(ontology_row.promoted_alias or ontology_row.observed_name or "")
     canonical = str(ontology_row.matched_canonical or "")
     removed: list[str] = []
     registry_row = None
-    if canonical:
-        model = DocumentType if kind in ("doc_type", "field") else CheckIntent
-        registry_row = db.execute(
-            select(model).where(model.tenant_id == tenant_id, model.name == canonical)
-        ).scalars().first()
+    if canonical or kind == "field":
+        # D8：field 候选的 ``matched_canonical`` 是**字段名**（不是注册表行的 name），
+        # 旧实现按它查 ``DocumentType`` ⇒ 恒 None ⇒ ``removed=[]``（别名没删、UI 显示已撤销）。
+        # 字段别名写在**归属文档类型**的 ``field_aliases`` ⇒ 定位 owner 行（与 reject 分支同口径）。
+        # 撤销路径按 ``active_only=False`` 定位：删除一律放行，只要行还在就得把别名收干净。
+        if kind == "field":
+            registry_row = _find_registry_row(
+                db,
+                tenant_id=tenant_id,
+                kind="doc_type",
+                canonical=str(ontology_row.owner_name or ""),
+                active_only=False,
+            )
+        else:
+            registry_row = _find_registry_row(
+                db,
+                tenant_id=tenant_id,
+                kind=kind,
+                canonical=canonical,
+                active_only=False,
+            )
     if registry_row is not None and alias:
         result = apply_alias_mutation(
             db,
@@ -2470,23 +2603,152 @@ def undo_alias_mutation(
     return {"removed": removed, "status": ontology_row.status, "alias": alias}
 
 
-#: 人能对本体候选做的三个动作（Q4c；人工**只**提供 Resolution，服务生成数据变更）。
-ONTOLOGY_RESOLUTION_ACTIONS: tuple[str, ...] = ("undo", "provide_term", "reject")
+#: 人能对本体候选做的动作（Q4c；人工**只**提供 Resolution，服务生成数据变更）。
+#: E6.3 由"三动作"扩到**五动作**：新增 ``new_provisional``（作为新概念 provisional）与
+#: ``request_sample``（请求补样例，**零知识资产写入**）。``undo`` 仍是**已裁决**候选的退出路径。
+ONTOLOGY_RESOLUTION_ACTIONS: tuple[str, ...] = (
+    "undo",
+    "provide_term",
+    "new_provisional",
+    "reject",
+    "request_sample",
+)
+
+#: 可**撤销**的候选状态（``undo`` 的合法前置；其余状态一律 ``ontology_nothing_to_undo``）。
+UNDOABLE_STATUSES: tuple[str, ...] = (
+    "matched_existing",
+    "merged",
+    "new",
+    "rejected_tombstone",
+)
+
+#: 仍需人工裁决、且**还没有任何结论**的状态（收件箱里能看到的那两种）。
+PENDING_RESOLUTION_STATUSES: tuple[str, ...] = ("observed", "escalated_collision")
+
+#: 已按观测自动沉淀（provisional / active）：人仍可改指或否决，但"作为新概念 provisional"
+#: 对它们没有意义（已经是 provisional/active）。
+SETTLED_RESOLUTION_STATUSES: tuple[str, ...] = ("provisional_active", "active")
 
 
-def _find_registry_row(db: Any, *, tenant_id: uuid.UUID, kind: str, canonical: str) -> Any:
+def resolution_actions_for(status: Any) -> tuple[str, ...]:
+    """该候选状态下**合法且可达**的人工动作闭集（纯函数；Q8 前端按钮逐字取此值）。
+
+    判据只有一条：**读侧状态决定退出路径**——已裁决的候选只能 ``undo``（收件箱里看不到，
+    因为已裁决的 ref 不再是待决策项），未裁决的候选只能提供结论。``active``（观测充分已晋升）
+    不给 ``undo``：没有人工裁决可撤，但人仍可 ``provide_term`` 改指或 ``reject`` 否决。
+    """
+
+    value = str(status or "").strip()
+    if value in UNDOABLE_STATUSES:
+        return ("undo",)
+    if value in PENDING_RESOLUTION_STATUSES:
+        return ("provide_term", "new_provisional", "reject", "request_sample")
+    if value in SETTLED_RESOLUTION_STATUSES:
+        return ("provide_term", "reject", "request_sample")
+    return ()
+
+
+def recommended_canonical_for(row: Any) -> str | None:
+    """服务端算出的**推荐规范名**（Q8：前端不自选 top1）。
+
+    取 ``recall_candidates`` 里得分最高且带 ``canonical`` 的那条（召回清单已按分排序，
+    这里只做"取第一条有规范名的"，**不再算分**）；没有可用候选 ⇒ ``None``（不编造）。
+    """
+
+    best: tuple[float, str] | None = None
+    for item in list(getattr(row, "recall_candidates", None) or []):
+        if not isinstance(item, Mapping):
+            continue
+        canonical = str(item.get("canonical") or "").strip()
+        if not canonical:
+            continue
+        try:
+            score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if best is None or score > best[0]:
+            best = (score, canonical)
+    return None if best is None else best[1]
+
+
+def _find_registry_row(
+    db: Any,
+    *,
+    tenant_id: uuid.UUID,
+    kind: str,
+    canonical: str,
+    active_only: bool = True,
+) -> Any:
+    """按 ``(tenant, name)`` 定位注册行。
+
+    ``active_only=True``（默认，D4 修复）：**只认 ``status='active'``** —— 人工
+    ``provide_term`` 的合并目标是"将来的执行依据"，把 ref 并进 ``pending_review`` /
+    ``rejected`` 概念等于把知识写进不可用目标（发布门也会因此拒绝放行）。
+    ``active_only=False``：仅供**回收已写别名**（删除一律放行）时定位持有别名的行。
+    """
+
     from sqlalchemy import select
 
     from ..models import CheckIntent, DocumentType
 
     model = DocumentType if kind in ("doc_type", "field") else CheckIntent
-    return (
-        db.execute(
-            select(model).where(model.tenant_id == tenant_id, model.name == canonical)
+    stmt = select(model).where(model.tenant_id == tenant_id, model.name == canonical)
+    if active_only:
+        stmt = stmt.where(model.status == "active")
+    return db.execute(stmt).scalars().first()
+
+
+def open_resolution_receipt(
+    db: Any,
+    *,
+    tenant_id: uuid.UUID,
+    observed: "ObservedRef",
+    run_id: uuid.UUID | None = None,
+) -> Any:
+    """打开（或复用）一条**人工裁决收据**候选行（D1 修复 + R6 裁决）。
+
+    人工动作（check_intent 合并 / 字段绑定冲突裁决）都要一条"收据行"落 Resolution 身份。
+    旧实现无条件 ``INSERT`` ⇒ 一旦该 ref **已被编译器观测过**（唯一约束
+    ``uq_ontology_candidates_ref`` 上已有行），合并就撞唯一键 ⇒ ``IntegrityError`` ⇒ 500，
+    而"合并已被观测过的检查项"**正是本页要治的场景**。
+
+    新实现三步：先按唯一键 SELECT（幂等主路径）→ 没有才 INSERT → 并发撞键
+    （``IntegrityError``）回滚到 SAVEPOINT 后**重查返回既有行**。
+    **不引入新表 / 新列 / 锁**；同一 ref 永远只有一行收据。
+    """
+
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    from ..models import OntologyCandidate
+
+    def _load() -> Any:
+        return (
+            db.execute(
+                select(OntologyCandidate).where(
+                    OntologyCandidate.tenant_id == tenant_id,
+                    OntologyCandidate.kind == observed.kind,
+                    OntologyCandidate.owner_name == observed.owner_key,
+                    OntologyCandidate.normalized_name == observed.normalized,
+                )
+            )
+            .scalars()
+            .first()
         )
-        .scalars()
-        .first()
-    )
+
+    existing = _load()
+    if existing is not None:
+        return existing
+    try:
+        with db.begin_nested():
+            return _upsert_candidate(
+                db, tenant_id=tenant_id, observed=observed, run_id=run_id, existing=None
+            )
+    except IntegrityError:
+        row = _load()
+        if row is None:  # pragma: no cover - 唯一键冲突后必然能查到那一行
+            raise
+        return row
 
 
 def _open_ontology_finding(db: Any, *, tenant_id: uuid.UUID, ontology_row: Any) -> Any:
@@ -2555,7 +2817,7 @@ def apply_resolution(
     changed: dict[str, Any] = {"action": normalized, "status": ontology_row.status}
 
     if normalized == "undo":
-        if str(ontology_row.status) in ("matched_existing", "merged"):
+        if str(ontology_row.status) in ("matched_existing", "merged", "new"):
             changed.update(
                 undo_alias_mutation(
                     db,
@@ -2579,7 +2841,8 @@ def apply_resolution(
             )
         else:
             raise _lifecycle_validation_error(
-                f"候选处于 {ontology_row.status}，无可撤销的裁决（escalated 请走 provide_term/reject）",
+                f"候选处于 {ontology_row.status}，无可撤销的裁决"
+                "（未裁决的候选请走 provide_term / new_provisional / reject / request_sample）",
                 code="ontology_nothing_to_undo",
                 details={"status": str(ontology_row.status)},
             )
@@ -2593,13 +2856,15 @@ def apply_resolution(
     if normalized == "reject":
         removed: list[str] = []
         if ontology_row.alias_written and ontology_row.promoted_alias:
-            # 已写出的别名必须回收（删除一律放行）：字段找 owner、其余找命中概念
+            # 已写出的别名必须回收（删除一律放行）：字段找 owner、其余找命中概念。
+            # 这里用 ``active_only=False``：概念可能已被停用，但别名仍挂在行上，撤销要收干净。
             if str(ontology_row.kind) == "field":
                 row = _find_registry_row(
                     db,
                     tenant_id=tenant_id,
                     kind="doc_type",
                     canonical=str(ontology_row.owner_name),
+                    active_only=False,
                 )
             else:
                 row = _find_registry_row(
@@ -2607,6 +2872,7 @@ def apply_resolution(
                     tenant_id=tenant_id,
                     kind=str(ontology_row.kind),
                     canonical=str(ontology_row.matched_canonical or ""),
+                    active_only=False,
                 )
             if row is not None:
                 result = apply_alias_mutation(
@@ -2634,7 +2900,7 @@ def apply_resolution(
         }
         db.flush()
         changed.update({"removed": removed, "status": ontology_row.status})
-        _resolve_linked_finding(
+        resolve_linked_finding(
             db,
             tenant_id=tenant_id,
             ontology_row=ontology_row,
@@ -2644,6 +2910,90 @@ def apply_resolution(
             resolver_id=resolver_id,
             actor_user_id=actor_user_id,
         )
+        changed["resolution_id"] = (
+            str(ontology_row.resolution_id) if ontology_row.resolution_id else None
+        )
+        return changed
+
+    if normalized == "request_sample":
+        # ④ 请求补样例（Q3）：**零知识资产写入**——只记 JSONB 事实与计数，``status`` 不变
+        # （候选仍在收件箱，如实表示"仍待裁决"），**不动 Finding**（联动 Finding 保持 escalated）。
+        previous = dict(ontology_row.rationale or {})
+        count = int(previous.get("sample_request_count") or 0) + 1
+        ontology_row.rationale = {
+            **previous,
+            "sample_request": {
+                "summary": summary[:240],
+                "requested_by": resolver_id or resolver_type,
+                "requested_at": datetime.now(timezone.utc)
+                .replace(tzinfo=None)
+                .isoformat(),
+                "count": count,
+                "status_at_request": str(ontology_row.status),
+            },
+            "sample_request_count": count,
+        }
+        ontology_row.resolution_action = "request_sample"
+        ontology_row.resolver_type = resolver_type
+        ontology_row.resolver_id = resolver_id
+        db.flush()
+        changed.update({"status": ontology_row.status, "sample_request_count": count})
+        changed["resolution_id"] = (
+            str(ontology_row.resolution_id) if ontology_row.resolution_id else None
+        )
+        return changed
+
+    if normalized == "new_provisional":
+        # ② 作为新概念 provisional（Q2 裁决）：复用 ``_ensure_registry_row``（live 建档为
+        # ``active`` 注册行）+ ``append_key_fields``；候选停 ``provisional_active``（**不阻塞编译**）。
+        observed = ObservedRef(
+            kind=str(ontology_row.kind),
+            observed_name=str(ontology_row.observed_name),
+            owner_name=str(ontology_row.owner_name or ""),
+            source_kind="human_request",
+        )
+        created = _new_concept_registry_row(db, tenant_id=tenant_id, observed=observed)
+        if created is None and observed.kind == "field":
+            owner = _find_registry_row(
+                db,
+                tenant_id=tenant_id,
+                kind="doc_type",
+                canonical=str(ontology_row.owner_name or ""),
+            )
+            if owner is not None:
+                appended = append_key_fields(
+                    db, row=owner, names=[str(ontology_row.observed_name)]
+                )
+                created = owner
+                if appended:
+                    changed["key_fields_appended"] = appended
+        ontology_row.status = "provisional_active"
+        ontology_row.matched_canonical = str(getattr(created, "name", "") or "") or None
+        ontology_row.matched_registry_id = getattr(created, "id", None)
+        ontology_row.alias_written = False
+        ontology_row.promoted_alias = None
+        ontology_row.resolution_action = "new_provisional"
+        ontology_row.resolver_type = resolver_type
+        ontology_row.resolver_id = resolver_id
+        ontology_row.resolved_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        ontology_row.rationale = {
+            **dict(ontology_row.rationale or {}),
+            "new_provisional": summary[:240],
+        }
+        db.flush()
+        resolve_linked_finding(
+            db,
+            tenant_id=tenant_id,
+            ontology_row=ontology_row,
+            # Finding 侧动作词表是 E1.1 冻结的七值；"人已给出结论"落在语义最近的
+            # ``provide_term``（**不为本体动作新增 Finding 动作**，避免动冻结词表）。
+            action="provide_term",
+            rationale=rationale,
+            resolver_type=resolver_type,
+            resolver_id=resolver_id,
+            actor_user_id=actor_user_id,
+        )
+        changed.update({"canonical": ontology_row.matched_canonical, "status": ontology_row.status})
         changed["resolution_id"] = (
             str(ontology_row.resolution_id) if ontology_row.resolution_id else None
         )
@@ -2659,7 +3009,8 @@ def apply_resolution(
             )
         if row is None:
             raise _lifecycle_validation_error(
-                f"规范名 {term!r} 不存在：请先用本体候选的 new 路径创建概念，或改用既有规范名",
+                f"规范名 {term!r} 不存在或不是 active 概念（D4：不可用目标不得并入）："
+                "请改用既有 active 规范名，或走 new_provisional 建新概念",
                 code="ontology_target_unknown",
                 details={"canonical": term, "kind": str(ontology_row.kind)},
             )
@@ -2681,7 +3032,7 @@ def apply_resolution(
         ontology_row.promoted_alias = str(ontology_row.observed_name)
         changed.update({"canonical": term, "status": ontology_row.status})
     else:
-        created = _ensure_registry_row(
+        created = _new_concept_registry_row(
             db,
             tenant_id=tenant_id,
             observed=ObservedRef(
@@ -2689,14 +3040,6 @@ def apply_resolution(
                 observed_name=str(ontology_row.observed_name),
                 owner_name=str(ontology_row.owner_name or ""),
                 source_kind="human_request",
-            ),
-            registry=_RegistryView(
-                targets={},
-                tombstones={},
-                alias_index={},
-                rows={},
-                document_types_by_fold={},
-                rows_by_fold={},
             ),
         )
         if created is None and ontology_row.kind == "field":
@@ -2721,7 +3064,7 @@ def apply_resolution(
         "provided_term": summary[:240],
     }
     db.flush()
-    _resolve_linked_finding(
+    resolve_linked_finding(
         db,
         tenant_id=tenant_id,
         ontology_row=ontology_row,
@@ -2737,7 +3080,7 @@ def apply_resolution(
     return changed
 
 
-def _resolve_linked_finding(
+def resolve_linked_finding(
     db: Any,
     *,
     tenant_id: uuid.UUID,
@@ -2748,7 +3091,12 @@ def _resolve_linked_finding(
     resolver_id: str | None,
     actor_user_id: uuid.UUID | None,
 ) -> None:
-    """把裁决同步到对应的 escalated Finding（E1.2 ``resolve_finding``；找不到就跳过）。"""
+    """把裁决同步到对应的 escalated Finding（E1.2 ``resolve_finding``；找不到就跳过）。
+
+    E6.3 复审后**公开**：字段绑定冲突裁决（``field_binding_service.resolve_binding_conflict``）
+    复用同一行候选做收据时，也必须把同身份的 escalated Finding 收掉——否则 ① 收件箱里
+    同一条冲突仍需人**再判一次**，与"同一类修正第二次不再需要人"直接冲突。
+    """
 
     finding = _open_ontology_finding(db, tenant_id=tenant_id, ontology_row=ontology_row)
     if finding is None:
@@ -2863,12 +3211,55 @@ def ontology_gap_neighborhood(
     return tuple(dict.fromkeys(pairs))
 
 
+def _registry_target_of(row: Any) -> tuple[str, str]:
+    """已裁决候选的注册目标 ``(查表 kind, 目标名)``（发布门"目标可用性"判据的输入）。
+
+    - ``field`` 候选的落点是**归属文档类型的 ``field_aliases``** ⇒ 目标是 owner 文档类型；
+    - 其余取 ``matched_canonical``（自动匹配 / ``provide_term`` / ``new_provisional`` 写入的
+      规范名），缺省回退到 ``observed_name``（``provisional_active`` / ``active`` 是"自身即概念"，
+      注册行在 live 档由 ``_ensure_registry_row`` 按观察名建为 ``active``）。
+    """
+
+    kind = str(getattr(row, "kind", "") or "")
+    if kind == "field":
+        return "doc_type", str(getattr(row, "owner_name", "") or "")
+    if kind not in ("doc_type", "check_intent"):
+        return "", ""
+    return kind, str(getattr(row, "matched_canonical", "") or getattr(row, "observed_name", "") or "")
+
+
+def _active_registry_folds(db: Any, *, tenant_id: uuid.UUID, kind: str) -> set[str]:
+    """该 ``kind`` 下**存在且 active** 的注册行名集合（fold 后比较）。
+
+    概念身份全仓按 :func:`fold_name` 归一（``_load_registry`` 的 ``rows_by_fold``、
+    ``_owner_document_type`` 都是 fold 口径）⇒ 可用性判据必须同口径，否则"大小写/全半角/
+    标点差异"会被误判成"目标不可用"（那正是发布门最不该有的假阳）。
+    """
+
+    from sqlalchemy import select
+
+    from ..models import CheckIntent, DocumentType
+
+    if kind not in ("doc_type", "check_intent"):
+        return set()
+    model = DocumentType if kind == "doc_type" else CheckIntent
+    rows = db.execute(
+        select(model.name).where(model.tenant_id == tenant_id, model.status == "active")
+    ).scalars()
+    return {fold_name(item) for item in rows if str(item or "").strip()}
+
+
 def ontology_publish_blockers_for_run(
     db: Any, *, tenant_id: uuid.UUID, run_id: uuid.UUID
 ) -> tuple[dict[str, Any], ...]:
     """发布门输入（E2.7 接线）：本 run 观察到的 ref 里哪些**不能**作为高风险执行依据。
 
-    ① ref 状态 ∉ ``{matched_existing, active, provisional_active}`` ⇒ ``ontology_ref_unresolved``；
+    ① ref 状态 ∉ ``RESOLVED_STATUSES`` ⇒ ``ontology_ref_unresolved``。
+       **D2 修复**：``merged`` / ``new``（人工裁决的结论）与 ``matched_existing`` 一样算**已解决**，
+       否则"合并为推荐概念"对流水线完全无效（人工做完仍然阻塞发布，违背红线 2 的闭环沉淀）。
+       但 ``observed``（自动登记、**未裁决**）**绝不放行**；``escalated_collision`` 单独成码。
+    ①b **目标可用性**（D4 同口径）：已裁决 ref 的注册目标不存在 / 非 ``active`` ⇒ 同样
+       ``ontology_ref_unresolved``（"目标不可用不得放行"；``active_only`` 的 provide_term 也据此）。
     ② provisional 且该 ref 出现在**叶子确定性候选**的 subject/object/evidence field ⇒
        ``ontology_ref_provisional_deterministic``（"高风险执行" = 确定性引擎执行）；
     ③ ``escalated_collision`` **一律阻塞发布**。
@@ -2898,6 +3289,19 @@ def ontology_publish_blockers_for_run(
             deterministic.add(("doc_type", "", fold_name(object_type)))
             if field_name:
                 deterministic.add(("field", fold_name(object_type), fold_name(field_name)))
+    # ---- 已裁决 ref 的注册目标可用性（每 kind 一次查表，零 N+1） ----
+    target_of: dict[uuid.UUID, tuple[str, str]] = {}
+    wanted: set[str] = set()
+    for row in candidates:
+        if row.status not in RESOLVED_STATUSES:
+            continue
+        kind, name = _registry_target_of(row)
+        target_of[row.id] = (kind, name)
+        if kind:
+            wanted.add(kind)
+    available = {
+        kind: _active_registry_folds(db, tenant_id=tenant_id, kind=kind) for kind in wanted
+    }
     blockers: list[dict[str, Any]] = []
     for row in candidates:
         if row.status in ("escalated_collision",):
@@ -2912,7 +3316,7 @@ def ontology_publish_blockers_for_run(
                 }
             )
             continue
-        if row.status not in ("matched_existing", "active", "provisional_active"):
+        if row.status not in RESOLVED_STATUSES:
             blockers.append(
                 {
                     "code": PUBLISH_BLOCKER_REF_UNRESOLVED,
@@ -2921,6 +3325,21 @@ def ontology_publish_blockers_for_run(
                     "ref": row.observed_name,
                     "status": row.status,
                     "candidate_id": str(row.id),
+                }
+            )
+            continue
+        kind, name = target_of.get(row.id, ("", ""))
+        if not name or fold_name(name) not in available.get(kind, set()):
+            blockers.append(
+                {
+                    "code": PUBLISH_BLOCKER_REF_UNRESOLVED,
+                    "kind": row.kind,
+                    "owner": row.owner_name,
+                    "ref": row.observed_name,
+                    "status": row.status,
+                    "candidate_id": str(row.id),
+                    "target": name or None,
+                    "target_unavailable": True,
                 }
             )
             continue
@@ -2968,7 +3387,10 @@ __all__ = [
     "PUBLISH_BLOCKER_ESCALATED",
     "PUBLISH_BLOCKER_PROVISIONAL_DETERMINISTIC",
     "PUBLISH_BLOCKER_REF_UNRESOLVED",
+    "PENDING_RESOLUTION_STATUSES",
+    "SETTLED_RESOLUTION_STATUSES",
     "RESOLVED_STATUSES",
+    "UNDOABLE_STATUSES",
     "TOMBSTONE_FAMILY_FACTOR",
     "TOMBSTONE_FAMILY_SIMILARITY",
     "TOMBSTONE_REOBSERVED_HITS",
@@ -3006,9 +3428,13 @@ __all__ = [
     "neighborhood_score",
     "ontology_gap_neighborhood",
     "ontology_publish_blockers_for_run",
+    "open_resolution_receipt",
     "pedigree_score",
     "recall_ontology",
+    "recommended_canonical_for",
     "registry_view",
+    "resolution_actions_for",
+    "resolve_linked_finding",
     "resolve_observations",
     "scan_alias_assignment_violations",
     "scan_router_schema_violations",

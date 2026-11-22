@@ -415,7 +415,9 @@ def merge_intent(
     rewrite_intent_refs(db, tenant_id, source.name, target.name)
     # 旧名留作别名（保证后续导入写时归一到 target）——**人工动作写成 Resolution**，
     # 由服务生成数据变更：候选行是收据，唯一写入器写入既有注册表 JSONB 列。
-    receipt = onto._upsert_candidate(
+    # D1 修复：收据走 ``open_resolution_receipt``（幂等 + 撞唯一键重查）——旧实现无条件
+    # INSERT，合并**已被编译器观测过**的检查项（唯一约束上已有候选行）直接 500。
+    receipt = onto.open_resolution_receipt(
         db,
         tenant_id=tenant_id,
         observed=onto.ObservedRef(
@@ -425,7 +427,6 @@ def merge_intent(
             ref_id="merge",
         ),
         run_id=None,
-        existing=None,
     )
     additions = [
         (str(alias).strip(), target.name)
