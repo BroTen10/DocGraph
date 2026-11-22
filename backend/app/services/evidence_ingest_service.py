@@ -1650,16 +1650,35 @@ def _supersede_slot(
     field_key: str,
     *,
     status: str,
-    run: OcrRun,
+    run: OcrRun | None,
     decided_by: str = "human",
     normalized_fields: Mapping[str, Any] | None = None,
     conflicting: Mapping[str, Any] | None = None,
+    # ---- Task E5.4 的**加性**入参：全部默认 None/() ⇒ E4.3 人工修正路径零行为变化 ----
+    need_id: uuid.UUID | None = None,
+    plan_id: uuid.UUID | None = None,
+    fact_type: str | None = None,
+    raw_text: str | None = None,
+    page_no: int | None = None,
+    sheet_name: str | None = None,
+    currency: str | None = None,
+    unit: str | None = None,
+    confidence: float | None = None,
+    normalization: Mapping[str, Any] | None = None,
+    source_span_ids: Sequence[str] = (),
+    supporting_candidate_ids: Sequence[str] = (),
+    selected_candidate_id: uuid.UUID | None = None,
 ) -> int:
     """两段式取代一个槽位（``slot_key`` 上的 active 部分唯一）。
 
     **E4.3 门⑤ / E5.4 共用同一槽位与同一取代链**：``status='conflicting'`` 时由
     ``conflicting`` 给出 ``raw_text``（按页序 ``" / "`` 连接）、``page_no``、``currency``
     与引用集合，``selected_candidate_id`` 如实 NULL（冲突没有"被选中的那一个"）。
+
+    E5.4 只把"这一条裁决属于谁 / 裁决内容是什么"做成**加性入参**（默认值即旧行为）：
+    ``need_id`` / ``plan_id`` 登记归属，``raw_text`` / ``page_no`` / ``currency`` / ``unit`` /
+    ``fact_type`` / ``normalization`` / ``confidence`` / ``source_span_ids`` /
+    ``selected_candidate_id`` 让"候选级证据"能落成"槽位级裁决"。
     """
 
     slot_key = _slot_key(field_key)
@@ -1672,7 +1691,7 @@ def _supersede_slot(
         )
     ).scalars().first()
     selected: FactCandidate | None = None
-    if status == "present":
+    if status == "present" and run is not None:
         selected = db.execute(
             select(FactCandidate)
             .where(
@@ -1688,6 +1707,8 @@ def _supersede_slot(
         new_fact = CanonicalFact(
             tenant_id=document.tenant_id,
             document_id=document.id,
+            plan_id=plan_id,
+            need_id=need_id,
             field_key=field_key,
             slot_key=slot_key,
             status="conflicting",
@@ -1723,26 +1744,37 @@ def _supersede_slot(
         value = normalized_fields.get(field_key)
     if value is None and selected is not None:
         value = selected.normalized_value
-    raw_text = None
-    if selected is not None:
-        raw_text = selected.raw_text
-    elif status == "absent":
-        raw_text = None
+    resolved_raw = raw_text
+    if resolved_raw is None and selected is not None:
+        resolved_raw = selected.raw_text
     new_fact = CanonicalFact(
         tenant_id=document.tenant_id,
         document_id=document.id,
+        plan_id=plan_id,
+        need_id=need_id,
         field_key=field_key,
         slot_key=slot_key,
         status=status,
-        fact_type=None,
-        raw_text=raw_text,
+        fact_type=fact_type,
+        raw_text=resolved_raw,
         normalized_value=value if status == "present" else None,
-        normalization={"converter": "human_correction"},
-        confidence=None,
-        page_no=None,
-        selected_candidate_id=selected.id if selected is not None else None,
-        supporting_candidate_ids=[],
-        source_span_ids=[],
+        normalization=(
+            dict(normalization)
+            if normalization is not None
+            else {"converter": "human_correction"}
+        ),
+        confidence=confidence,
+        currency=currency,
+        unit=unit,
+        page_no=page_no,
+        sheet_name=sheet_name,
+        selected_candidate_id=(
+            selected_candidate_id
+            if selected_candidate_id is not None
+            else (selected.id if selected is not None else None)
+        ),
+        supporting_candidate_ids=[str(item) for item in supporting_candidate_ids or ()],
+        source_span_ids=[str(item) for item in source_span_ids or ()],
         decided_by=decided_by,
     )
     if active is not None:
@@ -1799,6 +1831,77 @@ def upsert_conflicting_canonical_fact(
     )
 
 
+def upsert_canonical_fact(
+    db: Session,
+    document: Document,
+    *,
+    field_key: str,
+    status: str,
+    run: OcrRun | None = None,
+    decided_by: str = "system",
+    plan_id: uuid.UUID | None = None,
+    need_id: uuid.UUID | None = None,
+    normalized_fields: Mapping[str, Any] | None = None,
+    raw_text: str | None = None,
+    page_no: int | None = None,
+    sheet_name: str | None = None,
+    currency: str | None = None,
+    unit: str | None = None,
+    fact_type: str | None = None,
+    confidence: float | None = None,
+    normalization: Mapping[str, Any] | None = None,
+    source_span_ids: Sequence[str] = (),
+    supporting_candidate_ids: Sequence[str] = (),
+    selected_candidate_id: uuid.UUID | None = None,
+) -> int:
+    """**Task E5.4 的唯一公共 canonical 写入口**（E4.3 的人工修正路径原样保留）。
+
+    - ``status == "conflicting"`` ⇒ 委托既有 :func:`upsert_conflicting_canonical_fact`
+      （E4.3 门⑤ 的同一条取代链与同一槽位语义）；
+    - 其余状态 ⇒ 委托 :func:`_supersede_slot`（两段式 flush + ``slot_key`` 上 active 部分唯一）；
+    - 首版只写 ``@document`` 作用域（页级槽位登记给后续 Task）。
+
+    返回被取代的 active 行数（0/1）。本函数只做**参数分派**，不复制取代逻辑。
+    """
+
+    if status == "conflicting":
+        return upsert_conflicting_canonical_fact(
+            db,
+            document,
+            field_key=field_key,
+            raw_text=raw_text,
+            page_no=page_no,
+            sheet_name=sheet_name,
+            currency=currency,
+            supporting_candidate_ids=supporting_candidate_ids,
+            source_span_ids=source_span_ids,
+            run=run,
+            decided_by=decided_by,
+        )
+    return _supersede_slot(
+        db,
+        document,
+        field_key,
+        status=status,
+        run=run,
+        decided_by=decided_by,
+        normalized_fields=normalized_fields,
+        need_id=need_id,
+        plan_id=plan_id,
+        fact_type=fact_type,
+        raw_text=raw_text,
+        page_no=page_no,
+        sheet_name=sheet_name,
+        currency=currency,
+        unit=unit,
+        confidence=confidence,
+        normalization=normalization,
+        source_span_ids=source_span_ids,
+        supporting_candidate_ids=supporting_candidate_ids,
+        selected_candidate_id=selected_candidate_id,
+    )
+
+
 __all__ = [
     "DOCUMENTS_STATUS_COLUMN",
     "EVIDENCE_DIRNAME",
@@ -1843,5 +1946,6 @@ __all__ = [
     "sha256_file",
     "submittable_pages",
     "task_run_key",
+    "upsert_canonical_fact",
     "upsert_conflicting_canonical_fact",
 ]

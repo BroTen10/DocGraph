@@ -1538,11 +1538,34 @@ class PlanResult:
     mode: str
 
 
+def version_asts(
+    db: Session, *, tenant_id: uuid.UUID, version_id: uuid.UUID | None
+) -> dict[str, Mapping[str, Any]]:
+    """**只读**代理：版本成员 → ``rule_key → canonical_ast``（Task E5.4 的缺材料判据输入）。
+
+    - 单一实现：版本成员读取口径只有 :func:`_revision_members` 一份，E5.4 不另写读路径；
+    - 读不到（无 db / 无 version / 异常）⇒ 空映射，**只降级**（没有 AST ⇒ 判不了缺材料）；
+    - 零写、零 LLM。
+    """
+
+    if db is None or version_id is None:
+        return {}
+    try:
+        members, _skipped = _revision_members(db, tenant_id=tenant_id, version_id=version_id)
+    except Exception:  # noqa: BLE001 - 版本事实读不到 ⇒ 空映射（调用方按"判不了"处理）
+        logger.warning("版本 AST 读取失败（缺材料判定按无 AST 处理）", exc_info=True)
+        return {}
+    return {
+        str(member.rule_key): member.ast
+        for member in members
+        if isinstance(member.ast, Mapping) and member.ast
+    }
+
+
 def _revision_members(
     db: Session, *, tenant_id: uuid.UUID, version_id: uuid.UUID
 ) -> tuple[tuple[RevisionMember, ...], int]:
     """版本成员 → 不可变修订（**只读**；未启用的成员不算，分组项只计数）。"""
-
     stmt = (
         select(RuleSetVersionItem, RuleRevision, RuleIdentity)
         .join(

@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from ..llm_client import LLMError, get_llm_client
 from ..models import Document, ReviewResult, Rule
 from . import result_meta
+from .evidence_gap_resolver import GAP_AWAITING, GAP_ESCALATED
 from .field_binding_service import (
     DEFAULT_PROMOTE_THRESHOLD,
     learned_role_fields,
@@ -105,9 +106,11 @@ class JudgeReport:
         self.citations_truncated = 0
         self.citations_truncated_invalid = 0
         self.citation_contract_version = 1
+        # Task E5.4：证据缺口三态的记账（**没有 gap report 时恒为空字典** ⇒ off 档无新键值）
+        self.gap: dict = {}
 
     def as_dict(self) -> dict:
-        return {
+        payload = {
             "enabled": self.enabled,
             "items_total": self.items_total,
             "items_sent": self.items_sent,
@@ -131,6 +134,10 @@ class JudgeReport:
             "citations_truncated_invalid": self.citations_truncated_invalid,
             "citation_contract_version": self.citation_contract_version,
         }
+        # E5.4：**空值不入 dict**（无缺口报告的 `off` 档与引入前逐键相同）
+        if self.gap:
+            payload["gap"] = dict(self.gap)
+        return payload
 
 
 # ============ 结果定位与落地 ============
@@ -185,14 +192,25 @@ def _locate_result(
     return None
 
 
-def _escalate(r: ReviewResult, reason: str, errors: Optional[list[str]] = None) -> None:
-    """验证门不通过 → 显性交人工。
+def escalate_result(
+    r: ReviewResult,
+    reason: str,
+    errors: Optional[list[str]] = None,
+    *,
+    challenged: bool = True,
+) -> None:
+    """验证门不通过 → 显性交人工（**Task E5.4 的公共实现**：resolver 与 judge 共用这一份）。
 
     关键取舍：若该条已有**可复现的确定性结论**（source=graph 且 result ∈ pass/fail），
     保留结论并标「需人工复核」——大模型没能给出可验证的判定，不构成推翻确定性结论的理由；
     把 pass/fail 降级成"无法核验"是信息损失（历史上就是这么丢结论的）。
     只有本来就没结论（unverifiable / 新建）的条目才落到 unverifiable。
+
+    ``challenged``（**加性、默认 True**）：是否"模型给过结论而未被采信"。
+    等证据（``awaiting_evidence``）路径**没有模型结论**，传 False ⇒ 不写 ``judge_challenged``，
+    行为与既有调用方逐字节相同。
     """
+
     detail = dict(r.detail or {})
     detail["manual_review_required"] = True
     detail["manual_review_reason"] = reason
@@ -200,7 +218,8 @@ def _escalate(r: ReviewResult, reason: str, errors: Optional[list[str]] = None) 
         detail["judge_errors"] = errors[:8]
     keep_deterministic = r.source == "graph" and r.result in ("pass", "fail")
     if keep_deterministic:
-        detail["judge_challenged"] = True
+        if challenged:
+            detail["judge_challenged"] = True
         r.detail = detail
         if reason and reason not in (r.issue_desc or ""):
             r.issue_desc = f"{r.issue_desc}；{reason}" if r.issue_desc else reason
@@ -214,6 +233,10 @@ def _escalate(r: ReviewResult, reason: str, errors: Optional[list[str]] = None) 
     r.issue_desc = reason
     r.status = "open"
     r.severity, r.deviation = result_meta.compute_severity(r.result, r.check_category, detail)
+
+
+#: 兼容别名（既有调用点与测试用旧名；**不允许第二份实现**）。
+_escalate = escalate_result
 
 
 def _apply_verdict(
@@ -681,6 +704,7 @@ def run_unified_judgement(
     progress_callback: Optional[Callable[[int, int], None]] = None,
     contract: Any = None,
     flags_snapshot: Any = None,
+    gap_report: Any = None,
 ) -> JudgeReport:
     """统一判定入口。就地改写 prelim_results / 追加新结果并返回报告。
 
@@ -688,6 +712,14 @@ def run_unified_judgement(
     档位来自任务启动快照的既有键 ``review.evidence_bundle_v2_mode``
     （``off``=旧链路；``shadow``=旧链路权威 + V2 dry-run 只进 summary；
     ``canary|on``=V2 权威）。``db`` / ``tenant_id`` / 合同任一缺失 ⇒ **强制 off**。
+
+    Task E5.4 只加**一个可选入参** ``gap_report``（E5.4 的 :class:`GapReport`）：
+
+    - ``awaiting_evidence`` 的意图**不进 LLM 批次**（``items_sent`` 不含它），直接落
+      ``unverifiable`` + 需人工（动作是补材料/重跑，不是替模型选 pass/fail）；
+    - ``escalated`` 的意图**仍送审**（红线 4），但模型给的 pass/fail **不采信** ⇒ 降级走
+      :func:`escalate_result`（要求②的机械保证；要求③的 graph 确定性结论由同一实现保留）；
+    - ``shadow`` 档的缺口报告**只进 summary**（零 gate、零人工队列影响，R7）。
 
     progress_callback(batches_done, batches_total)：每处理完一批意图回调一次。
     """
@@ -703,6 +735,22 @@ def run_unified_judgement(
         report.enabled = False
         logger.info("统一判定已关闭（review.judge_enabled=false），保留确定性结论")
         return report
+
+    # Task E5.4：缺口报告只在**非影子档**参与 gate（影子档只进 summary；R7）
+    gap_gate = None if gap_report is None else gap_report
+    if gap_gate is not None and bool(getattr(gap_gate, "shadow", False)):
+        gap_gate = None
+    if gap_report is not None:
+        report.gap = dict(gap_report.as_stats())
+        report.gap.update(
+            {
+                "gated": gap_gate is not None,
+                "sent": 0,
+                "skipped_awaiting": 0,
+                "skipped_escalated": 0,
+                "challenged": 0,
+            }
+        )
 
     contract_id = None if contract is None else getattr(contract, "id", None)
     mode = resolve_bundle_mode(
@@ -739,7 +787,14 @@ def run_unified_judgement(
             report.v2_shadow.setdefault(key, stats.get(key))
     # V2 权威档**不构造旧证据包**（那会读旧投影列）；shadow 与 off 档照旧
     bundle = {} if v2_authoritative else build_evidence_bundle(docs)
-    intents = compile_intents(rules, graph_data, prelim_results)
+    intents = compile_intents(
+        rules,
+        graph_data,
+        prelim_results,
+        need_keys_by_rule=(
+            None if gap_gate is None else getattr(gap_gate, "need_keys_by_rule", None)
+        ),
+    )
     report.items_total = len(intents)
     if not intents:
         report.enabled = False
@@ -754,7 +809,18 @@ def run_unified_judgement(
 
     # 送审范围：默认全部送审（不允许静默丢弃）；关闭覆盖时只送"未结案"的
     send: list[dict] = []
+    awaiting: list[dict] = []
     for intent in intents:
+        if gap_gate is not None and gap_gate.state_for_intent(intent) == GAP_AWAITING:
+            # 要求①：缺材料/没查过 ⇒ **不送审**（人看到的是"证据面缺什么"，不是"模型判不了"）
+            awaiting.append(intent)
+            report.items_skipped += 1
+            if report.gap:
+                report.gap["skipped_awaiting"] = int(report.gap["skipped_awaiting"]) + 1
+            continue
+        if gap_gate is not None and gap_gate.state_for_intent(intent) == GAP_ESCALATED:
+            # 要求②/红线 4：升级项**仍送审**，但模型给的 pass/fail 不会被采信
+            intent["gap_escalated"] = True
         has_prelim = intent.get("prelim") is not None
         if not has_prelim or override_deterministic:
             send.append(intent)
@@ -763,6 +829,28 @@ def run_unified_judgement(
         else:
             report.items_skipped += 1
     report.items_sent = len(send)
+    if gap_gate is not None:
+        # E5.5 接口：把 need 级裁决（present / **exhaustive_absence** / not_found / conflicting）
+        # 作为 `evidence_rulings` 呈现给模型。条件键：只在有缺口报告时出现 ⇒ 旧链路提示词不变。
+        for intent in send:
+            rulings = gap_gate.rulings_for_intent(intent)
+            if rulings:
+                intent["evidence_rulings"] = list(rulings)
+    if report.gap:
+        report.gap["sent"] = len(send)
+        report.gap["states_by_intent"] = (
+            {} if gap_gate is None else gap_gate.states_by_intent(intents)
+        )
+    # 等证据的意图在这里就地落 unverifiable（复用既有 escalate 路径，**不写 judge 键**）
+    for intent in awaiting:
+        result, old_result = _materialize_and_await(
+            prelim_index, prelim_results, intent, gap_gate
+        )
+        if intent.get("prelim") is None:
+            report.created += 1
+        elif old_result != result.result:
+            # 等证据把确定性结论降级同样算覆盖（legacy 结论不在要求③白名单里）⇒ 不得少报
+            report.overrides += 1
     if not send:
         return report
 
@@ -877,6 +965,23 @@ def run_unified_judgement(
                     continue
                 target = _materialize(prelim_index, prelim_results, intent)
                 old_result = target.result
+                gap_escalated = bool(intent.get("gap_escalated")) and gap_gate is not None
+                if gap_escalated and str(item.get("verdict") or "") in ("pass", "fail"):
+                    # 要求②的机械保证：证据面升级（供应商/预算/窗口/冲突/不可辨认）⇒
+                    # 模型**不能**给出确定性结论。原判留痕（既有 judge_rejected 键），
+                    # 降级走**同一个** escalate_result（要求③的 graph 结论因此原样保留）。
+                    report.escalated += 1
+                    if report.gap:
+                        report.gap["skipped_escalated"] = (
+                            int(report.gap["skipped_escalated"]) + 1
+                        )
+                        report.gap["challenged"] = int(report.gap["challenged"]) + 1
+                    _reject_verdict_against_gap(target, intent, item, gap_gate)
+                    # 改判同样计入 overrides：source=legacy 的确定性 fail 会被降级成
+                    # unverifiable（要求③白名单**只**覆盖 source=="graph"），摘要不得少报。
+                    if old_result != target.result and intent.get("prelim") is not None:
+                        report.overrides += 1
+                    continue
                 if verification is not None:
                     report.citation_contract_version = 2
                     _apply_verdict(
@@ -895,6 +1000,13 @@ def run_unified_judgement(
                     if mode_is_shadow(mode):
                         # 影子档：**只**往 summary 记差异指标，绝不改这一行的任何字段
                         _shadow_probe_v2(evidence, intent, item, citation_meta, report)
+                if gap_escalated:
+                    # 送审了但结论不是确定性的 ⇒ 如实记账（**不冒充已解决**）
+                    if report.gap:
+                        report.gap["skipped_escalated"] = (
+                            int(report.gap["skipped_escalated"]) + 1
+                        )
+                    _attach_gap_detail(target, gap_gate, intent, challenged=False)
                 if old_result != target.result and intent.get("prelim") is not None:
                     report.overrides += 1
                 if intent.get("prelim") is None:
@@ -931,6 +1043,8 @@ def run_unified_judgement(
             _materialize_and_escalate(
                 prelim_index, prelim_results, intent, reason, errors,
                 rejected.get(intent.get("intent_id") or ""),
+                # **gap_gate**（不是 gap_report）：影子档的缺口报告**绝不改结果行任何字段**
+                gap_gate=gap_gate,
             )
             report.escalated += 1
         pending = []
@@ -971,6 +1085,9 @@ def _call_judge(
     items = []
     for intent in batch:
         item = intent_payload(intent)
+        if intent.get("evidence_rulings"):
+            # E5.5 接口：``absent`` 等**裁决**以证据裁决形式呈现（``docs[].facts`` 里不伪造行）
+            item["evidence_rulings"] = list(intent["evidence_rulings"])
         hints: dict[str, Any] = {}
         for need in intent.get("evidence_needed") or []:
             field = need.get("field")
@@ -1070,6 +1187,117 @@ def _materialize(
     return r
 
 
+def _gap_detail(
+    gap_gate: Any, intent: dict, *, challenged: bool
+) -> Optional[dict]:
+    """``detail["evidence_gap"]`` 的**闭键**形状（Q4：状态区分落这里，不新增第四 verdict）。"""
+
+    if gap_gate is None:
+        return None
+    keys = tuple(intent.get("need_keys") or ())
+    resolutions = [
+        item
+        for key in keys
+        for item in (gap_gate.resolution_for(key),)
+        if item is not None
+    ]
+    states = [item.state for item in resolutions]
+    reasons = [item.reason_code for item in resolutions]
+    blocking = [code for item in resolutions for code in (item.blocking_codes or ())]
+    quality = next(
+        (item.quality_decision for item in resolutions if item.quality_decision), None
+    )
+    state = gap_gate.state_for_intent(intent)
+    reason = gap_gate.reason_for_intent(intent)
+    return {
+        "state": state,
+        "reason_code": reason,
+        "need_keys": list(keys),
+        "need_statuses": {item.need_key: item.need_status for item in resolutions},
+        "quality_decision": quality,
+        "blocking_codes": sorted(set(blocking)),
+        "attempts": max([int(item.attempts) for item in resolutions] or [0]),
+        "plan_id": None if gap_gate.plan_id is None else str(gap_gate.plan_id),
+        "challenged": bool(challenged),
+        "need_states": dict(zip(keys, states)),
+        "need_reasons": dict(zip(keys, reasons)),
+    }
+
+
+def _attach_gap_detail(
+    r: ReviewResult, gap_gate: Any, intent: dict, *, challenged: bool
+) -> None:
+    """只把缺口事实写进 ``detail``（**不改结论**；没有缺口报告时零写入）。"""
+
+    payload = _gap_detail(gap_gate, intent, challenged=challenged)
+    if payload is None:
+        return
+    detail = dict(r.detail or {})
+    detail["evidence_gap"] = payload
+    r.detail = detail
+
+
+def _await_reason(gap_gate: Any, intent: dict) -> str:
+    reason = None if gap_gate is None else gap_gate.reason_for_intent(intent)
+    return (
+        f"证据缺口未闭环（{reason or '-'}）：需补齐材料或重跑证据检索后判定，"
+        "不要求人工替模型给出 pass/fail"
+    )
+
+
+def _materialize_and_await(
+    prelim_index: dict[tuple[str, str, str], ReviewResult],
+    prelim_results: list[ReviewResult],
+    intent: dict,
+    gap_gate: Any,
+) -> tuple[ReviewResult, str]:
+    """要求①：``awaiting_evidence`` ⇒ 不送审，落 ``unverifiable`` + 需人工（不写 ``judge`` 键）。
+
+    Returns ``(结果行, 判定前的结论)``：调用方据此把"降级了确定性结论"计入 ``overrides``。
+    """
+
+    r = _materialize(prelim_index, prelim_results, intent)
+    old_result = r.result
+    detail = dict(r.detail or {})
+    detail.setdefault("rule_id", intent.get("rule_id"))
+    r.detail = detail
+    _attach_gap_detail(r, gap_gate, intent, challenged=False)
+    payload = _gap_detail(gap_gate, intent, challenged=False) or {}
+    escalate_result(
+        r,
+        _await_reason(gap_gate, intent),
+        [f"evidence_gap:{payload.get('reason_code') or '-'}"],
+        challenged=False,
+    )
+    return r, old_result
+
+
+def _reject_verdict_against_gap(
+    r: ReviewResult, intent: dict, verdict: dict, gap_gate: Any
+) -> None:
+    """要求②：升级项的模型结论**不采信**（原判留痕，降级走同一个 ``escalate_result``）。"""
+
+    detail = dict(r.detail or {})
+    detail.setdefault("rule_id", intent.get("rule_id"))
+    detail["judge_rejected"] = {
+        "verdict": verdict.get("verdict"),
+        "confidence": verdict.get("confidence"),
+        "reason": verdict.get("reason"),
+        "checks": verdict.get("checks"),
+        "citations": verdict.get("citations"),
+        "rejected_by": "evidence_gap",
+    }
+    r.detail = detail
+    _attach_gap_detail(r, gap_gate, intent, challenged=True)
+    payload = _gap_detail(gap_gate, intent, challenged=True) or {}
+    escalate_result(
+        r,
+        f"证据面升级（{payload.get('reason_code') or '-'}）：模型判定不采信，需人工确认",
+        [f"evidence_gap:{payload.get('reason_code') or '-'}"],
+        challenged=True,
+    )
+
+
 def _materialize_and_escalate(
     prelim_index: dict[tuple[str, str, str], ReviewResult],
     prelim_results: list[ReviewResult],
@@ -1077,7 +1305,14 @@ def _materialize_and_escalate(
     reason: str,
     errors: Optional[list[str]] = None,
     rejected: Optional[dict] = None,
+    gap_gate: Any = None,
 ) -> None:
+    """验证门不通过/调用失败 ⇒ 交人工。
+
+    ``gap_gate`` **必须是过滤过 shadow 的 gate 对象**（影子档传 ``None``）：
+    影子档只准往 summary 记差异指标，结果行的 ``detail`` 一个键都不许多。
+    """
+
     r = _materialize(prelim_index, prelim_results, intent)
     detail = dict(r.detail or {})
     detail.setdefault("rule_id", intent.get("rule_id"))
@@ -1086,7 +1321,11 @@ def _materialize_and_escalate(
         detail["judge_rejected"] = rejected
     detail["judge"] = {"intent_id": intent.get("intent_id"), "verified": False}
     r.detail = detail
-    _escalate(r, reason, errors)
+    if gap_gate is not None:
+        _attach_gap_detail(
+            r, gap_gate, intent, challenged=intent.get("gap_escalated") is True
+        )
+    escalate_result(r, reason, errors)
 
 
 def _sediment_bindings(

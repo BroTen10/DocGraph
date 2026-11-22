@@ -174,8 +174,14 @@ def compile_intents(
     rules: list[Rule],
     graph_data: Optional[dict],
     prelim_results: list[ReviewResult],
+    need_keys_by_rule: Optional[dict] = None,
 ) -> list[dict]:
-    """把规则集编译成审查意图列表（含图谱覆盖的比对/齐套/用印与无图谱覆盖的定性规则）。"""
+    """把规则集编译成审查意图列表（含图谱覆盖的比对/齐套/用印与无图谱覆盖的定性规则）。
+
+    Task E5.4 只加一个**可选**入参：``need_keys_by_rule``（``rule_key → need_keys``，
+    来自抽取计划 need 行的 ``ref_rule_ids``）。命中时意图多带一个内部键 ``need_keys``
+    （**不进** :func:`intent_payload` ⇒ 提示词键集逐字节不变），供缺口三态按 need 查表。
+    """
     nodes = (graph_data or {}).get("nodes") or []
     edges = (graph_data or {}).get("edges") or []
     nodes_by_name = {n.get("name"): n for n in nodes if isinstance(n, dict)}
@@ -205,6 +211,13 @@ def compile_intents(
         structure = rule.structure if isinstance(rule.structure, dict) else {}
         condition = _condition_from_structure(structure)
         exceptions = [x for x in (structure.get("exceptions") or []) if isinstance(x, dict)]
+        # E5.4：意图 ↔ need 的关联只按 ``rule_key``（计划 need 行的 ``ref_rule_ids``）查表；
+        # 没命中就**不带这个键**（无计划的旧链路逐字节不变）。
+        need_keys = [
+            str(key)
+            for key in ((need_keys_by_rule or {}).get(rid) or ())
+            if str(key).strip()
+        ]
         base = {
             "rule_id": rid,
             "clause": rule.rule_text or "",
@@ -213,6 +226,7 @@ def compile_intents(
             "scope": rule.scope or {},
             "condition": condition,
             "exceptions": exceptions,
+            **({"need_keys": need_keys} if need_keys else {}),
         }
         rule_edges = by_rule.get(rid, [])
         produced = 0

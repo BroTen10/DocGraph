@@ -67,6 +67,7 @@ from .settings_service import get_setting, get_pipeline_flags
 from .suggestion_service import build_suggestion_llm
 from . import (
     correction_ledger,
+    evidence_gap_resolver,
     evidence_ingest_service,
     evidence_planner,
     evidence_retriever,
@@ -648,6 +649,46 @@ def _retrieve_evidence_for_task(
         return None
 
 
+def _resolve_evidence_gaps_for_task(
+    db: Session,
+    tenant_id: uuid.UUID,
+    task: ReviewTask,
+    plan_result: Optional[evidence_planner.PlanResult],
+    retrieval: Optional[evidence_retriever.TaskOutcome],
+    docs: list[Document],
+) -> Optional[evidence_gap_resolver.GapReport]:
+    """Task E5.4 的**唯一接线点**：检索之后、判定之前把缺口收敛成三态并写终态。
+
+    - 模式只读 ``task.feature_flags_snapshot``（与 E5.1/E5.2 同一个键，``MODE_KEYS`` 恒 10）；
+      ``off`` ⇒ ``resolve_gaps`` 第一步返回 ``None``（零读 / 零写 / 零 LLM，``detail`` 无新键）；
+    - ``shadow`` ⇒ 只算三态并写 ``plan.stats``（**零 canonical / 零 need 写**、不影响 judge）；
+    - ``live|canary`` ⇒ 写 canonical（先 flush）+ need 终态（**同一保存点**）+ 供 judge 的 gate；
+    - 失败**只降级**（保存点回滚 + warning）：缺口闭环不得把审查任务打挂（E5.1/E5.2 同口径）。
+    """
+
+    mode = None
+    try:
+        with db.begin_nested():
+            # mode=None ⇒ 由 resolver 自己从 ``task.feature_flags_snapshot`` 解析
+            # （``off`` 在 resolver 的第一步返回 None：零读 / 零写 / 零 LLM）
+            return evidence_gap_resolver.resolve_gaps(
+                db,
+                tenant_id=tenant_id,
+                task=task,
+                plan_result=plan_result,
+                retrieval=retrieval,
+                documents=list(docs),
+                mode=mode,
+            )
+    except Exception:  # noqa: BLE001 - 缺口闭环是加性能力：失败退回"没有缺口报告"
+        logger.warning(
+            "证据缺口闭环失败（任务继续，本条按无缺口报告处理）: task=%s",
+            task.id,
+            exc_info=True,
+        )
+        return None
+
+
 def _run_review_pipeline(
     db: Session,
     tenant_id: uuid.UUID,
@@ -694,7 +735,14 @@ def _run_review_pipeline(
     # Task E5.2：阶段1 之后、阶段2 之前做一次基础证据检索与定向多模态重读。
     # 顺序即语义：先检索已有证据（①②③④），只有缺失/低置信/冲突才重读原图（⑤⑥），
     # 最后才 escalated（⑦）；失败只降级，不打断审查。
-    _retrieve_evidence_for_task(db, tenant_id, task, docs, plan_result)
+    retrieval = _retrieve_evidence_for_task(db, tenant_id, task, docs, plan_result)
+
+    # Task E5.4：检索之后、判定之前把"缺口"收敛成三态（ready / awaiting_evidence /
+    # escalated）并落 need 终态与 canonical 裁决。必须在阶段 2.5 **之前**：
+    # 判定侧 load_case_evidence 要能看到本轮写入的 canonical。
+    gap_report = _resolve_evidence_gaps_for_task(
+        db, tenant_id, task, plan_result, retrieval, docs
+    )
 
     # ============ 阶段2：规则比对（图谱优先 + 旧逻辑 fallback） ============
     task.stage = "规则比对中（图谱审查）"
@@ -829,6 +877,8 @@ def _run_review_pipeline(
             # （``review.evidence_bundle_v2_mode`` 已在 MODE_KEYS 内，零新开关）
             contract=contract,
             flags_snapshot=task.feature_flags_snapshot,
+            # Task E5.4：缺口三态（awaiting_evidence 不送审；escalated 送审但不采信）
+            gap_report=gap_report,
         )
         judge_metrics = report.as_dict()
         intents_total = int(report.items_total)
@@ -893,6 +943,13 @@ def _run_review_pipeline(
     }
     if judge_metrics:
         summary["judge"] = judge_metrics
+    # Task E5.4：缺口账进任务摘要（R1：sent/skipped_awaiting/skipped_escalated；
+    # ``off`` 档 gap_report 为 None ⇒ 该键**缺席**，与引入前逐字节相同）
+    gap_summary = (judge_metrics or {}).get("gap") or (
+        None if gap_report is None else gap_report.as_stats()
+    )
+    if gap_summary:
+        summary["gap"] = gap_summary
     summary["version"] = _version_summary(
         pin, pinned=pinned, graph_id=effective_graph_id
     )

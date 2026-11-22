@@ -434,6 +434,14 @@ MODE_BRANCH_ALLOWED: dict[str, set[str]] = {
         "mode_is_shadow",
     },
     "review_judge.py": {"run_unified_judgement"},
+    # E5.4：缺口闭环跟随 review.evidence_plan_v2_mode（分支只在入口与三个 mode 判定助手里）
+    "evidence_gap_resolver.py": {
+        "resolve_gaps",
+        "resolve_mode",
+        "is_off_mode",
+        "is_shadow_mode",
+        "is_live_mode",
+    },
 }
 
 #: mode 形态（E5.3 扩面：``BUNDLE_MODE_*`` 常量与 ``mode_is_v2()`` 判定助手同样算分支）
