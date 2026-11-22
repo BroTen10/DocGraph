@@ -48,6 +48,7 @@ from app.models import (  # noqa: E402
     CanonicalFact,
     Contract,
     Document,
+    DocumentType,
     FactCandidate,
     FieldBinding,
     FindingResolution,
@@ -547,8 +548,8 @@ def test_a9_bulk_ready_four_conditions() -> None:
 
     no_common = inbox.attach_bulk_readiness(
         [
-            _item("a", source="field_binding_conflict", allowed_actions=()),
-            _item("b", source="field_binding_conflict", allowed_actions=()),
+            _item("a", source="knowledge_promotion_failure", allowed_actions=()),
+            _item("b", source="knowledge_promotion_failure", allowed_actions=()),
         ]
     )
     assert "no_common_action" in no_common[0].bulk_blockers
@@ -604,6 +605,11 @@ ALLOWED_MODULE_COLLECTIONS: frozenset[str] = frozenset(
         "ONTOLOGY_ACTIONS",
         "EVIDENCE_ACTIONS",
         "REVIEW_ACTIONS",
+        # E6.3：③ 的写通道动作闭集（**随实现变更同步登记**，不是放宽 —— 探针反证仍要求
+        # 未登记的新集合报红；这两个集合是 ③ 写通道的契约面，判据本身在
+        # ``field_binding_service``）
+        "FIELD_BINDING_ACTIONS",
+        "FIELD_BINDING_ACTIONS_WITH_UNDO",
         "REVIEW_VERDICTS",
         "EVIDENCE_CONFLICT_STATUSES",
         "REVALIDATE_MODES",
@@ -916,8 +922,12 @@ def test_b2_ontology_candidate_and_finding_merge_into_one(db) -> None:
     assert inbox.work_item_id("rule_finding", str(linked.id)) not in _ids(snapshot, "rule_finding")
 
 
-def test_b3_field_binding_conflict_detected_with_no_actions(db) -> None:
-    """③：有检出、``allowed_actions == []``、写通道挂起（判据来自 conflict_groups）。"""
+def test_b3_field_binding_conflict_has_write_channel(db) -> None:
+    """③：有检出、写通道 = ``provide_term``（E6.3 建立；判据来自 conflict_groups）。
+
+    **契约随实现变更同步**（不是放宽）：E6.1 时 ``allowed_actions == ()``（写通道挂起），
+    E6.3 建好 ③ 的写通道后应为 ``("provide_term",)``；``undo`` 只在**该组已有裁决**时可达。
+    """
 
     tenant = _tenant(db)
     for rule_field in ("金额", "总价"):
@@ -950,7 +960,7 @@ def test_b3_field_binding_conflict_detected_with_no_actions(db) -> None:
     assert len(items) == 1
     item = items[0]
     assert item.subject_token == "发票|合计"
-    assert item.allowed_actions == ()
+    assert item.allowed_actions == ("provide_term",)
     assert item.reason_code == "field_binding_conflict"
     assert item.source_ref["rule_fields"] == ["总价", "金额"]
     # **独立重算**（不是 item 自比较）：与 fbs 的判据/摘要逐字对上
@@ -979,7 +989,9 @@ def test_b3_field_binding_conflict_detected_with_no_actions(db) -> None:
     ).hexdigest()
     assert item.source_ref["source_ref_digest"] == expected
     assert item.bulk_ready is False
-    assert "source_write_channel_pending" in item.bulk_blockers
+    # 写通道**已建立**（E6.3）：不再以"挂起"作为 bulk blocker；③ 的写入口只 flush ⇒ 真单事务
+    assert "source_write_channel_pending" not in item.bulk_blockers
+    assert "field_binding_conflict" in inbox.ATOMIC_BULK_SOURCES
     assert len(fbs.find_conflicts(db, tenant.id)) == 2  # 既有 API 契约不变（扁平化）
 
 
@@ -1803,9 +1815,26 @@ def test_c7_pagination_cursor_is_stable(client, admin_auth, migrated_db) -> None
 def test_c8_write_channel_pending_and_action_validation(
     client, admin_auth, migrated_db
 ) -> None:
-    """③⑧ ⇒ 409 写通道挂起；其它来源的非法动作 ⇒ 422；未知 id ⇒ 404。"""
+    """③ 写通道已建（E6.3）：不再 409，而是 422 载荷校验 + 真实裁决；⑧ 仍 409 挂起。
+
+    **契约随实现变更同步**（不是放宽）：E6.1 时 ③ 一律 409 ``source_write_channel_pending``；
+    E6.3 建立 ③ 写通道后，③ 走 ``field_binding_service.resolve_binding_conflict``，
+    只有 ⑧ ``knowledge_promotion_failure``（生产者 E7.2/E7.3 未实现）仍 409。
+    """
 
     tenant_id = admin_auth.tenant_id
+    # ③ 的写落点是归属文档类型的 field_aliases ⇒ owner 行必须先存在（否则 404 且零写入）
+    migrated_db.add(
+        DocumentType(
+            tenant_id=tenant_id,
+            name="发票",
+            key_fields=[],
+            aliases=[],
+            field_aliases={},
+            source="manual",
+            status="active",
+        )
+    )
     for rule_field in ("金额", "总价"):
         migrated_db.add(
             FieldBinding(
@@ -1845,22 +1874,64 @@ def test_c8_write_channel_pending_and_action_validation(
     pending = client.post(
         "/api/exceptions/inbox/wi1:field_binding_conflict:发票|合计/resolve",
         headers=headers,
-        json={"action": "provide_term", "rationale": {"summary": "写通道还没建"}},
+        json={"action": "provide_term", "rationale": {"summary": "没选规范字段"}},
     )
-    assert pending.status_code == 409, pending.text
-    assert pending.json()["detail"]["error"] == "source_write_channel_pending"
+    # ③ **不再**是写通道挂起：缺"选中哪个字段" ⇒ 422 载荷校验（且零写入）
+    assert pending.status_code == 422, pending.text
+    assert pending.json()["detail"]["error"] == "action_payload_invalid"
 
     mismatch = client.post(
         "/api/exceptions/inbox/wi1:field_binding_conflict:发票|合计/resolve",
         headers=headers,
         json={
             "action": "provide_term",
+            "rule_field": "金额",
             "rationale": {"summary": "摘要对不上"},
             "source_ref": {"source_ref_digest": "0" * 64},
         },
     )
     assert mismatch.status_code == 422, mismatch.text
     assert mismatch.json()["detail"]["error"] == "source_ref_mismatch"
+
+    # 适用范围闸门：引擎只兑现 doc_type 粒度 ⇒ 非 doc_type 一律 422 且零写入
+    bad_scope = client.post(
+        "/api/exceptions/inbox/wi1:field_binding_conflict:发票|合计/resolve",
+        headers=headers,
+        json={
+            "action": "provide_term",
+            "rule_field": "金额",
+            "scope": "rule",
+            "rationale": {"summary": "想按规则例外"},
+        },
+    )
+    assert bad_scope.status_code == 422, bad_scope.text
+    assert bad_scope.json()["detail"]["error"] == "binding_scope_unsupported"
+
+    # 真裁决：服务端回传的摘要 + 选中"金额" ⇒ 200，别名写入、输家 rejected
+    detail = client.get(
+        "/api/exceptions/inbox/wi1:field_binding_conflict:发票|合计", headers=headers
+    )
+    assert detail.status_code == 200, detail.text
+    digest = detail.json()["item"]["source_ref"]["source_ref_digest"]
+    resolved = client.post(
+        "/api/exceptions/inbox/wi1:field_binding_conflict:发票|合计/resolve",
+        headers=headers,
+        json={
+            "action": "provide_term",
+            "rule_field": "金额",
+            "rationale": {"summary": "人裁决：合计就是金额"},
+            "source_ref": {"source_ref_digest": digest},
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["dispatched"][0]["rule_field"] == "金额"
+    assert resolved.json()["dispatched"][0]["scope"] == "doc_type"
+    dt = migrated_db.execute(
+        select(DocumentType).where(
+            DocumentType.tenant_id == tenant_id, DocumentType.name == "发票"
+        )
+    ).scalars().first()
+    assert dict(dt.field_aliases or {}) == {"合计": "金额"}
 
     skipped_item = client.post(
         f"/api/exceptions/inbox/wi1:knowledge_promotion_failure:alias_write_skipped|{skipped.id}/resolve",
@@ -2473,6 +2544,11 @@ def test_d7_revalidate_failure_marks_failed_reopens_and_demotes(
     assert body["validation_status"] == "failed"
     assert body["reopened"] is True
     assert body["candidate_demoted"] is True
+    # 复审阻塞项：``undo_resolution_id`` 是生产者真的写进 body 的键（``_validate_pending_resolution``
+    # 的 reopened 分支）——挂 ``response_model`` 时漏声明它会让被响应模型**静默丢键**，
+    # 这条断言把它钉在**真实 HTTP 序列化路径**上（不是只看服务层 body）。
+    assert body["undo_resolution_id"]
+    undo_resolution_id = uuid.UUID(body["undo_resolution_id"])
     # 结转的字段校验结论如实可见（E1.3 不变量⑨：status≠ok 阻塞发布）
     assert body["field_validation_status"] == "ok"
     assert body["field_validation_carried_from"] == 1
@@ -2490,6 +2566,7 @@ def test_d7_revalidate_failure_marks_failed_reopens_and_demotes(
         )
     ).scalars().all()
     assert len(undo_rows) == 1 and undo_rows[0].reverts_resolution_id == resolution_id
+    assert undo_rows[0].id == undo_resolution_id  # 透出的 id 就是那行撤销处置
     # "验证失败不得 accepted"：候选不再停在 accepted
     assert migrated_db.get(type(candidate), candidate.id).status != "accepted"
     audit = migrated_db.execute(

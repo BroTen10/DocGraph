@@ -10,8 +10,10 @@
 ①     ``rule_finding``           ``rule_findings`` 行（仅 escalated 或 blocking 入箱）
 ②     ``ontology_collision``     ``ontology_candidates.status='escalated_collision'``
                                   与同因 ``RuleFinding`` **双向合并为 1 条**
-③     ``field_binding_conflict`` 只有函数 ``field_binding_service.find_conflicts``
-                                  ⇒ ``allowed_actions == []``，写通道挂起（归 E6.3）
+③     ``field_binding_conflict`` ``field_binding_service.conflict_groups``（**含注册表别名
+                                  声明**）；E6.3 起有写通道 ``provide_term``（人只给"选谁 +
+                                  适用范围 + 理由"，数据变更由 ``field_binding_service`` 生成）；
+                                  已有裁决时同一组再入箱会带 ``undo``（需求 ⑦ 的退出路径）
 ④     ``evidence_conflict``      ``fact_candidates`` / ``canonical_facts`` 的
                                   ``conflicting|illegible|truncated``（``absent`` 不入箱）
 ⑤     ``review_evidence_gap``    ``review_results.detail["evidence_gap"]``（按同 need 折叠）
@@ -30,7 +32,8 @@
    并在 ``sources[]`` 里显式上报（``status="unavailable"`` + ``read_error``），绝不静默。
 2. **只委派、不构造源行（Q6 / 红线 2）**：本模块**绝不**构造 ``FindingResolution`` /
    ``ReviewResult`` / ``CanonicalFact`` / ``FieldBinding`` 行（AST 守卫断言）。resolve 与
-   revalidate 一律调用既有入口；③ 与 ⑧ 一律 ``409 source_write_channel_pending``。
+   revalidate 一律调用既有入口；E6.3 起 ③ 走 ``field_binding_service``（仍只委派），
+   只有 ⑧（``knowledge_promotion_failure``，E7.2/E7.3 未实现）仍 ``409 source_write_channel_pending``。
 3. **取不到 = ``null``，绝不编造（Q4 / 红线 1）**：九字段逐字段给出 ``provenance``
    （逐字来自源数据的码才算 ``row``；② 仅候选 / ③ / ④ / ⑥⑦ 的**合成码**一律
    ``derived:<判据>``）。``recommended_action`` **绝不来自"原因码 → 动作"映射表**
@@ -122,11 +125,10 @@ REVIEW_SOURCES: tuple[str, ...] = (
     "review_judge_challenged",
 )
 
-#: 写通道挂起（归 E6.3 / E7.3）：resolve 一律 409，**绝不新建写通道**。
-WRITE_CHANNEL_PENDING_SOURCES: tuple[str, ...] = (
-    "field_binding_conflict",
-    "knowledge_promotion_failure",
-)
+#: 写通道挂起（归 E7.3）：resolve 一律 409，**绝不新建写通道**。
+#: E6.3 起 ③ ``field_binding_conflict`` **已建立**写通道（``field_binding_service``）⇒ 移出本表；
+#: 仅 ⑧ ``knowledge_promotion_failure`` 仍挂起（生产者 E7.2/E7.3 未实现）。
+WRITE_CHANNEL_PENDING_SOURCES: tuple[str, ...] = ("knowledge_promotion_failure",)
 
 #: 确定性 revalidate 只覆盖 ①②（Q7）。
 DETERMINISTIC_REVALIDATE_SOURCES: tuple[str, ...] = ("rule_finding", "ontology_collision")
@@ -174,8 +176,15 @@ FINDING_ACTIONS: tuple[str, ...] = (
     "reject",
 )
 #: ② 的写通道是 ``ontology_resolver.apply_resolution``（``undo`` 只对已裁决候选有意义，
-#: 而**已裁决的候选不在收件箱里**，故不作为收件箱动作）。
-ONTOLOGY_ACTIONS: tuple[str, ...] = ("provide_term", "reject")
+#: 而**已裁决的候选不在收件箱里**，故不作为收件箱动作）。E6.3 补齐另外两个人工动作：
+#: ``new_provisional``（作为新概念 provisional）与 ``request_sample``（请求补样例，
+#: **零知识资产写入**；候选仍在收件箱 ⇒ 如实表示"仍待裁决"）。
+ONTOLOGY_ACTIONS: tuple[str, ...] = (
+    "provide_term",
+    "new_provisional",
+    "reject",
+    "request_sample",
+)
 #: ④ 的写通道是 ``contract_service.update_doc_ocr_fields``（人工修正 OCR 字段）。
 EVIDENCE_ACTIONS: tuple[str, ...] = ("edit_source",)
 #: ⑤⑥⑦ 的写通道是 ``review_service.update_result_status``：
@@ -896,16 +905,52 @@ def _load_ontology_candidates(
 
 def _load_field_bindings(
     db: Session, *, tenant_id: uuid.UUID, snapshot_at: datetime, cap: int
-) -> tuple[dict[tuple[str, str], tuple[FieldBinding, ...]], bool]:
-    """③ 冲突绑定（判据单一定义在 ``field_binding_service.conflict_groups``）。"""
+) -> tuple[
+    dict[tuple[str, str], tuple[FieldBinding, ...]],
+    bool,
+    dict[tuple[str, str], dict[str, Any]],
+    dict[tuple[str, str], str],
+]:
+    """③ 冲突绑定（判据单一定义在 ``field_binding_service.conflict_groups``）。
+
+    返回 ``(分组, 截断, 已有裁决, 注册表现有指向)``：**已有裁决**按 ``(doc_type, fold(doc_key))``
+    索引（E6.3：同组再次入箱时人要先能撤销上一次的决定 ⇒ 该项带 ``undo``）；
+    **注册表现有指向**按 ``(doc_type, doc_key)`` 索引（"现在指向谁"必须可见）。
+    """
 
     from . import field_binding_service as fbs
+    from .ontology_resolver import fold_name
 
     groups = fbs.conflict_groups(
         db, tenant_id, limit=int(cap), snapshot_at=snapshot_at
     )
     truncated = bool(getattr(groups, "truncated", False))
-    return dict(groups), truncated
+    doc_types = sorted({key[0] for key in groups.keys()})
+    decisions: dict[tuple[str, str], dict[str, Any]] = {}
+    if doc_types:
+        receipts = db.execute(
+            select(OntologyCandidate).where(
+                OntologyCandidate.tenant_id == tenant_id,
+                OntologyCandidate.kind == "field",
+                OntologyCandidate.owner_name.in_(doc_types),
+                # 只有**真正的裁决**才算"已有裁决"：``undo`` 之后收据的动作是 ``undo``，
+                # 若把它也算进来，该组会永远显示可撤销而第二次撤销必 409（复审阻塞项）
+                OntologyCandidate.resolution_action == "provide_term",
+            )
+        ).scalars()
+        for row in receipts:
+            key = (str(row.owner_name), str(row.normalized_name))
+            decisions.setdefault(
+                key,
+                {
+                    "candidate_id": str(row.id),
+                    "action": row.resolution_action,
+                    "canonical": row.matched_canonical,
+                    "status": row.status,
+                    "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
+                },
+            )
+    return dict(groups), truncated, decisions, fbs.registry_claims(db, tenant_id, doc_types)
 
 
 def _load_fact_candidates(
@@ -1281,12 +1326,27 @@ def _alias_write_skipped_item(candidate: OntologyCandidate) -> WorkItem:
     )
 
 
-def _field_binding_item(doc_type: str, doc_key: str, rows: Sequence[FieldBinding]) -> WorkItem:
-    """③ 冲突绑定：**有检出、无写通道**。"""
+#: ③ 写通道的动作闭集（E6.3）：人选一个规范字段（``provide_term``）。
+#: ``undo`` **只在"这一组已经有裁决"时**才可达（需求 ⑦ 的退出路径）——裁决后该组会离开
+#: 收件箱，除非**新增第三个 rule_field** 让同组再次入箱；那时人要先能反悔上一次的决定。
+FIELD_BINDING_ACTIONS: tuple[str, ...] = ("provide_term",)
+FIELD_BINDING_ACTIONS_WITH_UNDO: tuple[str, ...] = ("provide_term", "undo")
 
-    rule_fields = sorted({str(row.rule_field) for row in rows})
+
+def _field_binding_item(
+    doc_type: str,
+    doc_key: str,
+    rows: Sequence[FieldBinding],
+    *,
+    registry_claim: str | None = None,
+    prior_decision: Mapping[str, Any] | None = None,
+) -> WorkItem:
+    """③ 冲突绑定：**判据在 ``field_binding_service``，这里只投影 + 标注写通道**。"""
+
+    rule_fields = sorted({str(row.rule_field) for row in rows} | ({str(registry_claim)} if registry_claim else set()))
     binding_ids = sorted({str(row.id) for row in rows})
     latest = max((_as_dt(row.last_seen) for row in rows), default=_utcnow())
+    actions = FIELD_BINDING_ACTIONS_WITH_UNDO if prior_decision else FIELD_BINDING_ACTIONS
     ref = {
         "doc_type": str(doc_type),
         "doc_key": str(doc_key),
@@ -1297,7 +1357,32 @@ def _field_binding_item(doc_type: str, doc_key: str, rows: Sequence[FieldBinding
         },
         "statuses": sorted({str(row.status) for row in rows}),
         "source_ref_digest": _field_binding_digest(doc_type, doc_key, rows),
+        # 注册表现有指向（"现在指向谁"必须可见；没有就 null，不编造）
+        "registry_alias": str(registry_claim) if registry_claim else None,
+        # 已有的同键裁决（有 ⇒ 这次是"新增第三个候选再次入箱"，人可先撤销）
+        "prior_decision": dict(prior_decision) if prior_decision else None,
+        "allowed_scopes": list(fbs_scopes()),
     }
+    candidates = [
+        {
+            "rule_field": str(row.rule_field),
+            "binding_id": str(row.id),
+            "evidence_count": int(row.evidence_count or 0),
+            "status": str(row.status),
+            "origin": "binding_row",
+        }
+        for row in sorted(rows, key=lambda item: (str(item.rule_field), str(item.id)))
+    ]
+    if registry_claim:
+        candidates.append(
+            {
+                "rule_field": str(registry_claim),
+                "binding_id": None,
+                "evidence_count": None,
+                "status": "registry",
+                "origin": "registry_alias",
+            }
+        )
     return build_work_item(
         source="field_binding_conflict",
         subject_token=f"{doc_type}|{doc_key}",
@@ -1311,17 +1396,9 @@ def _field_binding_item(doc_type: str, doc_key: str, rows: Sequence[FieldBinding
             doc_types=[doc_type],
         ),
         cluster_origin=PROVENANCE_DERIVED,
-        allowed_actions=(),
+        allowed_actions=actions,
         source_ref=ref,
-        candidates=tuple(
-            {
-                "rule_field": str(row.rule_field),
-                "binding_id": str(row.id),
-                "evidence_count": int(row.evidence_count or 0),
-                "status": str(row.status),
-            }
-            for row in sorted(rows, key=lambda item: (str(item.rule_field), str(item.id)))
-        ),
+        candidates=tuple(candidates),
         doc_types=[doc_type],
         confidence_gap=None,
         recommended_action=None,
@@ -1331,6 +1408,14 @@ def _field_binding_item(doc_type: str, doc_key: str, rows: Sequence[FieldBinding
         attempt_count=None,
         attempt_count_provenance=UNAVAILABLE_SEMANTICS_MISMATCH,
     )
+
+
+def fbs_scopes() -> tuple[str, ...]:
+    """③ 支持的适用范围闭集（**单一真源**在 ``field_binding_service``）。"""
+
+    from . import field_binding_service as fbs
+
+    return tuple(fbs.BINDING_SCOPES)
 
 
 def _field_binding_digest(doc_type: str, doc_key: str, rows: Sequence[FieldBinding]) -> str:
@@ -1752,12 +1837,20 @@ def project_work_items(
 
     # ---- ③ 字段绑定冲突 ----
     try:
-        groups, truncated = _load_field_bindings(
+        from .ontology_resolver import fold_name as _fold
+
+        groups, truncated, decisions, claims = _load_field_bindings(
             db, tenant_id=tenant_id, snapshot_at=bound, cap=cap
         )
         for (doc_type, doc_key), rows in sorted(groups.items(), key=lambda pair: (pair[0][0], pair[0][1])):
             collected["field_binding_conflict"].append(
-                _field_binding_item(doc_type, doc_key, rows)
+                _field_binding_item(
+                    doc_type,
+                    doc_key,
+                    rows,
+                    registry_claim=claims.get((doc_type, doc_key)),
+                    prior_decision=decisions.get((doc_type, _fold(doc_key))),
+                )
             )
         reports.append(
             _report(
@@ -1765,7 +1858,7 @@ def project_work_items(
                 items=len(collected["field_binding_conflict"]),
                 scanned=sum(len(rows) for rows in groups.values()),
                 truncated=truncated,
-                detail={"write_channel": "pending:E6.3"},
+                detail={"write_channel": "field_binding_service.resolve_binding_conflict"},
             )
         )
     except Exception as exc:  # noqa: BLE001
@@ -2007,6 +2100,28 @@ def inbox_mode(db: Session, tenant_id: uuid.UUID, *, rule_set_id: uuid.UUID | No
 # ============================================================================
 
 
+def inbox_mode_reason(db: Session, tenant_id: uuid.UUID, *, rule_set_id: uuid.UUID | None = None) -> str:
+    """off 档的**机读原因**（E6.3 C3）：逐字取开关解析的 ``reason``，**不编造**。
+
+    ``inbox_disabled`` 一个码不足以说明"为什么是 off"：``MODE_OFF``（声明为 off）、
+    ``KILL_SWITCH``、``SCOPE_MISS_TENANT``、``FLAGS_INVALID_MODE_VALUE`` 等都能把档位压到 off。
+    读失败 ⇒ ``DB_ERROR``（与 ``inbox_mode`` 的 fail-closed 同口径）。
+
+    **如实边界**：503 路径（``routers/exceptions.py::_gate``）**不传 ``rule_set_id``** ⇒
+    规则集维度的 ``SCOPE_MISS_RULE_SET`` / ``SCOPE_MISS_RULE_SET_NULL`` 在本端点
+    **不可达**；需要那一维的调用方必须显式传 ``rule_set_id``。
+    """
+
+    from . import settings_service
+
+    try:
+        flags = settings_service.get_pipeline_flags(db, tenant_id, rule_set_id=rule_set_id)
+    except Exception:  # pragma: no cover - 读失败一律 off（fail-closed）
+        logger.warning("读取流水线开关失败，收件箱按 off 处理", exc_info=True)
+        return "DB_ERROR"
+    return str(flags.flag(INBOX_MODE_KEY).reason or "")
+
+
 def _require_mode(mode: str) -> None:
     if mode == "off":
         raise InboxError("inbox_disabled", "收件箱开关为 off", status_code=503)
@@ -2135,6 +2250,17 @@ def resolve_work_item(
         )
     elif item.source == "ontology_collision":
         outcome = _dispatch_ontology(
+            db,
+            tenant_id=tenant_id,
+            item=item,
+            action=normalized,
+            body=body,
+            actor_user_id=actor_user_id,
+            resolver_id=resolver_id,
+            resolver_type=resolver_type,
+        )
+    elif item.source == "field_binding_conflict":
+        outcome = _dispatch_field_binding(
             db,
             tenant_id=tenant_id,
             item=item,
@@ -2324,6 +2450,7 @@ def _dispatch_ontology(
             "ontology_resolution_action_unknown",
             "ontology_nothing_to_undo",
             "ontology_target_unknown",
+            "ontology_target_rejected",
             "alias_write_denied",
         }:
             raise InboxError(code, str(exc), status_code=409) from exc
@@ -2339,6 +2466,130 @@ def _dispatch_ontology(
                 "channel": "ontology_resolver.apply_resolution",
                 "candidate_id": str(candidate_id),
                 "canonical": result.get("canonical"),
+            },
+        ),
+    )
+
+
+def _dispatch_field_binding(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    item: WorkItem,
+    action: str,
+    body: Mapping[str, Any],
+    actor_user_id: uuid.UUID | None,
+    resolver_id: str,
+    resolver_type: str = "human",
+) -> ResolveOutcome:
+    """③ ⇒ ``field_binding_service``（E6.3 新写通道；**本模块只委派，绝不构造源行**）。
+
+    - ``provide_term``：人选一个规范字段（``canonical`` 或 ``rule_field`` 载荷）+ 适用范围
+      （``scope`` 只接受 ``doc_type``/缺省；否则 **422 ``binding_scope_unsupported``**）；
+    - ``undo``：撤销同键的**上一次**裁决（需求 ⑦ 的退出路径；只在已有裁决时可达）。
+    """
+
+    from . import field_binding_service as fbs
+
+    rationale = _rationale_of(body)
+    ref = dict(item.source_ref)
+    doc_type = str(ref.get("doc_type") or "")
+    doc_key = str(ref.get("doc_key") or "")
+    if action == "undo":
+        prior = ref.get("prior_decision")
+        receipt_id = str((prior or {}).get("candidate_id") or "") if isinstance(prior, Mapping) else ""
+        if not receipt_id:
+            raise InboxError(
+                "binding_nothing_to_undo",
+                "该冲突组没有可撤销的既有裁决",
+                status_code=409,
+                details={"work_item_id": item.work_item_id},
+            )
+        try:
+            result = fbs.undo_binding_conflict(
+                db,
+                tenant_id,
+                receipt_id=uuid.UUID(receipt_id),
+                rationale={"summary": str(rationale.get("summary") or "")},
+                resolver_type=resolver_type,
+                resolver_id=resolver_id,
+            )
+        except fbs.BindingResolutionError as exc:
+            # 与 ``provide_term`` 同一契约：服务层直调者与 HTTP 调用者看到**一种**错误类型
+            raise InboxError(
+                exc.code, exc.message, status_code=exc.status_code, details=exc.details
+            ) from exc
+        return ResolveOutcome(
+            work_item_id=item.work_item_id,
+            source=item.source,
+            action=action,
+            status="provisional_active",
+            resolution_id=str(receipt_id),
+            dispatched=(
+                {
+                    "channel": "field_binding_service.undo_binding_conflict",
+                    "doc_type": result.get("doc_type"),
+                    "doc_key": result.get("doc_key"),
+                    "removed": list(result.get("removed") or []),
+                    "restored_binding_ids": list(result.get("restored_binding_ids") or []),
+                    "winner_restored_binding_ids": list(
+                        result.get("winner_restored_binding_ids") or []
+                    ),
+                },
+            ),
+        )
+    # 适用范围闸门先于任何写入（引擎无法兑现的范围**绝不**静默忽略）
+    scope = body.get("scope")
+    supported = list(fbs.BINDING_SCOPES)
+    if scope is not None and str(scope).strip() not in supported:
+        raise InboxError(
+            "binding_scope_unsupported",
+            f"适用范围 {scope!r} 引擎无法兑现（只支持 {supported}）；"
+            "更细粒度（按规则/按簇例外）尚未实现，绝不静默写一个被忽略的范围",
+            status_code=422,
+            details={"scope": str(scope), "supported": supported},
+        )
+    chosen = body.get("rule_field")
+    if chosen is None:
+        chosen = body.get("canonical")
+    if chosen is None or not str(chosen).strip():
+        raise InboxError(
+            "action_payload_invalid",
+            "provide_term 需要选中一个规范字段（载荷 canonical 或 rule_field）",
+            status_code=422,
+            details={"candidates": list(ref.get("rule_fields") or [])},
+        )
+    try:
+        result = fbs.resolve_binding_conflict(
+            db,
+            tenant_id,
+            doc_type=doc_type,
+            doc_key=doc_key,
+            rule_field=chosen,
+            scope=None if scope is None else str(scope),
+            rationale={"summary": str(rationale.get("summary") or "")},
+            resolver_type=resolver_type,
+            resolver_id=resolver_id,
+            actor_user_id=actor_user_id,
+        )
+    except fbs.BindingResolutionError as exc:
+        raise InboxError(
+            exc.code, exc.message, status_code=exc.status_code, details=exc.details
+        ) from exc
+    return ResolveOutcome(
+        work_item_id=item.work_item_id,
+        source=item.source,
+        action=action,
+        status=str(result.get("status") or "merged"),
+        resolution_id=str(result.get("resolution_id") or "") or None,
+        dispatched=(
+            {
+                "channel": "field_binding_service.resolve_binding_conflict",
+                "doc_type": result.get("doc_type"),
+                "doc_key": result.get("doc_key"),
+                "rule_field": result.get("canonical"),
+                "scope": result.get("scope"),
+                "excluded": list(result.get("excluded") or []),
             },
         ),
     )
@@ -2500,10 +2751,14 @@ def _dispatch_review(
     )
 
 
-#: bulk 事务原子性：①② 的既有入口不自行提交 ⇒ 真・单事务；
+#: bulk 事务原子性：①②③ 的既有入口不自行提交 ⇒ 真・单事务（③ E6.3 的新写通道同样只 flush）；
 #: ④⑤⑥⑦ 的既有入口内部 ``commit()``（不由本任务改动）⇒ **如实标注** ``atomic=false``。
 #: 前置条件校验**先于任何写入**（Q6b），因此"绝不发生半应用"仍然成立。
-ATOMIC_BULK_SOURCES: tuple[str, ...] = ("rule_finding", "ontology_collision")
+ATOMIC_BULK_SOURCES: tuple[str, ...] = (
+    "rule_finding",
+    "ontology_collision",
+    "field_binding_conflict",
+)
 
 
 def bulk_resolve_work_items(

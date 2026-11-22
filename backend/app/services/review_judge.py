@@ -99,6 +99,10 @@ class JudgeReport:
         self.bindings_recorded = 0
         self.bindings_promoted = 0
         self.bindings_dropped = 0
+        # E6.3（D6/Q5）：绑定**晋升**被跳过时的原因分布（``conflict_group`` /
+        # ``owner_row_missing`` / ``existing_mapping_differs``）。空字典 ⇒ 不入 summary
+        # （与 E5.4 ``gap`` 同口径：off 档逐键不变）。
+        self.bindings_dropped_reasons: dict = {}
         self.role_bindings = 0
         # Task E5.3：V2 档位与影子差异指标（**只进 summary**：影子档绝不改任何 ReviewResult 行）
         self.v2_mode = BUNDLE_MODE_OFF
@@ -137,6 +141,9 @@ class JudgeReport:
         # E5.4：**空值不入 dict**（无缺口报告的 `off` 档与引入前逐键相同）
         if self.gap:
             payload["gap"] = dict(self.gap)
+        # E6.3：同上口径——没有"被跳过的晋升"就不多键
+        if self.bindings_dropped_reasons:
+            payload["bindings_dropped_reasons"] = dict(self.bindings_dropped_reasons)
         return payload
 
 
@@ -1056,13 +1063,25 @@ def run_unified_judgement(
         try:
             from . import ontology_resolver as _onto
 
+            # E6.3（D6/Q5）：把三处静默 ``continue`` 变成可观测明细，记进**既有键**
+            # ``bindings_dropped``（+ 原因分布 ``bindings_dropped_reasons``）。
+            skips: list[dict] = []
             promoted = promote_bindings(
                 db,
                 tenant_id,
                 threshold=threshold,
                 mode=_onto.ontology_mode_for_tenant(db, tenant_id),
+                skipped=skips,
             )
             report.bindings_promoted += len(promoted)
+            if skips:
+                report.bindings_dropped += len(skips)
+                reasons = dict(report.bindings_dropped_reasons)
+                for item in skips:
+                    code = str(item.get("reason") or "unknown")
+                    reasons[code] = int(reasons.get(code) or 0) + 1
+                report.bindings_dropped_reasons = reasons
+                logger.info("字段绑定晋升被跳过 %d 条：%s", len(skips), reasons)
         except Exception as e:  # pragma: no cover - 沉淀失败不影响审查结论
             logger.warning("字段绑定升级失败（不影响本次判定）：%s", e)
     return report
