@@ -314,6 +314,26 @@ MAX_GATE_IDS = 50
 #: 卡死 ``publishing`` 回收的默认阈值（分钟），E2.7 接 lifespan 与发布入口。
 STALE_PUBLISHING_MINUTES = 30
 
+#: E6.4 / Q8-b：``resolve_finding`` 对 blocking Finding 的策略（闭集）。
+#: ``allow`` = 历史行为（默认 ⇒ 内部调用与既有用例逐字节不变）；
+#: ``verified_only`` = **用户面入口**在 ``rules.lifecycle_v2_mode=live`` 时必须传的档：
+#: blocking Finding **不得由普通处置关闭**（唯一人类出口是带有效期的 waiver）。
+BLOCKING_POLICY_ALLOW: str = "allow"
+BLOCKING_POLICY_VERIFIED_ONLY: str = "verified_only"
+BLOCKING_POLICIES: tuple[str, ...] = (BLOCKING_POLICY_ALLOW, BLOCKING_POLICY_VERIFIED_ONLY)
+
+#: ``verified_only`` 下对 blocking Finding **仍然允许**的动作集合。
+#: **空集是有意的、也是 R6 的机械登记**：``resolve_finding`` 的 5 个动作全部是"关闭"，
+#: 而"验证通过 ⇒ verified_resolved"被明确否决（``FindingResolution.patch`` 不落到 AST，
+#: 那样会把"验证通过"变成橡皮图章）⇒ live 档阻塞 Finding 今天**只有** waiver 一条出口。
+#: （``waive`` 归 :func:`waive_finding`，``undo`` 归 :func:`undo_resolution`，都不在本函数。）
+BLOCKING_POLICY_EXEMPT_ACTIONS: tuple[str, ...] = ()
+
+#: E6.4 / Q7：live 档 waiver 第 5 要素（有效期）缺失时的原因码。
+WAIVER_REQUIRES_EXPIRY_CODE: str = "waiver_requires_expiry"
+#: E6.4 / Q8-b：blocking Finding 被普通处置关闭时的原因码。
+BLOCKING_FINDING_POLICY_CODE: str = "blocking_finding_requires_waiver_or_verified_resolution"
+
 #: 原因码形态（真源在 ``models.rule_lifecycle``；服务层每个入口据此校验，
 #: 防止把自由文本写进审计）。
 REASON_CODE_RE = re.compile(REASON_CODE_PATTERN_TEXT)
@@ -2338,8 +2358,16 @@ def _validate_waiver(
     finding: RuleFinding,
     request: WaiverRequest,
     impact_snapshot: Mapping[str, Any] | None,
+    mode: str = "off",
 ) -> Mapping[str, Any]:
-    """四要素校验：理由 / 范围 / 操作者 / 影响快照（服务生成）。"""
+    """四要素校验：理由 / 范围 / 操作者 / 影响快照（服务生成）。
+
+    E6.4 / Q7：``mode == "live"`` 时追加**第 5 要素**——**所有 scope** 的豁免都必须给出
+    ``expires_at``（不只是 ``rule_set`` 宽豁免）。理由：live 档下 waiver 是阻塞 Finding
+    唯一的人类出口（R6），"永久豁免"等于把阻塞项变成永久静默；``off`` / ``shadow``
+    档口径不变（既有调用逐字节不变）。第 5 要素落在既有 ``applicability`` JSONB，
+    **不加表 / 列 / CHECK**。
+    """
 
     _assert_rationale_substance(request.rationale)
     if str(request.applicability.rule_set_id) != str(finding.rule_set_id):
@@ -2349,6 +2377,19 @@ def _validate_waiver(
         )
     if request.applicability.scope == "rule_set" and request.resolver_type != "human":
         raise WaiverIncomplete("scope=rule_set 的宽豁免必须由 human 授予（须带 expires_at）")
+    if mode == "live" and request.applicability.expires_at is None:
+        raise LifecycleValidationError(
+            (
+                "live 档下所有 scope 的 waiver 都必须给出 expires_at（第 5 要素）："
+                "豁免到期即失效，发布门会以 waiver_expired 复核"
+            ),
+            code=WAIVER_REQUIRES_EXPIRY_CODE,
+            details={
+                "finding_id": str(finding.id),
+                "scope": request.applicability.scope,
+                "blocking": bool(finding.blocking),
+            },
+        )
     if impact_snapshot is not None and not impact_snapshot:
         raise WaiverIncomplete("impact_snapshot 不能为空")
     return impact_snapshot or {}
@@ -2476,12 +2517,17 @@ def waive_finding(
     _impact_snapshot_override: Mapping[str, Any] | None = None,
     reason_code: str = "waiver_granted",
     correlation_id: str | None = None,
+    mode: str = "off",
 ) -> ResolutionResult:
-    """豁免一条 Finding（四要素缺一不可）。
+    """豁免一条 Finding（四要素缺一不可；live 档追加第 5 要素：有效期）。
 
     写入顺序（同事务、同一 savepoint）：① 先写 ``FindingResolution(action="waive")``；
     ② 再 CAS ``rule_findings``（``open/auto_repairing/escalated → waived``，``resolved_at=now``）；
     ③ 审计。CAS 失败整体回滚，**不留孤儿豁免行**。
+
+    ``mode``（E6.4 / Q7）：``rules.lifecycle_v2_mode`` 的生效档；``live`` 时**所有 scope**
+    都要求 ``applicability.expires_at``，缺失 ⇒ ``waiver_requires_expiry``（409）。
+    默认 ``"off"`` ⇒ 既有调用方逐字节不变。
 
     **影响快照一律由服务生成**（``_build_waiver_impact_snapshot``）：它决定 ``risk_level``
     与"豁免后是否仍阻塞发布"，绝不允许客户端控制。``_impact_snapshot_override`` 是
@@ -2509,7 +2555,9 @@ def waive_finding(
     injected = (
         dict(_impact_snapshot_override) if _impact_snapshot_override is not None else None
     )
-    _validate_waiver(finding=finding, request=request, impact_snapshot=injected)
+    _validate_waiver(
+        finding=finding, request=request, impact_snapshot=injected, mode=mode
+    )
     impact = _build_waiver_impact_snapshot(
         db, finding=finding, request=request, actor_user_id=actor_user_id
     )
@@ -2622,9 +2670,30 @@ def resolve_finding(
     validation: Mapping[str, Any] | None = None,
     reason_code: str | None = None,
     correlation_id: str | None = None,
+    blocking_policy: str = BLOCKING_POLICY_ALLOW,
 ) -> ResolutionResult:
-    """处置一条 Finding（LLM / 人 / 系统）：先写处置行，再 CAS 到终态。"""
+    """处置一条 Finding（LLM / 人 / 系统）：先写处置行，再 CAS 到终态。
 
+    ``blocking_policy``（E6.4 / Q8-b）：
+
+    - ``allow``（**默认**）：历史行为，内部调用与既有用例逐字节不变；
+    - ``verified_only``：**用户面入口**在 live 档必传。``finding.blocking`` 为真且动作
+      不在 :data:`BLOCKING_POLICY_EXEMPT_ACTIONS`（空集，见 R6）⇒
+      ``blocking_finding_requires_waiver_or_verified_resolution``；检查发生在
+      **写处置行之前** ⇒ 零 ``FindingResolution`` 行。``waive`` / ``undo`` 不属本函数，
+      因此不受影响。
+
+      **两个入口的可达性不同（实测，复审 N4）**：``POST /api/rule-findings/{id}/resolve``
+      上这是**可达的 409**（R5 登记的 "200 → 409"）；收件箱入口上 blocking 项的
+      ``allowed_actions`` 已收敛为 ``("waive",)``，非豁免动作在派发前就被 422
+      ``action_not_allowed`` 拦下 ⇒ 这条策略在收件箱是**纵深防御**。
+    """
+
+    if blocking_policy not in BLOCKING_POLICIES:
+        raise LifecycleValidationError(
+            f"blocking_policy 只能是 {list(BLOCKING_POLICIES)}，实际 {blocking_policy!r}",
+            code="blocking_policy_invalid",
+        )
     correlation_id = _short_correlation_id(correlation_id)
     request = _validate_contract(
         ResolutionRequest,
@@ -2653,6 +2722,26 @@ def resolve_finding(
     finding = _load_finding_for_decision(
         db, tenant_id=tenant_id, finding_id=finding_id, code="finding_not_open_for_resolution"
     )
+    if (
+        blocking_policy == BLOCKING_POLICY_VERIFIED_ONLY
+        and bool(finding.blocking)
+        and request.action not in BLOCKING_POLICY_EXEMPT_ACTIONS
+    ):
+        # **写处置行之前**拒绝：零 FindingResolution 行（零写入）
+        raise LifecycleValidationError(
+            (
+                "blocking Finding 不得由普通处置关闭：唯一人类出口是带有效期的 waiver"
+                "（或重新编译后由验证链路产出 verified_resolved）"
+            ),
+            code=BLOCKING_FINDING_POLICY_CODE,
+            details={
+                "finding_id": str(finding.id),
+                "action": request.action,
+                "blocking": True,
+                "exempt_actions": list(BLOCKING_POLICY_EXEMPT_ACTIONS),
+                "waiver_channel": "POST /api/exceptions/inbox/{work_item_id}/resolve action=waive",
+            },
+        )
     _assert_jsonb_clean(patch=dict(request.patch), validation=dict(request.validation))
     now = _utcnow()
 
@@ -4069,6 +4158,13 @@ __all__ = [
     "INTERNAL_TRANSITIONS",
     "RESOLUTION_ACTION_TARGETS",
     "REJECT_REASON_CODES",
+    # E6.4 / Q7–Q8：blocking 策略与 waiver 第 5 要素（闭集 + 原因码）
+    "BLOCKING_POLICY_ALLOW",
+    "BLOCKING_POLICY_VERIFIED_ONLY",
+    "BLOCKING_POLICIES",
+    "BLOCKING_POLICY_EXEMPT_ACTIONS",
+    "BLOCKING_FINDING_POLICY_CODE",
+    "WAIVER_REQUIRES_EXPIRY_CODE",
     "GATE_SCOPES",
     "ENTITY_VOCABULARIES",
     "TERMINAL_STATUSES",

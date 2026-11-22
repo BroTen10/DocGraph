@@ -175,6 +175,12 @@ FINDING_ACTIONS: tuple[str, ...] = (
     "waive",
     "reject",
 )
+#: E6.4 / Q8-b：live 档下 **blocking** Finding 的允许动作（收敛为唯一人类出口）。
+#: 理由：live 档 `resolve_finding(blocking_policy="verified_only")` 对这 5 个"关闭类"动作
+#: 一律 409，若收件箱仍渲染 6 个按钮就是**死按钮**；`waive` 由 `waive_finding` 承担，
+#: 且 live 档要求带 `expires_at`（第 5 要素）。``off`` / ``shadow`` 档仍是 6 动作
+#: （旧行为逐字节不变）。
+BLOCKING_FINDING_ACTIONS: tuple[str, ...] = ("waive",)
 #: ② 的写通道是 ``ontology_resolver.apply_resolution``（``undo`` 只对已裁决候选有意义，
 #: 而**已裁决的候选不在收件箱里**，故不作为收件箱动作）。E6.3 补齐另外两个人工动作：
 #: ``new_provisional``（作为新概念 provisional）与 ``request_sample``（请求补样例，
@@ -1089,9 +1095,16 @@ def _load_review_results(
 
 
 def _finding_item(
-    finding: RuleFinding, *, linked_candidate: OntologyCandidate | None = None
+    finding: RuleFinding,
+    *,
+    linked_candidate: OntologyCandidate | None = None,
+    blocking_policy: str = "allow",
 ) -> WorkItem:
-    """①（或 ② 的联动 Finding）。"""
+    """①（或 ② 的联动 Finding）。
+
+    ``blocking_policy``（E6.4 / Q8-b）：live 档传 ``"verified_only"`` ⇒ blocking Finding 的
+    ``allowed_actions`` 收敛为 :data:`BLOCKING_FINDING_ACTIONS`（避免死按钮）。
+    """
 
     if linked_candidate is not None:
         source = "ontology_collision"
@@ -1162,7 +1175,9 @@ def _finding_item(
             row_cluster_key=finding.cluster_key,
         )[0],
         cluster_origin="row" if str(finding.cluster_key or "").strip() else PROVENANCE_DERIVED,
-        allowed_actions=FINDING_ACTIONS,
+        allowed_actions=_finding_actions(
+            finding, blocking_policy=blocking_policy
+        ),
         source_ref={
             "finding_id": str(finding.id),
             "fingerprint": finding.fingerprint,
@@ -1197,6 +1212,42 @@ def _finding_item(
 def _risk_from_impact(impact: Mapping[str, Any] | None) -> str | None:
     value = str((impact or {}).get("risk_level") or "").strip()
     return value if value in RISK_LEVELS else None
+
+
+def blocking_policy_for(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: Any
+) -> str:
+    """用户面入口的 blocking 策略（E6.4 / Q8-b）：``live`` ⇒ ``verified_only``。
+
+    开关经既有单一真源 ``rule_conflict_detector.resolve_detection_mode``（fail-closed 到
+    ``off``）；读失败一律退回 ``allow``（= 旧行为），**绝不因为读不到开关而收紧**。
+    """
+
+    from . import rule_conflict_detector, rule_lifecycle_service as lcs
+
+    try:
+        mode = rule_conflict_detector.resolve_detection_mode(db, tenant_id, rule_set_id)
+    except Exception:  # pragma: no cover - 开关读取失败按旧行为
+        logger.warning("读取生命周期开关失败，blocking 策略按 allow", exc_info=True)
+        return lcs.BLOCKING_POLICY_ALLOW
+    return (
+        lcs.BLOCKING_POLICY_VERIFIED_ONLY
+        if mode == "live"
+        else lcs.BLOCKING_POLICY_ALLOW
+    )
+
+
+def _finding_actions(finding: RuleFinding, *, blocking_policy: str) -> tuple[str, ...]:
+    """收件箱动作面：live 档的 blocking Finding 收敛为 ``("waive",)``（避免死按钮）。"""
+
+    from . import rule_lifecycle_service as lcs
+
+    if (
+        blocking_policy == lcs.BLOCKING_POLICY_VERIFIED_ONLY
+        and bool(finding.blocking)
+    ):
+        return BLOCKING_FINDING_ACTIONS
+    return FINDING_ACTIONS
 
 
 def _ontology_doc_types(candidate: OntologyCandidate) -> list[str]:
@@ -1765,6 +1816,16 @@ def project_work_items(
         reports.append(_report("knowledge_promotion_failure", items=0, error=message))
 
     consumed_findings: set[str] = set()
+    #: E6.4 / Q8-b：blocking 策略按 rule_set 记忆（开关是租户+规则集级的，别每条 Finding 读一次）
+    policy_cache: dict[Any, str] = {}
+
+    def _policy_for_finding(row: RuleFinding) -> str:
+        key = str(row.rule_set_id)
+        if key not in policy_cache:
+            policy_cache[key] = blocking_policy_for(
+                db, tenant_id=tenant_id, rule_set_id=row.rule_set_id
+            )
+        return policy_cache[key]
     escalated = [row for row in candidates if row.status == "escalated_collision"]
     skipped_alias = [row for row in candidates if "alias_write_skipped" in dict(row.rationale or {})]
     linked_findings: dict[str, RuleFinding] = {}
@@ -1784,7 +1845,11 @@ def project_work_items(
     for candidate in escalated:
         linked = linked_findings.get(str(candidate.id))
         collected["ontology_collision"].append(
-            _finding_item(linked, linked_candidate=candidate)
+            _finding_item(
+                linked,
+                linked_candidate=candidate,
+                blocking_policy=_policy_for_finding(linked),
+            )
             if linked is not None
             else _ontology_only_item(candidate)
         )
@@ -1794,7 +1859,9 @@ def project_work_items(
     if "rule_finding" not in {report.source for report in reports}:
         leftover = [row for row in findings if str(row.id) not in consumed_findings]
         for finding in leftover:
-            collected["rule_finding"].append(_finding_item(finding))
+            collected["rule_finding"].append(
+                _finding_item(finding, blocking_policy=_policy_for_finding(finding))
+            )
         reports.append(
             _report(
                 "rule_finding",
@@ -2346,6 +2413,18 @@ def _dispatch_rule_finding(
 
     rationale = _rationale_of(body)
     finding_id = uuid.UUID(str(item.source_ref["finding_id"]))
+    # E6.4 / Q8-b：用户面入口按 ``rules.lifecycle_v2_mode`` 决定 blocking 策略。
+    # **实测口径（复审 N4）**：live 档 blocking 项的 ``allowed_actions`` 已先收敛为
+    # ``("waive",)``，``resolve_work_item`` 因此在派发**之前**就回 422 ``action_not_allowed``
+    # ⇒ 这里的 ``verified_only`` 对 blocking 项**不可达**，是**纵深防御**（防未来有人放宽
+    # 动作面）。收件箱入口的实际码是 **422**；**409** 只属于
+    # ``POST /api/rule-findings/{id}/resolve``（R5 登记的契约变更）。
+    blocking_policy = blocking_policy_for(
+        db, tenant_id=tenant_id, rule_set_id=item.source_ref.get("rule_set_id")
+    )
+    blocking_policy_mode = (
+        "live" if blocking_policy == lcs.BLOCKING_POLICY_VERIFIED_ONLY else "off"
+    )
     if action == "waive":
         applicability = {
             "scope": "finding",
@@ -2368,6 +2447,7 @@ def _dispatch_rule_finding(
             resolver_type=resolver_type,
             resolver_id=resolver_id,
             actor_user_id=actor_user_id,
+            mode=blocking_policy_mode,
         )
         return ResolveOutcome(
             work_item_id=item.work_item_id,
@@ -2392,6 +2472,7 @@ def _dispatch_rule_finding(
         patch=dict(body.get("patch") or {}),
         validation=dict(body.get("validation") or {}),
         reason_code=body.get("reason_code"),
+        blocking_policy=blocking_policy,
     )
     return ResolveOutcome(
         work_item_id=item.work_item_id,
@@ -3211,14 +3292,25 @@ def load_work_item_target(
         finding = _finding_target(db, tenant_id=tenant_id, token=token)
         if finding is None:
             raise InboxError("work_item_not_found", "Finding 不存在", status_code=404)
-        return _finding_item(finding)
+        return _finding_item(
+            finding,
+            blocking_policy=blocking_policy_for(
+                db, tenant_id=tenant_id, rule_set_id=finding.rule_set_id
+            ),
+        )
     if source == "ontology_collision":
         candidate = _ontology_target(db, tenant_id=tenant_id, token=token)
         if candidate is None:
             raise InboxError("work_item_not_found", "本体候选不存在", status_code=404)
         linked = _linked_finding_for(db, tenant_id=tenant_id, candidate=candidate)
         return (
-            _finding_item(linked, linked_candidate=candidate)
+            _finding_item(
+                linked,
+                linked_candidate=candidate,
+                blocking_policy=blocking_policy_for(
+                    db, tenant_id=tenant_id, rule_set_id=linked.rule_set_id
+                ),
+            )
             if linked is not None
             else _ontology_only_item(candidate)
         )
@@ -3715,6 +3807,7 @@ __all__ = [
     "FAMILY_REASON_PROVENANCE",
     "FACT_STATUS_REASON_PROVENANCE",
     "FINDING_ACTIONS",
+    "BLOCKING_FINDING_ACTIONS",
     "GAP_REASON_FALLBACK",
     "GAP_REASON_FALLBACK_PROVENANCE",
     "IMPACT_KEYS",

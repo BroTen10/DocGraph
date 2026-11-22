@@ -689,9 +689,16 @@ def resolve_finding_endpoint(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> FindingResolveResponse:
-    """人工处置：结论与理由进数据（Resolution 行），**不接受"裸改状态"**。"""
+    """人工处置：结论与理由进数据（Resolution 行），**不接受"裸改状态"**。
+
+    E6.4 / Q8-b（R5 登记的真实契约变更）：``rules.lifecycle_v2_mode=live`` 时，对
+    ``blocking=True`` 的 Finding，本端点的 5 个"关闭类"动作**由 200 变为 409**
+    ``blocking_finding_requires_waiver_or_verified_resolution``（唯一人类出口是带有效期的
+    waiver，见收件箱 ``action='waive'``）。
+    """
 
     finding = _load_finding(db, ctx.tenant.id, finding_id)
+    blocking_policy = inbox_blocking_policy(db, ctx.tenant.id, finding.rule_set_id)
     try:
         rationale = RationaleSpec.model_validate(dict(payload.rationale))
     except Exception as exc:  # noqa: BLE001 - 422 契约：理由必须结构化且不空洞
@@ -712,13 +719,16 @@ def resolve_finding_endpoint(
             patch=dict(payload.patch or {}),
             validation=dict(payload.validation or {}),
             reason_code=payload.reason_code,
+            blocking_policy=blocking_policy,
         )
     except lcs.LifecycleEntityNotFound as exc:
         db.rollback()
         raise HTTPException(status_code=404, detail="Finding 不存在") from exc
     except lcs.LifecycleValidationError as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+        raise HTTPException(
+            status_code=409, detail=_lifecycle_error_detail(exc)
+        ) from exc
     except (lcs.IllegalStateTransition, lcs.ConcurrentStateChange) as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
@@ -730,6 +740,29 @@ def resolve_finding_endpoint(
         resolution_id=str(result.resolution_id),
         reason_code=result.reason_code,
     )
+
+
+def _lifecycle_error_detail(exc: Exception) -> dict[str, Any]:
+    """409 detail：带上服务层的 ``details``（如 ``blocked[]`` / ``waiver`` 归属）。"""
+
+    payload: dict[str, Any] = {
+        "error": str(getattr(exc, "code", "") or type(exc).__name__),
+        "message": str(exc),
+    }
+    details = getattr(exc, "details", None)
+    if details:
+        payload["details"] = dict(details)
+    return payload
+
+
+def inbox_blocking_policy(
+    db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID
+) -> str:
+    """② 用户面入口的 blocking 策略（与收件箱**同一个**函数，不另写一套）。"""
+
+    from ..services import exception_inbox_service as inbox
+
+    return inbox.blocking_policy_for(db, tenant_id=tenant_id, rule_set_id=rule_set_id)
 
 
 # ============================================================================

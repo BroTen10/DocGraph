@@ -1,4 +1,12 @@
-"""规则管理路由。"""
+"""规则管理路由。
+
+E6.4 / Q5–Q6：规则四轴各有独立通道，旧的批量确认标 **deprecated**：
+
+- ``POST /api/rules/{rule_id}/accept``：轴① 接受内容（只写 ``status`` / ``confirmed_*``）；
+- ``POST /api/rules/{rule_id}/execution``：轴② 启用执行（必须属于 published version）；
+- ``POST /api/rules/confirm``：**deprecated**；``rules.lifecycle_v2_mode=live`` 时 409
+  ``batch_confirm_retired_in_live_mode``（不再假装一次能做完四轴）。
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,7 @@ import logging
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from ..auth.dependencies import AuthContext, require_permission
@@ -16,9 +24,11 @@ from ..schemas.rule import (
     ConflictDetectionResponse,
     RuleBatchConfirmRequest,
     RuleCreate,
+    RuleExecutionRequest,
     RuleImportRequest,
     RuleImportResponse,
     RuleImportRunOut,
+    RuleMutationOut,
     RuleOut,
     RuleUpdate,
 )
@@ -28,10 +38,30 @@ from ..services import (
     rule_import_service,
     rule_service,
 )
+from ..services.rule_service import RuleAxisRefused
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/rules", tags=["rules"])
+
+#: 旧批量确认的退役日（Sunset 头，HTTP-date）。
+CONFIRM_SUNSET = "Wed, 31 Dec 2026 23:59:59 GMT"
+
+
+def _deprecation_headers() -> dict[str, str]:
+    """旧端点的四个标准头（Q5）：**可机械断言**，不靠人读文档。"""
+
+    return {
+        "Deprecation": "true",
+        "Sunset": CONFIRM_SUNSET,
+        "Link": '</api/rules/{rule_id}/accept>; rel="successor-version"',
+        "Warning": '299 - "deprecated: use POST /api/rules/{rule_id}/accept + /execution"',
+    }
+
+
+def _axis_refused(exc: RuleAxisRefused) -> HTTPException:
+    return HTTPException(status_code=409, detail=exc.as_detail())
+
 
 
 @router.get("", response_model=list[RuleOut])
@@ -62,18 +92,31 @@ def list_rules(
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
-@router.post("", response_model=RuleOut, status_code=201)
+@router.post("", response_model=RuleMutationOut, status_code=201)
 def create_rule(
     payload: RuleCreate,
     rule_set_id: uuid.UUID = Query(..., description="所属规则集 ID"),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
-) -> RuleOut:
-    """创建规则（挂在指定规则集下）。"""
+) -> RuleMutationOut:
+    """创建规则（挂在指定规则集下）。
+
+    ``live`` 档拒收 ``status='confirmed'`` 与非空 ``defects``（409，整体零写入）：
+    创建即成"已确认并已关闭缺陷"是旧语义；内容接受请走 ``POST /{rule_id}/accept``。
+    """
+    refusals = rule_service.creation_shadow_refusals(
+        db, ctx.tenant.id, rule_set_id, payload
+    )
     try:
-        return rule_service.create_rule(db, ctx.tenant.id, rule_set_id, payload)
+        rule_service.assert_creation_axes_allowed(
+            db, ctx.tenant.id, rule_set_id, payload
+        )
+        out = rule_service.create_rule(db, ctx.tenant.id, rule_set_id, payload)
+    except RuleAxisRefused as e:
+        raise _axis_refused(e) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
+    return RuleMutationOut(**out.model_dump(), would_refuse=refusals)
 
 
 @router.post("/import-batch", response_model=RuleImportResponse)
@@ -129,16 +172,27 @@ def list_import_runs(
     return [RuleImportRunOut.model_validate(row) for row in rows]
 
 
-@router.put("/{rule_id}", response_model=RuleOut)
+@router.put("/{rule_id}", response_model=RuleMutationOut)
 def update_rule(
     rule_id: uuid.UUID,
     payload: RuleUpdate,
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
-) -> RuleOut:
-    rule = rule_service.update_rule(
-        db, ctx.tenant.id, rule_id, payload, by_user_id=ctx.user.id
+) -> RuleMutationOut:
+    """更新规则；``live`` 档拒收 ``status`` / ``enabled`` / ``defects`` 三键（409，整体零写入）。"""
+    # shadow 的只读上报必须在写入之前算（写完之后旧链路已把缺陷标记为 resolved）
+    refusals = rule_service.shadow_refusals(
+        db,
+        ctx.tenant.id,
+        rule_id,
+        keys=payload.model_dump(exclude_unset=True).keys(),
     )
+    try:
+        rule = rule_service.update_rule(
+            db, ctx.tenant.id, rule_id, payload, by_user_id=ctx.user.id
+        )
+    except RuleAxisRefused as e:
+        raise _axis_refused(e) from e
     if rule is None:
         raise HTTPException(status_code=404, detail="规则不存在")
 
@@ -153,7 +207,7 @@ def update_rule(
             "规则 %s 已禁用：不再改动图谱（图谱由 RuleSetVersion 派生，见 E3.2）", rule_id
         )
 
-    return rule
+    return RuleMutationOut(**rule.model_dump(), would_refuse=refusals)
 
 
 @router.delete("/{rule_id}")
@@ -195,30 +249,121 @@ def delete_rules_batch(
     return {"success": True, "deleted": deleted}
 
 
-# ============ 批量确认 ============
-@router.post("/confirm")
+# ============ 轴①：接受内容 ============
+@router.post("/{rule_id}/accept")
+def accept_rule(
+    rule_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> dict:
+    """**轴①：接受内容**（候选语义正确）——只写 ``status`` / ``confirmed_*``。
+
+    幂等：已 ``confirmed`` ⇒ ``changed=false`` 且 ``confirmed_at`` / ``confirmed_by``
+    保持原值。**不碰** ``enabled``（轴②）与 ``defects``（轴③/④）。
+    """
+    try:
+        outcome = rule_service.accept_rule(
+            db, ctx.tenant.id, rule_id, confirmed_by=str(ctx.user.id)
+        )
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    rule = outcome.rule
+    return {
+        "success": True,
+        "deprecated": False,
+        "rule_id": str(rule.id),
+        "rule_code": rule.rule_code,
+        "status": rule.status,
+        "confirmed_at": rule.confirmed_at.isoformat() if rule.confirmed_at else None,
+        "confirmed_by": rule.confirmed_by,
+        "changed": outcome.changed,
+        "axes": {"content": "accepted", "execution": "unchanged", "defects": "unchanged"},
+    }
+
+
+# ============ 轴②：启用执行 ============
+@router.post("/{rule_id}/execution")
+def set_rule_execution(
+    rule_id: uuid.UUID,
+    payload: RuleExecutionRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> dict:
+    """**轴②：启用执行**——``enabled=false`` 恒放行；``enabled=true`` 必须属于 published version。
+
+    三个 409 码逐字：``axis_write_blocked_by_open_defect``（未处理阻塞缺陷）、
+    ``execution_requires_published_version``、``execution_disabled_by_published_version``。
+    """
+    try:
+        outcome = rule_service.set_rule_execution(
+            db, ctx.tenant.id, rule_id, enabled=bool(payload.enabled)
+        )
+    except RuleAxisRefused as e:
+        raise _axis_refused(e) from e
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {
+        "success": True,
+        "rule_id": str(outcome.rule_id),
+        "enabled": outcome.enabled,
+        "changed": outcome.changed,
+        "mode": outcome.mode,
+        "reason": outcome.reason,
+        "axes": {
+            "content": "unchanged",
+            "execution": "enabled" if outcome.enabled else "disabled",
+            "defects": "unchanged",
+        },
+    }
+
+
+# ============ 批量确认（deprecated）============
+@router.post("/confirm", deprecated=True)
 def confirm_rules_batch(
     payload: RuleBatchConfirmRequest,
+    response: Response,
     rule_set_id: uuid.UUID = Query(..., description="规则集 ID"),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> dict:
-    """批量确认规则。提供 ids 则仅确认这些；不提供则确认该规则集下所有 pending 规则。
+    """**deprecated**：批量确认规则（一次写四轴的旧语义）。
 
-    方案 A：确认即视为用户认可该规则及其全部缺陷，未处理缺陷会标记为"已处理"，
-    规则随即进入「正常规则」页签。
+    ``rules.lifecycle_v2_mode`` 三档：
+
+    - ``off`` / ``shadow``：逐字节旧行为（``shadow`` 只加性上报 ``would_refuse[]``）；
+    - ``live``：**409** ``batch_confirm_retired_in_live_mode``，整体零写入。替代通道 =
+      ``POST /api/rules/{rule_id}/accept``（轴①）+ ``POST /api/rules/{rule_id}/execution``（轴②）。
     """
+    for key, value in _deprecation_headers().items():
+        response.headers[key] = value
     try:
-        count = rule_service.confirm_rules_batch(
+        outcome = rule_service.confirm_rules_batch(
             db,
             ctx.tenant.id,
             rule_set_id,
             str(ctx.user.id),
             payload.ids,
         )
+    except RuleAxisRefused as e:
+        raise HTTPException(
+            status_code=409, detail=e.as_detail(), headers=_deprecation_headers()
+        ) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return {"success": True, "confirmed": count, "message": f"已确认 {count} 条规则"}
+    return {
+        "success": True,
+        "confirmed": outcome.confirmed,
+        "message": f"已确认 {outcome.confirmed} 条规则",
+        # ----- E6.4 / Q5：加性事实（旧客户端零破坏）-----
+        "deprecated": True,
+        "deprecation": _deprecation_headers(),
+        "successors": [
+            "POST /api/rules/{rule_id}/accept",
+            "POST /api/rules/{rule_id}/execution",
+        ],
+        "mode": outcome.mode,
+        "would_refuse": [dict(item) for item in outcome.would_refuse],
+    }
 
 
 # ============ 缺陷概览 ============

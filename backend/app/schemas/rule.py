@@ -136,15 +136,52 @@ class RuleOut(RuleBase):
     created_at: datetime
 
 
+class RuleMutationOut(RuleOut):
+    """``POST`` / ``PUT`` 的加性响应（E6.4 / Q4）。
+
+    ``shadow`` 档多一个只读清单："若切到 live，这一次写会被拒绝在哪"。
+
+    **放在这里而不是 ``RuleOut`` 上是设计选择，不是兼容性被迫**（E6.4 复审更正）：
+    ``RuleOut`` 是 ``GET /api/rules`` 与导入链路内部结果的契约，把"本次写会被拒在哪"
+    这种**操作级**事实塞进资源表示会让它在语义上错位（实测把它加到 ``RuleOut`` 上
+    并不会让既有用例变红）。上报只属于**变更响应**。
+    """
+
+    would_refuse: list[dict[str, Any]] = Field(default_factory=list)
+
+
 # pydantic v2 + `from __future__ import annotations`：路由请求体 TypeAdapter 需要
 # 在导入期完成前向引用解析，否则首次请求报 "not fully defined"
-for _rule_model in (RuleImportRequest, RuleImportResponse, ConflictReport, RuleCreate, RuleUpdate, RuleOut):
+for _rule_model in (
+    RuleImportRequest,
+    RuleImportResponse,
+    ConflictReport,
+    RuleCreate,
+    RuleUpdate,
+    RuleOut,
+    RuleMutationOut,
+):
     _rule_model.model_rebuild()
 
 
 class RuleBatchConfirmRequest(BaseModel):
-    """批量确认规则。ids 不传则确认该规则集下所有 pending 规则。"""
+    """批量确认规则。ids 不传则确认该规则集下所有 pending 规则。
+
+    **deprecated（E6.4 / Q5）**：live 档一律 409 ``batch_confirm_retired_in_live_mode``。
+    替代通道 = ``POST /api/rules/{rule_id}/accept``（轴①）+ ``POST /api/rules/{rule_id}/execution``（轴②）。
+    """
     ids: list[UUID] | None = None
+
+
+class RuleExecutionRequest(BaseModel):
+    """``POST /api/rules/{rule_id}/execution`` 的入参（E6.4 / Q6：轴② 执行启用）。
+
+    ``enabled=false`` 恒放行；``enabled=true`` 要求该规则属于 published version。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
 
 
 class ConflictItem(BaseModel):
