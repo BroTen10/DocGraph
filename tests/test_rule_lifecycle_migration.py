@@ -67,9 +67,14 @@ _TRIGGER_NAMES = {trigger for _, trigger, _, _ in TRIGGER_SPECS}
 #: （计划是不可变事实，不允许悬挂引用），drop 顺序必须**先它后 12 张表**；
 #: 触发器断言也把它算进来（``TRIGGER_SPECS`` 9 个）。
 _PLAN_TABLE = "rule_execution_plans"
+#: E3.2：``rule_graph_projections`` 以 NO ACTION DEFERRED 复合外键引用 ``rule_set_versions``
+#: 与 ``rule_sets``（投影行是"版本 × 投影器"的事实，不允许悬挂引用）——它不在 12 张
+#: 生命周期表里（表由 create_all 建、无触发器），但 drop 时必须一起带上，否则
+#: ``DROP TABLE rule_set_versions`` 会被它的外键挡住。
+_PROJECTION_TABLE = "rule_graph_projections"
 _TRIGGER_TABLES = (*RULE_LIFECYCLE_TABLES, _PLAN_TABLE)
 _DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(
-    (_PLAN_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
+    (_PLAN_TABLE, _PROJECTION_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
 )
 
 
@@ -247,8 +252,15 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
             # --- S2：逆依赖序 drop 这 11 张表后"只跑迁移" ---
             conn.execute(text(_DROP_TABLES_SQL))
             ensure_rule_lifecycle_tables(conn)
-            # 计划表不属那 12 张表（表由 create_all 建），这里补建后才能装它的触发器
-            Base.metadata.create_all(bind=conn, tables=[Base.metadata.tables[_PLAN_TABLE]])
+            # 计划表不属那 12 张表（表由 create_all 建），这里补建后才能装它的触发器；
+            # 投影台账同理（无触发器，但要恢复结构让最后的断言成立）
+            Base.metadata.create_all(
+                bind=conn,
+                tables=[
+                    Base.metadata.tables[_PLAN_TABLE],
+                    Base.metadata.tables[_PROJECTION_TABLE],
+                ],
+            )
             install_rule_lifecycle_triggers(conn)
             snapshot_s2 = _structure_snapshot(conn)
             triggers_s2 = _trigger_names(conn)
@@ -256,7 +268,12 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
             # --- S1：再 drop，纯 create_all（不装触发器） ---
             conn.execute(text(_DROP_TABLES_SQL))
             Base.metadata.create_all(
-                bind=conn, tables=[*tables, Base.metadata.tables[_PLAN_TABLE]]
+                bind=conn,
+                tables=[
+                    *tables,
+                    Base.metadata.tables[_PLAN_TABLE],
+                    Base.metadata.tables[_PROJECTION_TABLE],
+                ],
             )
             snapshot_s1 = _structure_snapshot(conn)
             triggers_s1 = _trigger_names(conn)

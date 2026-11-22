@@ -696,7 +696,9 @@ class CountingNeo4jClient:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
 
-    def write_rule_graph(self, *, graph_id, tenant_id, entities, relationships) -> None:
+    def write_rule_graph(
+        self, *, graph_id, tenant_id, entities, relationships, allow_v2_write=False
+    ) -> None:
         if self.fail:
             raise RuntimeError("neo4j 不可达（模拟）")
         self.calls.append(
@@ -705,6 +707,7 @@ class CountingNeo4jClient:
                 "tenant_id": str(tenant_id),
                 "entities": entities,
                 "relationships": relationships,
+                "allow_v2_write": bool(allow_v2_write),
             }
         )
 
@@ -1005,9 +1008,13 @@ def test_post_publish_projects_shadow_graph_after_commit(api_client, api_admin, 
     assert shadow["plan_count"] == 1
     assert shadow["node_count"] > 0 and shadow["edge_count"] > 0
     assert shadow["projection_hash"]
-    # graph_id 由**纯函数**决定（版本 + 内容哈希），不落库、可重算
+    # graph_id 由**纯函数**决定（版本 + 内容哈希 + 投影器版本），不落库、可重算。
+    # E3.2 / Q2b：投影器版本进 graph_id（投影器升级 = 新图，旧图保留 ⇒ MERGE 不留陈旧节点），
+    # 因此这里的期望值必须带 ``projector_version``（旧公式 = 不带该参数）。
     assert shadow["graph_id"] == projector.graph_id_for_version(
-        body["version_id"], content_hash=body["content_hash"]
+        body["version_id"],
+        content_hash=body["content_hash"],
+        projector_version=projector.PROJECTOR_VERSION,
     )
     assert len(client.calls) == 1
     call = client.calls[0]

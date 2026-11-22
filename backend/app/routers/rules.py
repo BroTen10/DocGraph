@@ -142,22 +142,16 @@ def update_rule(
     if rule is None:
         raise HTTPException(status_code=404, detail="规则不存在")
 
-    # 如果规则被禁用，同步清理图谱中该规则对应的节点/关系
+    # E3.2 / Q8（E2 入口）：**规则状态不再直接改图**。
+    # 旧实现在 `enabled=false` 时调用 `neo4j.remove_nodes_by_rule_id(...)` 从"最新快照图"
+    # 里删节点——那是"构图时决定规则状态"的反面：一次规则开关会让历史图谱永久失真，
+    # 且对 V2 版本图是越权写入。现在只改规则数据；图谱是版本的派生视图，
+    # 下次发布（新版本 → 新图）自然反映状态。保留一条 info 让行为变化可观测
+    # （测试钉住"零图写调用"，见 tests/test_versioned_graph_projection.py）。
     if payload.enabled is False:
-        try:
-            from ..services.rule_service import get_latest_snapshot
-            from ..neo4j_client import get_neo4j_client
-            snap = get_latest_snapshot(db, ctx.tenant.id, rule.rule_set_id)
-            if snap and snap.graph_id:
-                neo4j = get_neo4j_client()
-                neo4j.remove_nodes_by_rule_id(
-                    snap.graph_id,
-                    ctx.tenant.id,
-                    str(rule_id),
-                )
-                logger.info("规则 %s 已禁用，已从图谱 %s 中移除对应节点", rule_id, snap.graph_id)
-        except Exception:
-            logger.warning("规则禁用后同步图谱失败（不影响规则更新）", exc_info=True)
+        logger.info(
+            "规则 %s 已禁用：不再改动图谱（图谱由 RuleSetVersion 派生，见 E3.2）", rule_id
+        )
 
     return rule
 

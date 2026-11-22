@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -51,17 +52,22 @@ __all__ = [
     "LAYER_PLAN",
     "PROJECTOR_VERSION",
     "PROJECTION_NODE_TYPES",
+    "RULE_PRIVATE_NODE_PREFIXES",
     "SHADOW_STATUSES",
     "GraphEdge",
     "GraphNode",
     "GraphProjection",
     "PlanRef",
     "ShadowProjectionOutcome",
+    "digest_graph",
     "graph_id_for_version",
     "plan_ref_from_plan",
     "plan_ref_from_row",
+    "projector_token",
     "project_plan_set",
     "project_version_post_commit",
+    "projection_digest",
+    "projection_fingerprint",
     "projection_hash",
 ]
 
@@ -100,6 +106,15 @@ LAYER_COMPAT: Final[str] = "compat"
 #: ``graph_id`` 模板（Q6：本轮就含 ``rule_set_version_id``；可选拼内容哈希前缀）。
 GRAPH_ID_TEMPLATE: Final[str] = "rule_set_version:{version_id}"
 GRAPH_ID_HASH_CHARS: Final[int] = 16
+#: 投影器版本后缀模板（Q2b：投影器升级 = **新图**，旧图按步骤③保留 ⇒ 零残留）。
+GRAPH_ID_PROJECTOR_SUFFIX_TEMPLATE: Final[str] = ":p{projector_token}"
+#: ``graph_id`` 是**路径参数**（``GET /api/rules/graph/{graph_id}``）⇒ 必须 URL 路径安全。
+#: 投影器版本形如 ``rule_graph_projector/1``（带 ``/``），不归一化会让端点 404
+#: （E3.2 实测踩到：``/api/rules/graph/rule_set_version:…:prule_graph_projector/1`` 被当成
+#: 两段路径）。归一化只做字符替换，仍由 ``PROJECTOR_VERSION`` 唯一决定 ⇒ 确定性不变。
+GRAPH_ID_UNSAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]")
+#: 归一化后追加的原始串哈希长度（保证"不同原始版本串 ⇒ 不同 graph_id"的单射性）。
+GRAPH_ID_PROJECTOR_HASH_CHARS: Final[int] = 8
 
 #: 非字段实体的名字前缀（ASCII；避免与旧链路本体节点名撞车）。
 RULE_NODE_PREFIX: Final[str] = "rule:"
@@ -108,6 +123,29 @@ DOCTYPE_NODE_PREFIX: Final[str] = "doctype:"
 CLAUSE_NODE_PREFIX: Final[str] = "clause:"
 NEED_NODE_PREFIX: Final[str] = "need:"
 LITERAL_NODE_PREFIX: Final[str] = "literal:"
+
+#: **规则私有**节点的名字前缀（节点名里编了 ``rule_id`` ⇒ 只被一条规则写）。
+#: Q7 裁决：这些节点带全三元组（``rule_revision_id`` + ``version_id`` + schema）；
+#: 其余节点（``Field`` 的 ``文件类型.字段名``、``doctype:``、兼容层 ``CheckRoot``）
+#: 是**跨规则共享**节点，只带 version + schema——塞 revision 会得到"最后写入者胜"的**假精确**。
+RULE_PRIVATE_NODE_PREFIXES: Final[tuple[str, ...]] = (
+    RULE_NODE_PREFIX,
+    PLAN_NODE_PREFIX,
+    CLAUSE_NODE_PREFIX,
+    NEED_NODE_PREFIX,
+    LITERAL_NODE_PREFIX,
+)
+
+#: 版本三元组的属性名（Q7 逐字；E3.3 的版本固定与 E3.4 的对比都按这些键读）。
+REVISION_ID_ATTR: Final[str] = "rule_revision_id"
+VERSION_ID_ATTR: Final[str] = "version_id"
+VERSION_SCHEMA_ATTR: Final[str] = "version_schema_version"
+
+#: ``write_rule_graph`` 在写入时注入的身份属性（digest 两侧都必须剔除，否则永远不等）。
+WRITE_INJECTED_NODE_ATTRS: Final[frozenset[str]] = frozenset(
+    {"graph_id", "tenant_id", "name", "type"}
+)
+WRITE_INJECTED_EDGE_ATTRS: Final[frozenset[str]] = frozenset({"graph_id", "tenant_id"})
 
 #: 计划树节点 ID 的分隔符（位置路径 ``n1.2``）。
 NODE_ID_SEPARATOR: Final[str] = "#"
@@ -120,16 +158,23 @@ NODE_ID_SEPARATOR: Final[str] = "#"
 
 @dataclass(frozen=True)
 class PlanRef:
-    """一条规则的计划引用（``rule_id`` 是发布侧分配的身份，投影器不猜）。"""
+    """一条规则的计划引用（``rule_id`` 是发布侧分配的身份，投影器不猜）。
+
+    ``rule_revision_id`` 是 Q7 三元组里的 ``rule_revision_id``（发布侧从
+    ``rule_set_version_items`` 取；缺省 ``None`` ⇒ 不写该属性，历史口径不被动到）。
+    """
 
     rule_id: str
     plan: Mapping[str, Any]
     plan_hash: str = ""
     status: str = ""
     planner: str = ""
+    rule_revision_id: str | None = None
 
 
-def plan_ref_from_plan(rule_id: str, plan: ExecutionPlan) -> PlanRef:
+def plan_ref_from_plan(
+    rule_id: str, plan: ExecutionPlan, *, rule_revision_id: str | None = None
+) -> PlanRef:
     """从 :class:`ExecutionPlan` 构造引用（测试与 run 侧影子投影用）。"""
 
     return PlanRef(
@@ -138,6 +183,7 @@ def plan_ref_from_plan(rule_id: str, plan: ExecutionPlan) -> PlanRef:
         plan_hash=plan.plan_hash,
         status=plan.status,
         planner=plan.planner,
+        rule_revision_id=rule_revision_id,
     )
 
 
@@ -146,12 +192,16 @@ def plan_ref_from_row(rule_id: str, row: Mapping[str, Any]) -> PlanRef:
 
     body = row.get("plan")
     plan = body if isinstance(body, Mapping) else {}
+    revision_id = row.get("rule_revision_id")
     return PlanRef(
         rule_id=str(rule_id),
         plan=plan,
         plan_hash=str(row.get("plan_hash") or ""),
         status=str(row.get("status") or plan.get("status") or ""),
         planner=str(row.get("planner") or plan.get("planner") or ""),
+        rule_revision_id=(
+            str(revision_id) if revision_id not in (None, "") else None
+        ),
     )
 
 
@@ -221,17 +271,81 @@ class GraphProjection:
 # ============================================================================
 
 
-def graph_id_for_version(rule_set_version_id: Any, *, content_hash: str | None = None) -> str:
+def projector_token(projector_version: Any) -> str:
+    """投影器版本 → graph_id 里的**路径安全且单射**的令牌。
+
+    两步（审查修复：只做字符替换不是单射）：
+
+    1. 归一化：``[^A-Za-z0-9._-]`` → ``-``（``graph_id`` 是路径参数，
+       ``rule_graph_projector/1`` 里的 ``/`` 会把端点拆成两段路因而 404）；
+    2. 追加 ``sha256(原始串)[:8]``：``rule_graph_projector/1``、``rule_graph_projector-1``、
+       ``rule_graph_projector 1`` 归一化后同形，但原始串不同 ⇒ 哈希不同 ⇒ **不同 graph_id**
+       （否则两个"不同投影器版本"会撞进同一张图，退化成 Q2b 要避免的陈旧节点残留）。
+    """
+
+    raw = str(projector_version)
+    normalized = GRAPH_ID_UNSAFE_RE.sub("-", raw)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:GRAPH_ID_PROJECTOR_HASH_CHARS]
+    return f"{normalized}-{digest}"
+
+
+def graph_id_for_version(
+    rule_set_version_id: Any,
+    *,
+    content_hash: str | None = None,
+    projector_version: str | None = None,
+) -> str:
     """版本 → ``graph_id``（确定性；同版本同图，历史图不删、不设 active 指针）。
 
     ``content_hash`` 给定时拼内容哈希前缀（E3.2 的"包含或关联 content hash"）：
     哈希前缀是**内容**的函数，不含时间戳/uuid。
+
+    ``projector_version``（Q2b）给定时追加 ``:p<令牌>``（见 :func:`projector_token`）：
+    **投影器升级 = 新图**。为什么必须这样：``write_rule_graph`` 是 MERGE（只增不删），
+    投影器升级后产物变小时旧节点会**残留**在同一个 graph_id 里；把投影器版本编进 graph_id
+    后，新投影器写新图，旧图按步骤③**保留为历史**（可查询、可对账），零残留。
+
+    **向后兼容**：``projector_version=None``（默认）时逐字节等于 E3.1 的行为。
     """
 
     graph_id = GRAPH_ID_TEMPLATE.format(version_id=rule_set_version_id)
     if content_hash:
         graph_id = f"{graph_id}:{str(content_hash)[:GRAPH_ID_HASH_CHARS]}"
+    if projector_version:
+        graph_id = (
+            f"{graph_id}"
+            f"{GRAPH_ID_PROJECTOR_SUFFIX_TEMPLATE.format(projector_token=projector_token(projector_version))}"
+        )
     return graph_id
+
+
+# ============================================================================
+# Q7：版本三元组（节点两类 / 边全部）
+# ============================================================================
+
+
+def is_rule_private_node(node_name: Any) -> bool:
+    """节点名里是否编了 ``rule_id``（⇒ 规则私有 ⇒ 可带 ``rule_revision_id``）。"""
+
+    return str(node_name or "").startswith(RULE_PRIVATE_NODE_PREFIXES)
+
+
+def _version_stamps(
+    *,
+    version_id: Any,
+    schema_version: str | None,
+    rule_revision_id: str | None = None,
+) -> dict[str, str]:
+    """版本三元组属性（``version_id`` 缺省 ⇒ 空表 = E3.1 原行为）。"""
+
+    if version_id in (None, ""):
+        return {}
+    stamps: dict[str, str] = {VERSION_ID_ATTR: str(version_id)}
+    if schema_version not in (None, ""):
+        stamps[VERSION_SCHEMA_ATTR] = str(schema_version)
+    if rule_revision_id not in (None, ""):
+        stamps[REVISION_ID_ATTR] = str(rule_revision_id)
+    return stamps
 
 
 # ============================================================================
@@ -277,12 +391,23 @@ def _field_node_name(side: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _node_stamps(name: str, stamps: Mapping[str, str]) -> dict[str, str]:
+    """节点 → 版本属性（私有节点全三元组；共享节点去掉 ``rule_revision_id``）。"""
+
+    if not stamps:
+        return {}
+    if is_rule_private_node(name):
+        return dict(stamps)
+    return {key: value for key, value in stamps.items() if key != REVISION_ID_ATTR}
+
+
 def _side_node(
     *,
     rule_id: str,
     node_id: str,
     relation: str,
     side: Mapping[str, Any],
+    stamps: Mapping[str, str] = {},
 ) -> tuple[GraphNode, GraphEdge]:
     """一侧（subject / object / literal）→ ``(节点, 边)``。"""
 
@@ -300,6 +425,7 @@ def _side_node(
             attributes=_attrs(
                 {
                     **shared_attrs,
+                    **_node_stamps(field_name, stamps),
                     "object_type": _text(side.get("object_type")),
                     "field": _text(side.get("field")),
                     "value_type": side.get("value_type"),
@@ -309,24 +435,28 @@ def _side_node(
             ),
         )
     elif _text(side.get("object_type")):
+        doctype_name = f"{DOCTYPE_NODE_PREFIX}{_text(side.get('object_type'))}"
         node = GraphNode(
-            name=f"{DOCTYPE_NODE_PREFIX}{_text(side.get('object_type'))}",
+            name=doctype_name,
             type="DocType",
             attributes=_attrs(
                 {
                     **shared_attrs,
+                    **_node_stamps(doctype_name, stamps),
                     "object_type": _text(side.get("object_type")),
                     "value_type": side.get("value_type"),
                 }
             ),
         )
     else:
+        literal_name = f"{LITERAL_NODE_PREFIX}{rule_id}{NODE_ID_SEPARATOR}{node_id}"
         node = GraphNode(
-            name=f"{LITERAL_NODE_PREFIX}{rule_id}{NODE_ID_SEPARATOR}{node_id}",
+            name=literal_name,
             type="Literal",
             attributes=_attrs(
                 {
                     **shared_attrs,
+                    **_node_stamps(literal_name, stamps),
                     "value": side.get("literal"),
                     "value_type": side.get("value_type"),
                     "unit": side.get("unit"),
@@ -338,13 +468,17 @@ def _side_node(
         source=f"{PLAN_NODE_PREFIX}{rule_id}{NODE_ID_SEPARATOR}{node_id}",
         target=node.name,
         type="HAS_SUBJECT" if relation == "subject" else "HAS_OBJECT",
-        attributes=_attrs({**shared_attrs, "node_id": node_id}),
+        attributes=_attrs({**shared_attrs, **dict(stamps), "node_id": node_id}),
     )
     return node, edge
 
 
 def _plan_node_entities(
-    rule_id: str, node: Mapping[str, Any], *, parent_id: str
+    rule_id: str,
+    node: Mapping[str, Any],
+    *,
+    parent_id: str,
+    stamps: Mapping[str, str] = {},
 ) -> tuple[list[GraphNode], list[GraphEdge]]:
     """递归展开计划树（``HAS_CHILD`` 连接父子；节点属性承载原语与参数）。"""
 
@@ -361,6 +495,7 @@ def _plan_node_entities(
                     "rule_id": rule_id,
                     "node_id": node_id,
                     "layer": LAYER_PLAN,
+                    **_node_stamps(name, stamps),
                     "primitive": node.get("primitive"),
                     "negate": bool(node.get("negate")),
                     "cmp": node.get("cmp"),
@@ -381,7 +516,14 @@ def _plan_node_entities(
             source=parent_id,
             target=name,
             type="HAS_CHILD",
-            attributes=_attrs({"rule_id": rule_id, "layer": LAYER_PLAN, "node_id": node_id}),
+            attributes=_attrs(
+                {
+                    "rule_id": rule_id,
+                    "layer": LAYER_PLAN,
+                    **dict(stamps),
+                    "node_id": node_id,
+                }
+            ),
         )
     )
     args = node.get("args") if isinstance(node.get("args"), Mapping) else {}
@@ -389,20 +531,30 @@ def _plan_node_entities(
         side = args.get(relation)
         if isinstance(side, Mapping) and side:
             side_node, side_edge = _side_node(
-                rule_id=rule_id, node_id=node_id, relation=relation, side=side
+                rule_id=rule_id,
+                node_id=node_id,
+                relation=relation,
+                side=side,
+                stamps=stamps,
             )
             nodes.append(side_node)
             edges.append(side_edge)
     if "literal" in args and args.get("literal") is not None:
         literal_side = {"literal": args.get("literal"), "value_type": node.get("value_type"), "unit": node.get("unit")}
         side_node, side_edge = _side_node(
-            rule_id=rule_id, node_id=node_id, relation="object", side=literal_side
+            rule_id=rule_id,
+            node_id=node_id,
+            relation="object",
+            side=literal_side,
+            stamps=stamps,
         )
         nodes.append(side_node)
         edges.append(side_edge)
     for child in node.get("children") or ():
         if isinstance(child, Mapping):
-            child_nodes, child_edges = _plan_node_entities(rule_id, child, parent_id=name)
+            child_nodes, child_edges = _plan_node_entities(
+                rule_id, child, parent_id=name, stamps=stamps
+            )
             nodes.extend(child_nodes)
             edges.extend(child_edges)
     return nodes, edges
@@ -415,6 +567,7 @@ def _plan_nodes_and_edges(
     plan_hash: str,
     status: str,
     planner: str,
+    stamps: Mapping[str, str] = {},
 ) -> tuple[list[GraphNode], list[GraphEdge]]:
     """通用层：规则节点 → 计划节点 → 计划树 / 条款 / 证据需求。"""
 
@@ -431,6 +584,7 @@ def _plan_nodes_and_edges(
                 {
                     "rule_id": rule_id,
                     "layer": LAYER_PLAN,
+                    **_node_stamps(rule_name, stamps),
                     "display_name": f"rule {rule_id}",
                     "obligation": obligation.get("name"),
                     "operator": obligation.get("operator"),
@@ -446,6 +600,7 @@ def _plan_nodes_and_edges(
                 {
                     "rule_id": rule_id,
                     "layer": LAYER_PLAN,
+                    **_node_stamps(plan_name, stamps),
                     "plan_hash": plan_hash,
                     "status": status,
                     "planner": planner,
@@ -471,6 +626,7 @@ def _plan_nodes_and_edges(
                 {
                     "rule_id": rule_id,
                     "layer": LAYER_PLAN,
+                    **dict(stamps),
                     "plan_hash": plan_hash,
                     "status": status,
                     "planner": planner,
@@ -480,7 +636,9 @@ def _plan_nodes_and_edges(
     )
     root = plan.get("root")
     if isinstance(root, Mapping) and root:
-        root_nodes, root_edges = _plan_node_entities(rule_id, root, parent_id=plan_name)
+        root_nodes, root_edges = _plan_node_entities(
+            rule_id, root, parent_id=plan_name, stamps=stamps
+        )
         nodes.extend(root_nodes)
         edges.extend(root_edges)
     for kind, relation, edge_type in (
@@ -500,6 +658,7 @@ def _plan_nodes_and_edges(
                         {
                             "rule_id": rule_id,
                             "layer": LAYER_PLAN,
+                            **_node_stamps(clause_name, stamps),
                             "kind": kind,
                             "index": index,
                             "text": clause.get("text"),
@@ -515,7 +674,14 @@ def _plan_nodes_and_edges(
                     source=plan_name,
                     target=clause_name,
                     type=edge_type,
-                    attributes=_attrs({"rule_id": rule_id, "layer": LAYER_PLAN, "index": index}),
+                    attributes=_attrs(
+                        {
+                            "rule_id": rule_id,
+                            "layer": LAYER_PLAN,
+                            **dict(stamps),
+                            "index": index,
+                        }
+                    ),
                 )
             )
     for position, need in enumerate(plan.get("evidence_needs") or ()):
@@ -531,6 +697,7 @@ def _plan_nodes_and_edges(
                     {
                         "rule_id": rule_id,
                         "layer": LAYER_PLAN,
+                        **_node_stamps(need_name, stamps),
                         "need_id": need_id,
                         "object_type": need.get("object_type"),
                         "field": need.get("field"),
@@ -547,14 +714,21 @@ def _plan_nodes_and_edges(
                 source=plan_name,
                 target=need_name,
                 type="REQUIRES_EVIDENCE",
-                attributes=_attrs({"rule_id": rule_id, "layer": LAYER_PLAN, "need_id": need_id}),
+                attributes=_attrs(
+                    {
+                        "rule_id": rule_id,
+                        "layer": LAYER_PLAN,
+                        **dict(stamps),
+                        "need_id": need_id,
+                    }
+                ),
             )
         )
     return nodes, edges
 
 
 def _compat_nodes_and_edges(
-    *, rule_id: str, plan: Mapping[str, Any]
+    *, rule_id: str, plan: Mapping[str, Any], stamps: Mapping[str, str] = {}
 ) -> tuple[list[GraphNode], list[GraphEdge], int]:
     """兼容层：编译器产出的 legacy 边（``layer="compat"``，身份在此注入）。"""
 
@@ -578,7 +752,14 @@ def _compat_nodes_and_edges(
                 source=source,
                 target=target,
                 type=rel_type,
-                attributes=_attrs({**dict(attributes), "rule_id": rule_id, "layer": LAYER_COMPAT}),
+                attributes=_attrs(
+                    {
+                        **dict(attributes),
+                        "rule_id": rule_id,
+                        "layer": LAYER_COMPAT,
+                        **dict(stamps),
+                    }
+                ),
             )
         )
         for name, payload in ((source, raw.get("source_node")), (target, raw.get("target_node"))):
@@ -591,7 +772,13 @@ def _compat_nodes_and_edges(
                 GraphNode(
                     name=name,
                     type=_text(payload.get("type")) or "Field",
-                    attributes=_attrs({**dict(node_attributes), "rule_id": rule_id}),
+                    attributes=_attrs(
+                        {
+                            **dict(node_attributes),
+                            "rule_id": rule_id,
+                            **_node_stamps(name, stamps),
+                        }
+                    ),
                 )
             )
     return nodes, edges, skipped
@@ -647,10 +834,16 @@ def project_plan_set(
     graph_id: str,
     tenant_id: Any,
     entries: Sequence[PlanRef],
+    version_id: Any = None,
+    schema_version: str | None = None,
 ) -> GraphProjection:
     """一批计划 → 图谱投影（确定性；同名节点/同键边合并）。
 
     ``entries`` 按 ``rule_id`` 排序处理，保证"同一批计划不同输入顺序 ⇒ 同一产物"。
+
+    ``version_id`` / ``schema_version``（Q7 步骤⑤）给定时，节点/边带上版本三元组：
+    **边全部带**；节点按"名字里是否编了 ``rule_id``"分两类（私有全带 / 共享只带 version）。
+    都不给 ⇒ 逐字节等于 E3.1 的原产物（向后兼容）。
     """
 
     ordered = sorted(entries, key=lambda item: item.rule_id)
@@ -668,10 +861,22 @@ def project_plan_set(
         plan_hash = entry.plan_hash or str(plan.get("plan_hash") or "")
         status = entry.status or str(plan.get("status") or "")
         planner = entry.planner or str(plan.get("planner") or "")
-        plan_nodes, plan_edges = _plan_nodes_and_edges(
-            rule_id=rule_id, plan=plan, plan_hash=plan_hash, status=status, planner=planner
+        stamps = _version_stamps(
+            version_id=version_id,
+            schema_version=schema_version,
+            rule_revision_id=entry.rule_revision_id,
         )
-        compat_nodes, compat_edges, skipped = _compat_nodes_and_edges(rule_id=rule_id, plan=plan)
+        plan_nodes, plan_edges = _plan_nodes_and_edges(
+            rule_id=rule_id,
+            plan=plan,
+            plan_hash=plan_hash,
+            status=status,
+            planner=planner,
+            stamps=stamps,
+        )
+        compat_nodes, compat_edges, skipped = _compat_nodes_and_edges(
+            rule_id=rule_id, plan=plan, stamps=stamps
+        )
         if skipped:
             warnings.append(f"compat_edge_skipped:{rule_id}:{skipped}")
         nodes.extend(plan_nodes)
@@ -689,6 +894,113 @@ def project_plan_set(
         rule_ids=tuple(sorted(rule_ids)),
         warnings=tuple(sorted(warnings)),
     )
+
+
+# ============================================================================
+# 内容摘要（投影侧与 Neo4j 读取侧**共用同一实现**，Q3 的机械可证判据）
+# ============================================================================
+
+
+def _digest_attrs(
+    attributes: Mapping[str, Any] | None, *, drop: frozenset[str]
+) -> dict[str, Any]:
+    """属性 → 摘要口径：剔除写入侧注入的身份列与 ``None``（Neo4j 不存 null 属性）。"""
+
+    out: dict[str, Any] = {}
+    for key, value in (attributes or {}).items():
+        if key in drop or value is None:
+            continue
+        out[str(key)] = _json_prop(value) if isinstance(value, (dict, list, tuple)) else value
+    return {key: out[key] for key in sorted(out)}
+
+
+def digest_graph(
+    *,
+    nodes: Iterable[Mapping[str, Any]],
+    edges: Iterable[Mapping[str, Any]],
+) -> str:
+    """节点/边**多重集** → 内容摘要（sha256(canonical_json)）。
+
+    ``nodes`` 元素形如 ``{"name", "type", "attributes"}``；``edges`` 元素形如
+    ``{"source", "target", "type", "attributes"}``。投影侧（:func:`projection_digest`）与
+    Neo4j 读取侧（``versioned_graph_service.graph_digest_from_neo4j``）**调用同一个函数**，
+    所以"可重建"是可机械证明的等式，而不是两套各自实现的口径。
+    """
+
+    node_rows = [
+        {
+            "name": str(node.get("name") or ""),
+            "type": str(node.get("type") or ""),
+            "attributes": _digest_attrs(
+                node.get("attributes"), drop=WRITE_INJECTED_NODE_ATTRS
+            ),
+        }
+        for node in nodes
+    ]
+    edge_rows = [
+        {
+            "source": str(edge.get("source") or ""),
+            "target": str(edge.get("target") or ""),
+            "type": str(edge.get("type") or ""),
+            "attributes": _digest_attrs(
+                edge.get("attributes"), drop=WRITE_INJECTED_EDGE_ATTRS
+            ),
+        }
+        for edge in edges
+    ]
+    node_rows.sort(key=lambda row: (row["name"], row["type"], canonical_json(row["attributes"])))
+    edge_rows.sort(
+        key=lambda row: (
+            row["source"],
+            row["type"],
+            row["target"],
+            canonical_json(row["attributes"]),
+        )
+    )
+    payload = {"nodes": node_rows, "edges": edge_rows}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def projection_digest(projection: GraphProjection) -> str:
+    """投影产物 → 内容摘要（与 :func:`digest_graph` 同一实现）。"""
+
+    return digest_graph(
+        nodes=(
+            {"name": node.name, "type": node.type, "attributes": node.attributes}
+            for node in projection.nodes
+        ),
+        edges=(
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "type": edge.type,
+                "attributes": edge.attributes,
+            }
+            for edge in projection.edges
+        ),
+    )
+
+
+def projection_fingerprint(
+    *,
+    version_id: Any,
+    content_hash: str | None,
+    plan_set_hash: str | None,
+    projector_version: str = PROJECTOR_VERSION,
+) -> str:
+    """投影指纹（Q3 派生列）：绑定**版本事实**，与投影产物内容无关。
+
+    "同一版本同一投影器 ⇒ 同一指纹"——用来判定"这次的投影是不是同一个事实"，
+    与 :func:`projection_hash`（产物口径，E3.1 永久保留）互补。
+    """
+
+    payload = {
+        "version_id": str(version_id),
+        "content_hash": str(content_hash or ""),
+        "plan_set_hash": str(plan_set_hash or ""),
+        "projector_version": str(projector_version),
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def projection_hash(projection: GraphProjection) -> str:
@@ -735,6 +1047,8 @@ class ShadowProjectionOutcome:
     plan_count: int = 0
     compat_edge_count: int = 0
     projection_hash: str = ""
+    projection_fingerprint: str = ""
+    projection_digest: str = ""
     reason_code: str | None = None
     error: str | None = None
 
@@ -751,6 +1065,8 @@ class ShadowProjectionOutcome:
             "plan_count": int(self.plan_count),
             "compat_edge_count": int(self.compat_edge_count),
             "projection_hash": self.projection_hash or None,
+            "projection_fingerprint": self.projection_fingerprint or None,
+            "projection_digest": self.projection_digest or None,
             "reason_code": self.reason_code,
             "error": self.error,
         }
@@ -763,6 +1079,10 @@ def project_version_post_commit(
     entries: Sequence[PlanRef],
     client: Any,
     content_hash: str | None = None,
+    schema_version: str | None = None,
+    projector_version: str | None = None,
+    plan_set_hash: str | None = None,
+    allow_v2_write: bool = True,
 ) -> ShadowProjectionOutcome:
     """**提交之后**调用：把某个版本的计划集合影写进 Neo4j（E3.1 / C6）。
 
@@ -774,17 +1094,38 @@ def project_version_post_commit(
       用 :func:`projection_hash` / ``graph_id`` 收敛，绝不反向影响已提交的版本；
     - ``graph_id`` 由 :func:`graph_id_for_version` **纯函数**决定（可由版本重算），
       因此本函数**不需要落库任何图身份**，重复调用必然命中同一个图（``MERGE`` 幂等）；
-    - 零计划 ⇒ ``skipped`` 且**零客户端调用**（没有事实就不写空图）。
+    - 零计划 ⇒ ``skipped`` 且**零客户端调用**（没有事实就不写空图）；
+    - ``allow_v2_write=True``：投影是 V2 图的**唯一合法写者**（Q8 的白名单，机器保证）。
+
+    ``projector_version`` 缺省 ``None`` ⇒ 逐字节退回 E3.1 的 graph_id 口径（**老对账断言
+    不能被动到**）。**生产路径必须显式传值**：
+    ``versioned_graph_service.project_version_post_commit`` 固定传 ``PROJECTOR_VERSION``
+    （Q2b：投影器升级 = 新图，旧图零残留），并有机械用例钉住那个 ``:p…`` 后缀。
     """
 
-    graph_id = graph_id_for_version(version_id, content_hash=content_hash)
+    graph_id = graph_id_for_version(
+        version_id, content_hash=content_hash, projector_version=projector_version
+    )
+    fingerprint = projection_fingerprint(
+        version_id=version_id,
+        content_hash=content_hash,
+        plan_set_hash=plan_set_hash,
+        projector_version=projector_version or PROJECTOR_VERSION,
+    )
     if not entries:
         return ShadowProjectionOutcome(
-            graph_id=graph_id, status="skipped", reason_code="no_plans"
+            graph_id=graph_id,
+            status="skipped",
+            projection_fingerprint=fingerprint,
+            reason_code="no_plans",
         )
     try:
         projection = project_plan_set(
-            graph_id=graph_id, tenant_id=tenant_id, entries=list(entries)
+            graph_id=graph_id,
+            tenant_id=tenant_id,
+            entries=list(entries),
+            version_id=version_id,
+            schema_version=schema_version,
         )
         entities, relationships = projection.as_write_payload()
         client.write_rule_graph(
@@ -792,6 +1133,7 @@ def project_version_post_commit(
             tenant_id=tenant_id,
             entities=entities,
             relationships=relationships,
+            allow_v2_write=allow_v2_write,
         )
     except Exception as exc:  # noqa: BLE001 - 外部 I/O 失败绝不冒泡进发布链路
         logger.warning(
@@ -803,6 +1145,7 @@ def project_version_post_commit(
         return ShadowProjectionOutcome(
             graph_id=graph_id,
             status="failed",
+            projection_fingerprint=fingerprint,
             reason_code=type(exc).__name__,
             error=str(exc)[:2000],
         )
@@ -814,4 +1157,6 @@ def project_version_post_commit(
         plan_count=projection.plan_count,
         compat_edge_count=projection.compat_edge_count,
         projection_hash=projection_hash(projection),
+        projection_fingerprint=fingerprint,
+        projection_digest=projection_digest(projection),
     )

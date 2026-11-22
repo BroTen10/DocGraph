@@ -128,7 +128,12 @@ def fake_client() -> tuple[Neo4jClient, FakeDriver]:
 
 def apply_projection(client: Neo4jClient, projection: proj.GraphProjection) -> None:
     entities, relationships = projection.as_write_payload()
-    client.write_rule_graph(GRAPH_ID, TENANT, entities, relationships)
+    # E3.2 / Q8：V2 图写入必须**显式**声明（`assert_graph_writable` 的白名单只放
+    # `graph_` 前缀的 legacy 图）。投影是 V2 的合法写者 ⇒ 这里传 True，语义与
+    # `project_version_post_commit(allow_v2_write=True)` 一致。
+    client.write_rule_graph(
+        GRAPH_ID, TENANT, entities, relationships, allow_v2_write=True
+    )
 
 
 def graph_state(projection: proj.GraphProjection) -> tuple[dict, dict]:
@@ -441,7 +446,9 @@ class RecordingClient:
         self.calls: list[dict] = []
         self.fail = fail
 
-    def write_rule_graph(self, *, graph_id, tenant_id, entities, relationships) -> None:
+    def write_rule_graph(
+        self, *, graph_id, tenant_id, entities, relationships, allow_v2_write=False
+    ) -> None:
         if self.fail:
             raise RuntimeError("neo4j 不可达（模拟）")
         self.calls.append(
@@ -450,6 +457,7 @@ class RecordingClient:
                 "tenant_id": tenant_id,
                 "entities": entities,
                 "relationships": relationships,
+                "allow_v2_write": bool(allow_v2_write),
             }
         )
 

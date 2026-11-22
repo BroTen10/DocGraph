@@ -31,6 +31,9 @@ from app.services import graph_builder_service  # noqa: E402
 
 SRC = "增值税发票.价税合计"
 TGT = "报销单.报销金额"
+#: E3.2 / Q8 起 graph_id 有格式契约：legacy 图必须带 ``graph_`` 前缀
+#: （``assert_graph_writable`` 的白名单），V2 图只有投影 / reconcile 能写。
+LEGACY_GRAPH_ID = "graph_test_writeback"
 
 
 class _StubNeo4j:
@@ -57,7 +60,9 @@ class _StubNeo4j:
             "edge_count": 1,
         }
 
-    def update_edge_properties(self, graph_id, tenant_id, source, target, properties):
+    def update_edge_properties(
+        self, graph_id, tenant_id, source, target, properties, **kwargs
+    ):
         self.updates.append((source, target, dict(properties)))
 
     def update_node_properties(self, *args, **kwargs):  # pragma: no cover
@@ -113,7 +118,7 @@ def test_edge_edit_writes_back_to_rule_and_ledger(db, default_tenant_id) -> None
     graph_builder_service.apply_graph_edits(
         stub,
         default_tenant_id,
-        "g1",
+        LEGACY_GRAPH_ID,
         [_edit(tolerance_params={"amount_percent": 5}, rule_text="发票价税合计与报销金额应一致（容差 5%）。")],
         db=db,
         rule_set_id=rule.rule_set_id,
@@ -139,7 +144,7 @@ def test_operator_edit_lands_in_structure(db, default_tenant_id) -> None:
     graph_builder_service.apply_graph_edits(
         _StubNeo4j(),
         default_tenant_id,
-        "g1",
+        LEGACY_GRAPH_ID,
         [_edit(operator="不小于")],
         db=db,
         rule_set_id=rule.rule_set_id,
@@ -164,7 +169,7 @@ def test_derived_properties_are_not_written_back(db, default_tenant_id) -> None:
     graph_builder_service.apply_graph_edits(
         _StubNeo4j(),
         default_tenant_id,
-        "g1",
+        LEGACY_GRAPH_ID,
         [_edit(tolerance=3)],
         db=db,
         rule_set_id=rule.rule_set_id,
@@ -181,7 +186,7 @@ def test_edit_without_db_stays_graph_only(db, default_tenant_id) -> None:
     stub = _StubNeo4j()
 
     graph_builder_service.apply_graph_edits(
-        stub, default_tenant_id, "g1", [_edit(doc_type="代理协议")]
+        stub, default_tenant_id, LEGACY_GRAPH_ID, [_edit(doc_type="代理协议")]
     )
 
     db.refresh(rule)

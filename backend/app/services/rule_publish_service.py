@@ -133,6 +133,7 @@ __all__ = [
     "member_plans",
     "plan_census_payload",
     "plan_refs_for_version",
+    "plan_rows_for_version",
     "revalidate_run",
     "is_shadow_artifact",
     "shadow_artifact_run",
@@ -697,6 +698,32 @@ def plan_refs_for_version(
       不变量⑤ 判为违例，投影侧不重复裁决、也不伪造计划。
     """
 
+    rows = plan_rows_for_version(db, tenant_id=tenant_id, version_id=version_id)
+    return tuple(
+        plan_ref_from_row(
+            str(row.rule_key),
+            {
+                "plan": row.plan,
+                "plan_hash": row.plan_hash,
+                "status": row.status,
+                "planner": row.planner,
+                "rule_revision_id": row.rule_revision_id,
+            },
+        )
+        for row in rows
+    )
+
+
+def plan_rows_for_version(
+    db: Session, *, tenant_id: uuid.UUID, version_id: uuid.UUID
+) -> tuple[RuleExecutionPlan, ...]:
+    """版本的规则成员计划行（按成员 ``ordinal``；缺行不补）。
+
+    E3.2 的投影与 plan-census 都要"版本的**冻结计划事实**"，因此把"版本成员 →
+    计划行"这段查询**收敛到这一处**（``plan_refs_for_version`` 也走它），
+    避免投影侧与 census 侧各写一遍过滤器而漂移。
+    """
+
     revision_ids = list(
         db.execute(
             select(RuleSetVersionItem.rule_revision_id)
@@ -711,23 +738,7 @@ def plan_refs_for_version(
         .all()
     )
     rows = _plan_rows_for_revisions(db, tenant_id=tenant_id, revision_ids=revision_ids)
-    entries: list[PlanRef] = []
-    for revision_id in revision_ids:
-        row = rows.get(revision_id)
-        if row is None:
-            continue
-        entries.append(
-            plan_ref_from_row(
-                str(row.rule_key),
-                {
-                    "plan": row.plan,
-                    "plan_hash": row.plan_hash,
-                    "status": row.status,
-                    "planner": row.planner,
-                },
-            )
-        )
-    return tuple(entries)
+    return tuple(rows[revision_id] for revision_id in revision_ids if revision_id in rows)
 
 
 def _plan_rows_for_revisions(

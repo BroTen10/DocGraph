@@ -348,5 +348,99 @@ class VersionDiffResponse(BaseModel):
     truncated: bool = False
 
 
+# ============================================================================
+# E3.2 / C2–C3、C6：版本化图谱（投影台账 / reconcile / plan-census）
+# ============================================================================
+
+
+class GraphProjectionOut(BaseModel):
+    """一行投影台账事实（``rule_graph_projections`` 的对外投影）。"""
+
+    projection_id: str | None = None
+    graph_id: str | None = None
+    version_id: str | None = None
+    projector_version: str | None = None
+    status: str | None = None  # projected / failed / skipped
+    attempt: int = 0
+    node_count: int = 0
+    edge_count: int = 0
+    plan_count: int = 0
+    compat_edge_count: int = 0
+    plan_set_hash: str | None = None
+    projection_hash: str | None = None
+    projection_fingerprint: str | None = None
+    reason_code: str | None = None
+    last_error: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class VersionGraphStatusOut(BaseModel):
+    """``GET /api/rule-set-versions/{id}/graph``（版本图的读侧事实）。"""
+
+    version_id: str
+    version_no: int
+    version_status: str
+    rule_set_id: str
+    graph_id: str
+    graph_read_only: bool = True
+    projector_version: str
+    projection: GraphProjectionOut | None = None
+    #: 读侧解析结果（开关四态 / 回退 / 原因码）；不可解析时为空 dict
+    resolution: dict = {}
+
+
+class GraphReconcileOut(BaseModel):
+    """``POST /api/rule-set-versions/{id}/graph/reconcile``（Q3 判据 + 修复报告）。
+
+    ``graph_consistent`` **只涵盖图侧三条**（``checks`` 里的 digest / counts /
+    plan_set_hash）；台账判据另列 ``ledger_projected``（写侧事实）。四条判据不是四个
+    独立维度：``counts_equal`` 是 ``digest_equal`` 的严格弱化。
+    """
+
+    version_id: str
+    graph_id: str
+    dry_run: bool = True
+    graph_consistent: bool = False
+    ledger_projected: bool = False
+    repaired: bool = False
+    reason_code: str | None = None
+    checks: dict = {}
+    expected_digest: str = ""
+    actual: dict = {}
+    actual_after: dict | None = None
+    missing_nodes: list[str] = []
+    extra_nodes: list[str] = []
+    missing_edges: list[list[str]] = []
+    extra_edges: list[list[str]] = []
+    expected_node_count: int = 0
+    expected_edge_count: int = 0
+    expected_compat_edge_count: int = 0
+    plan_set_hash_stored: str | None = None
+    plan_set_hash_recomputed: str | None = None
+    plan_set_hash_matches: bool = False
+    ledger_status: str | None = None
+    ledger_attempt: int | None = None
+    warnings: list[str] = []
+
+
+class PlanCensusOut(BaseModel):
+    """``GET /api/rule-set-versions/{id}/plan-census``（R10：E3.4 只做搬运）。
+
+    ``legacy_incompatible`` 是**显式不兼容清单**：计划在旧图谱引擎里不可表达的逐条事实，
+    E3.4 用它把"少审"从门禁分母里显式扣除，而不是藏起来。
+    """
+
+    version_id: str
+    plan_total: int = 0
+    plan_set_hash_recomputed: str | None = None
+    plan_set_hash_stored: str | None = None
+    plan_set_hash_matches: bool = False
+    census: dict = {}
+    legacy_incompatible: list[dict] = []
+    legacy_incompatible_total: int = 0
+    compat_edge_total: int = 0
+
+
 #: 词表再导出（测试对账用；真源在 models / services）。
 PUBLISH_OBLIGATIONS = OBLIGATIONS

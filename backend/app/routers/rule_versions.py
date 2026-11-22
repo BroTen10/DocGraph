@@ -58,6 +58,9 @@ from ..schemas.rule_publish import (
     FindingOut,
     FindingResolveRequest,
     FindingResolveResponse,
+    GraphProjectionOut,
+    GraphReconcileOut,
+    PlanCensusOut,
     PublishRequest,
     PublishResponse,
     RevalidateRequest,
@@ -67,14 +70,17 @@ from ..schemas.rule_publish import (
     RuleSetVersionOut,
     ShadowPublishResponse,
     VersionDiffResponse,
+    VersionGraphStatusOut,
 )
 from ..services import rule_compiler as rc
+from ..services import rule_graph_projector as projector_mod
 from ..services import rule_lifecycle_service as lcs
 from ..services import rule_projection as proj
 from ..services import rule_publish_service as pub
 from ..services import rule_shadow_adapter as shadow_adapter
 from ..services import rule_validation_engine as rve
 from ..services import settings_service
+from ..services import versioned_graph_service
 from ..services.rule_compiler import COMPILER_EXTRACTOR_VERSION
 from ..services.rule_compiler_stages import PARSER_STAGE
 
@@ -783,42 +789,55 @@ def _publish_error_detail(error: str, **extra: Any) -> dict[str, Any]:
 def _shadow_projection_after_commit(
     db: Session, *, tenant_id: uuid.UUID, outcome: pub.PublishOutcome
 ) -> dict[str, Any]:
-    """E3.1 / C6：**提交之后**的影子投影（外部 I/O 只能在这里做）。
+    """E3.1 / C6 + E3.2 / C2：**提交之后**的版本投影（外部 I/O 只能在这里做）。
 
     三条硬纪律：
 
     - 调用点在 ``db.commit()`` **之后**：发布事务持有规则集行锁，事务内做外部 I/O 会拉长
       锁窗口，而且 Neo4j 写入**不可回滚**（PG 回滚会留下孤儿图）；
     - **失败只 warning**：绝不抛、绝不影响已提交的发布结果（响应里如实带 ``status``）；
-    - ``project_version_post_commit`` 自己吞掉写入异常；这里再兜一层，把"取图引用 / 取客户端"
-      这类**入口前**失败也降级成 ``status="failed"``。
+    - **无论成败都落投影台账**（``rule_graph_projections``）：``failed`` 无法写进 Neo4j，
+      只能落库——"构建失败保留上一 active graph"这个语义必须可读，否则读侧会把
+      "投影失败"误判成"从未投影"（``projection_missing``）而回退 legacy 而不是上一版 V2 图。
 
-    ``graph.projection_v2_mode`` 是 E3.2 的读侧开关：本轮按 Lead 裁决无条件做影子写入，
-    失败只告警（E3.2 用 ``graph_id`` / ``projection_hash`` reconcile）。
+    两道兜底（缺一不可）：服务入口 :func:`versioned_graph_service.project_version_post_commit`
+    自己吞异常并落行；本函数的 ``except`` 再兜"**入口前**失败"（取客户端这类异常发生在进入
+    服务之前，函数体根本不执行），best-effort 补一行 ``failed`` 台账。
+
+    ``graph.projection_v2_mode`` 是**读侧**开关：写侧不分档（Q9）——off 也照写影子图 + 落台账，
+    否则 E3.4 的对比样本永远滞后一版。
     """
 
-    try:
-        from ..neo4j_client import get_neo4j_client
-        from ..services import rule_graph_projector as projector
+    from ..services import versioned_graph_service
 
-        entries = pub.plan_refs_for_version(
-            db, tenant_id=tenant_id, version_id=outcome.version_id
-        )
-        result = projector.project_version_post_commit(
-            version_id=outcome.version_id,
+    try:
+        payload = versioned_graph_service.project_version_post_commit(
+            db,
             tenant_id=tenant_id,
-            entries=entries,
-            client=get_neo4j_client(),
-            content_hash=outcome.content_hash,
+            version_id=outcome.version_id,
+            # 客户端在**服务内**取：这样"取不到客户端"也落在服务自己的 try 里（口径统一）
+            client=None,
         )
-        return result.as_payload()
+        payload["content_hash"] = outcome.content_hash
+        return payload
     except Exception as exc:  # noqa: BLE001 - 影子投影绝不能影响发布结果
+        reason_code = type(exc).__name__
         logger.warning(
             "影子投影入口失败（只告警，不影响发布）: version=%s", outcome.version_id, exc_info=True
         )
+        recorded = versioned_graph_service.record_projection_failure(
+            db,
+            tenant_id=tenant_id,
+            version_id=outcome.version_id,
+            reason_code=reason_code,
+            error=str(exc)[:2000],
+        )
+        if recorded is not None:
+            recorded["content_hash"] = outcome.content_hash
+            return recorded
         return {
             "status": "failed",
-            "reason_code": type(exc).__name__,
+            "reason_code": reason_code,
             "error": str(exc)[:2000],
         }
 
@@ -1077,3 +1096,128 @@ def diff_rule_set_versions(
     except lcs.LifecycleEntityNotFound as exc:
         raise HTTPException(status_code=404, detail="规则版本不存在") from exc
     return VersionDiffResponse.model_validate(outcome.as_payload())
+
+
+# ============================================================================
+# ⑩ E3.2：版本图状态 / reconcile / plan-census
+# ============================================================================
+
+
+def _projection_out(row: Any) -> GraphProjectionOut | None:
+    if row is None:
+        return None
+    return GraphProjectionOut(
+        projection_id=str(row.id),
+        graph_id=row.graph_id,
+        version_id=str(row.rule_set_version_id),
+        projector_version=row.projector_version,
+        status=row.status,
+        attempt=int(row.attempt),
+        node_count=int(row.node_count),
+        edge_count=int(row.edge_count),
+        plan_count=int(row.plan_count),
+        compat_edge_count=int(row.compat_edge_count),
+        plan_set_hash=row.plan_set_hash,
+        projection_hash=row.projection_hash,
+        projection_fingerprint=row.projection_fingerprint,
+        reason_code=row.reason_code,
+        last_error=row.last_error,
+        created_at=_iso(row.created_at),
+        updated_at=_iso(row.updated_at),
+    )
+
+
+@router.get(
+    "/api/rule-set-versions/{version_id}/graph",
+    response_model=VersionGraphStatusOut,
+)
+def get_version_graph_status(
+    version_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> VersionGraphStatusOut:
+    """版本图的读侧事实：台账行 + 解析结果（含 ``fallback`` / ``reason_code``）。
+
+    这是"历史版本仍可查询"的接口面：即使该版本已被 supersede，它的图仍可按
+    ``graph_id`` 读（``GET /api/rules/graph/{graph_id}``），这里给出身份与状态。
+    """
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    projector_version = projector_mod.PROJECTOR_VERSION
+    row = versioned_graph_service.get_projection_row(
+        db, tenant_id=ctx.tenant.id, version_id=version.id
+    )
+    graph_id = (
+        row.graph_id
+        if row is not None
+        else projector_mod.graph_id_for_version(
+            version.id,
+            content_hash=version.content_hash,
+            projector_version=projector_version,
+        )
+    )
+    resolution = versioned_graph_service.resolve_version_graph(
+        db, tenant_id=ctx.tenant.id, version_id=version.id
+    )
+    return VersionGraphStatusOut(
+        version_id=str(version.id),
+        version_no=int(version.version_no),
+        version_status=version.status,
+        rule_set_id=str(version.rule_set_id),
+        graph_id=str(graph_id),
+        graph_read_only=True,
+        projector_version=projector_version,
+        projection=_projection_out(row),
+        resolution=resolution.as_payload(),
+    )
+
+
+@router.post(
+    "/api/rule-set-versions/{version_id}/graph/reconcile",
+    response_model=GraphReconcileOut,
+)
+def reconcile_version_graph(
+    version_id: uuid.UUID,
+    dry_run: bool = Query(
+        default=True,
+        description="true 只报告（默认）；false 才重放修复（幂等，可重复执行）",
+    ),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("graph.manage")),
+) -> GraphReconcileOut:
+    """版本图 reconcile：**唯一**可写 V2 图的入口（重放，不接受外部属性）。
+
+    - ``dry_run=true``（默认）：只做"应有 vs 现状"的四条合取判据报告，零写入；
+    - ``dry_run=false``：期望侧 MERGE 重放 + 精确删除多余节点/边，然后重新对账。
+    """
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    report = versioned_graph_service.reconcile_version_graph(
+        db,
+        tenant_id=ctx.tenant.id,
+        version_id=version.id,
+        dry_run=bool(dry_run),
+    )
+    return GraphReconcileOut.model_validate(report)
+
+
+@router.get(
+    "/api/rule-set-versions/{version_id}/plan-census",
+    response_model=PlanCensusOut,
+)
+def get_version_plan_census(
+    version_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> PlanCensusOut:
+    """版本的 plan-census + **legacy 不兼容清单**（C6 / R10 的数据契约）。
+
+    E3.4 只做搬运：把 ``legacy_incompatible`` 写进 ``manifest.yaml`` 并在门禁分母里
+    **显式扣除**——本端点不裁决门禁，只给可机械查询的事实。
+    """
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    payload = versioned_graph_service.plan_census_for_version(
+        db, tenant_id=ctx.tenant.id, version_id=version.id
+    )
+    return PlanCensusOut.model_validate(payload)

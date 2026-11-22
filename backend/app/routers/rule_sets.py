@@ -176,26 +176,13 @@ def delete_rule_set(
     from pathlib import Path
 
     from ..config import settings
-    from ..models import Contract, Document, RuleSnapshot
-    from ..neo4j_client import get_neo4j_client
+    from ..models import Contract, Document
 
     logger = logging.getLogger(__name__)
 
     rs = tenant_get(db, RuleSet, rule_set_id, ctx.tenant.id)
     if rs is None:
         raise HTTPException(status_code=404, detail="规则集不存在")
-
-    # 1) 收集该规则集全部图谱 graph_id（当前快照 + 历史快照）
-    graph_ids = list(
-        db.execute(
-            select(RuleSnapshot.graph_id)
-            .where(
-                RuleSnapshot.tenant_id == ctx.tenant.id,
-                RuleSnapshot.rule_set_id == rs.id,
-                RuleSnapshot.graph_id.isnot(None),
-            )
-        ).scalars().all()
-    )
 
     # 2) 收集该规则集上传文件所在目录（按 Document.file_path 父目录去重）
     upload_root = Path(settings.upload_root).resolve()
@@ -213,15 +200,20 @@ def delete_rule_set(
     }
 
     # 3) 清理 Neo4j 图谱节点（尽力而为：Neo4j 不可用时仍完成删除）
+    #    E3.2 / D2：从"只清 rule_snapshots.graph_id"扩到**同时清版本化（V2）图**——
+    #    V2 图没有快照行，只清 legacy 会让它们永久孤儿（正是 40 个孤儿 V2 图的成因）。
+    #    实现在 versioned_graph_service.purge_rule_set_graphs（那里是唯一持有
+    #    allow_v2_write=True 的清理入口）。
     graphs_cleared = 0
     try:
-        neo4j = get_neo4j_client()
-        for gid in graph_ids:
-            try:
-                neo4j.clear_graph(gid, ctx.tenant.id)
-                graphs_cleared += 1
-            except Exception:
-                logger.exception("清理规则集 %s 的图谱 %s 失败", rs.id, gid)
+        from ..services import versioned_graph_service
+
+        cleanup = versioned_graph_service.purge_rule_set_graphs(
+            db,
+            tenant_id=ctx.tenant.id,
+            rule_set_id=rs.id,
+        )
+        graphs_cleared = int(cleanup["graphs_cleared"])
     except Exception:
         logger.exception("Neo4j 不可用，跳过规则集 %s 的图谱清理", rs.id)
 

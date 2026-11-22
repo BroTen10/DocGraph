@@ -455,52 +455,72 @@ def run_graph_review(
     docs: list[Document],
     neo4j: Optional[Neo4jClient] = None,
     snapshot_id: Optional[uuid.UUID] = None,
+    graph_id: Optional[str] = None,
 ) -> list[ReviewResult]:
     """图谱驱动审查主入口。
 
     Args:
-        db: 数据库会话（用于查最新快照）
-        contract: 合同对象
+        db: 数据库会话（用于查最新快照 / active 版本图）
+        contract: 合同
         docs: 合同下所有文档
         neo4j: Neo4j 客户端（不传则用全局单例）
+        snapshot_id: 显式指定的 legacy 快照（优先级最高，保持既有语义）
+        graph_id: **已解析好的图**（E3.3 固定图时直接传入 ⇒ 跳过本函数内的解析）。
 
     Returns:
         ReviewResult 列表
 
     Raises:
-        ValueError: 没有可用图谱时抛出（调用方可 fallback）
+        ValueError: 没有可用图谱时抛出（调用方可 fallback；**不是 500**）
     """
     neo4j = neo4j or get_neo4j_client()
     if contract.tenant_id != tenant_id:
         raise ValueError("合同不属于当前租户")
 
-    # 1. 取快照的 graph_id：
-    #    - 传入 snapshot_id 时优先使用（并校验属于当前规则集，防止跨规则集用错图）
-    #    - 未传时按 contract.rule_set_id 取最新快照
-    from sqlalchemy import select
-    if snapshot_id is not None:
-        snapshot = tenant_get(db, RuleSnapshot, snapshot_id, tenant_id)
-        if snapshot is None or not snapshot.graph_id:
-            raise ValueError(f"图谱快照不存在或未构建: {snapshot_id}")
-        if snapshot.rule_set_id != contract.rule_set_id:
-            raise ValueError("快照不属于当前合同所属规则集")
-    else:
-        stmt = (
-            select(RuleSnapshot)
-            .where(
-                RuleSnapshot.tenant_id == tenant_id,
-                RuleSnapshot.rule_set_id == contract.rule_set_id,
+    # 1. 取 graph_id：
+    #    - 显式传 graph_id（E3.3 的版本固定）⇒ 直接用，零解析；
+    #    - 传 snapshot_id ⇒ 仍走 legacy 快照（并校验属于当前规则集）；
+    #    - 都没传 ⇒ E3.2 的读侧四态解析（off/shadow ⇒ legacy；canary/on ⇒ 版本图；
+    #      失败回退 legacy + reason_code，**绝不抛 500**）。
+    resolution_reason: Optional[str] = None
+    resolved_version_id: Optional[str] = None
+    if graph_id is None:
+        if snapshot_id is not None:
+            snapshot = tenant_get(db, RuleSnapshot, snapshot_id, tenant_id)
+            if snapshot is None or not snapshot.graph_id:
+                raise ValueError(f"图谱快照不存在或未构建: {snapshot_id}")
+            if snapshot.rule_set_id != contract.rule_set_id:
+                raise ValueError("快照不属于当前合同所属规则集")
+            graph_id = snapshot.graph_id
+        else:
+            from . import versioned_graph_service
+
+            resolution = versioned_graph_service.resolve_active_graph(
+                db, tenant_id, contract.rule_set_id
             )
-            .order_by(RuleSnapshot.snapshot_time.desc())
-            .limit(1)
-        )
-        snapshot = db.execute(stmt).scalars().first()
-        if snapshot is None or not snapshot.graph_id:
-            raise ValueError("无可用图谱快照，请先构建规则图谱")
-    graph_id = snapshot.graph_id
+            resolution_reason = resolution.reason_code
+            resolved_version_id = resolution.version_id
+            if not resolution.usable:
+                raise ValueError("无可用图谱快照，请先构建规则图谱")
+            graph_id = str(resolution.graph_id)
+            if resolution.fallback or resolution.reason_code:
+                logger.info(
+                    "图谱读侧回退: rule_set=%s graph=%s status=%s fallback=%s reason=%s",
+                    contract.rule_set_id,
+                    graph_id,
+                    resolution.status,
+                    resolution.fallback,
+                    resolution.reason_code,
+                )
     logger.info(
-        "图谱驱动审查: graph_id=%s, rule_set_id=%s, 合同=%s, 文档数=%d",
-        graph_id, contract.rule_set_id, contract.contract_no, len(docs),
+        "图谱驱动审查: graph_id=%s, version_id=%s, rule_set_id=%s, 合同=%s, 文档数=%d "
+        "reason=%s",
+        graph_id,
+        resolved_version_id,
+        contract.rule_set_id,
+        contract.contract_no,
+        len(docs),
+        resolution_reason,
     )
 
     results: list[ReviewResult] = []
@@ -1905,6 +1925,7 @@ def run_graph_review_with_contract(
     docs: list[Document],
     neo4j: Optional[Neo4jClient] = None,
     snapshot_id: Optional[uuid.UUID] = None,
+    graph_id: Optional[str] = None,
 ) -> list[ReviewResult]:
     """与 run_graph_review 相同，但设置当前合同上下文供 _cmp_contains 使用。"""
     token = _current_contract_var.set(contract)
@@ -1917,6 +1938,7 @@ def run_graph_review_with_contract(
             docs,
             neo4j,
             snapshot_id=snapshot_id,
+            graph_id=graph_id,
         )
     finally:
         _current_contract_var.reset(token)

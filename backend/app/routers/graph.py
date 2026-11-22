@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..auth.dependencies import AuthContext, require_permission
 from ..database import get_db
+from ..neo4j_client import GraphReadOnlyError, get_neo4j_client
 from ..schemas.graph import (
     GraphConfirmRequest,
     GraphData,
@@ -22,8 +23,8 @@ from ..services import (
     graph_build_progress,
     rule_service,
     rule_import_task,
+    versioned_graph_service,
 )
-from ..neo4j_client import get_neo4j_client
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/rules", tags=["graph"])
@@ -241,14 +242,41 @@ def get_latest_graph(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("graph.view")),
 ) -> GraphData:
-    """查看指定规则集的最新规则图谱。"""
-    try:
-        snap = rule_service.get_latest_snapshot(db, ctx.tenant.id, rule_set_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
-    if snap is None or not snap.graph_id:
-        raise HTTPException(status_code=404, detail="暂无图谱，请先构建")
-    return graph_builder_service.get_graph(None, ctx.tenant.id, snap.graph_id)
+    """查看指定规则集的最新规则图谱（E3.2：读侧按开关四态选图）。
+
+    ``resolve_active_graph`` **永不抛**：开关 off/shadow / 无 published 版本 /
+    投影未就绪 / 读失败一律回退 legacy（最近快照的图），把 ``reason_code`` 记进日志。
+    这张图可能是**版本图（V2）**——修掉了"E3.1 写的 V2 图对所有读端点 404"的缺口。
+    """
+    resolution = versioned_graph_service.resolve_active_graph(
+        db, ctx.tenant.id, rule_set_id
+    )
+    if not resolution.usable:
+        raise HTTPException(
+            status_code=404,
+            detail="暂无图谱，请先构建",
+        )
+    logger.info(
+        "读取规则集 %s 的图谱: graph=%s source=%s fallback=%s reason=%s",
+        rule_set_id,
+        resolution.graph_id,
+        resolution.status,
+        resolution.fallback,
+        resolution.reason_code,
+    )
+    return graph_builder_service.get_graph(None, ctx.tenant.id, resolution.graph_id)
+
+
+def _require_graph_owner(db: Session, tenant_id: uuid.UUID, graph_id: str):
+    """graph_id → 归属证明（V2 台账优先，其次 legacy 快照）；查不到 404。
+
+    ``graph_id`` 本身不授权（既有纪律）；V2 图今天能被读端点解析，靠的是投影台账
+    在 PG 里的租户归属行。
+    """
+    owner = versioned_graph_service.resolve_graph_owner(db, tenant_id, graph_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="图谱不存在")
+    return owner
 
 
 @router.get("/graph/ontology")
@@ -258,11 +286,7 @@ def get_graph_ontology(
     ctx: AuthContext = Depends(require_permission("graph.view")),
 ) -> dict:
     """查询图谱本体层（批次 10 Phase D）：文档类型（含字段）、检查意图（含规则数）、规则清单。"""
-    snapshot = graph_builder_service.resolve_snapshot_for_graph(
-        db, ctx.tenant.id, graph_id
-    )
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="图谱不存在")
+    _require_graph_owner(db, ctx.tenant.id, graph_id)
     return get_neo4j_client().get_ontology(graph_id, ctx.tenant.id)
 
 
@@ -272,12 +296,8 @@ def get_graph(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("graph.view")),
 ) -> GraphData:
-    """查看指定图谱。"""
-    snapshot = graph_builder_service.resolve_snapshot_for_graph(
-        db, ctx.tenant.id, graph_id
-    )
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="图谱不存在")
+    """查看指定图谱（legacy 与 V2 版本图都可读；跨租户一律 404）。"""
+    _require_graph_owner(db, ctx.tenant.id, graph_id)
     return graph_builder_service.get_graph(None, ctx.tenant.id, graph_id)
 
 
@@ -287,12 +307,27 @@ def confirm_graph(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("graph.manage")),
 ) -> GraphData:
-    """人工确认/编辑图谱后写入生效。"""
-    snapshot = graph_builder_service.resolve_snapshot_for_graph(
-        db, ctx.tenant.id, payload.graph_id
-    )
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="图谱不存在")
+    """人工确认/编辑图谱后写入生效。
+
+    E3.2 / Q8：**V2 版本图只读**（403 ``v2_graph_readonly``，带 hint 指向
+    findings / resolutions / 新版本）；legacy 图行为逐字不变（仍可编辑并写回规则数据）。
+    """
+    owner = _require_graph_owner(db, ctx.tenant.id, payload.graph_id)
+    if owner.read_only:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "v2_graph_readonly",
+                "graph_id": payload.graph_id,
+                "version_id": owner.version_id,
+                "projection_id": owner.projection_id,
+                "hint": (
+                    "版本化图谱是 RuleSetVersion 的派生视图，只能由投影或 "
+                    f"POST /api/rule-set-versions/{owner.version_id}/graph/reconcile 重放；"
+                    "规则修改请走 Finding / Resolution / 新版本发布。"
+                ),
+            },
+        )
     try:
         return graph_builder_service.apply_graph_edits(
             None,
@@ -300,8 +335,11 @@ def confirm_graph(
             payload.graph_id,
             payload.edits,
             db=db,
-            rule_set_id=snapshot.rule_set_id,
+            rule_set_id=uuid.UUID(owner.rule_set_id),
             by_user_id=ctx.user.id,
         )
+    except GraphReadOnlyError as exc:
+        # 机械兜底：即使上面的归属判定被绕过，写方法自身也拒绝 V2（第二道闸门）
+        raise HTTPException(status_code=403, detail=exc.as_detail()) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

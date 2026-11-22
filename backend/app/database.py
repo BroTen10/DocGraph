@@ -86,6 +86,7 @@ def init_db() -> None:
         rule_set,       # noqa: F401
         rule_snapshot,  # noqa: F401
         system_setting, # noqa: F401
+        graph_projection,  # noqa: F401  (E3.2：第 15 张表，台账)
     )
 
     if settings.db_reset_on_startup:
@@ -133,6 +134,12 @@ def init_db() -> None:
     from .migrations.rule_execution_plan_v1 import apply_rule_execution_plan_v1_migration
 
     apply_rule_execution_plan_v1_migration(engine)
+    # 图谱投影台账索引（Task E3.2 / C1）：3 个幂等只增索引，表由上面的 create_all 建
+    from .migrations.rule_graph_projection_v1 import (
+        apply_rule_graph_projection_v1_migration,
+    )
+
+    apply_rule_graph_projection_v1_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）

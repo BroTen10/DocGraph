@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = "neo4jpassword"
+    #: 连接超时（秒）。Neo4j 驱动默认 30s：影子投影 / 读侧回退都不能被"连不上"拖死
+    #: （E3.2 / Q9 裁决的缓解项：每次发布多一次连接尝试，必须快速失败）。
+    neo4j_connection_timeout: float = 2.0
 
     # LLM（标普云 hub，OpenAI 兼容；模型由 hub 侧聚合，deepseek 系列走 Anthropic 语义）
     llm_api_key: str = ""

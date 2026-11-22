@@ -33,7 +33,11 @@ from ..config import settings
 from ..constants import CHECK_COMPLETENESS, CHECK_STAMP
 from ..llm_client import LLMError, get_llm_client
 from ..models import Rule, RuleSnapshot
-from ..neo4j_client import Neo4jClient, get_neo4j_client
+from ..neo4j_client import (
+    Neo4jClient,
+    assert_graph_writable,
+    get_neo4j_client,
+)
 from ..schemas.graph import (
     EdgeData,
     EntityData,
@@ -825,26 +829,18 @@ def build_graph(
     db.commit()
     db.refresh(snapshot)
 
-    # 1-1：构建前全清——写入成功并保存快照后，清理该规则集的历史图谱。
-    # 先写后清：若新图写入失败，旧图仍可用（可回滚），避免构建中途失败丢数据。
-    old_graph_ids = [
-        gid
-        for gid in db.execute(
-            select(RuleSnapshot.graph_id)
-            .where(
-                RuleSnapshot.tenant_id == tenant_id,
-                RuleSnapshot.rule_set_id == rule_set_id,
-                RuleSnapshot.graph_id.isnot(None),
-            )
-        ).scalars().all()
-        if gid and gid != graph_id
-    ]
-    for old_gid in old_graph_ids:
-        try:
-            removed = neo4j.clear_graph(old_gid, tenant_id)
-            logger.info("已清理旧图谱 %s（%d 节点）", old_gid, removed)
-        except Exception as e:
-            logger.warning("清理旧图谱 %s 失败: %s", old_gid, e)
+    # 1-1（E3.2 步骤③）：**不再删除历史图**。
+    # 旧实现（`graph_builder_service.py:842-847`）在这里循环
+    # `neo4j.clear_graph(old_gid, tenant_id)` 把该规则集所有历史图谱清掉，理由是
+    # "全量替换、避免陈旧图占空间"。它带来三个不可接受的后果：
+    #   ① 历史版本不可查询（"历史版本仍可查询"是 E3.2 的验收条件之一）；
+    #   ② 与 E3.2 的版本化 graph_id / 投影台账直接冲突（图是版本的事实，不是临时产物）；
+    #   ③ 人工编辑写回（apply_graph_edits）之后重建会连带抹掉旧图，无法对账。
+    # 新的保留策略：每个版本一张图（graph_id 由版本纯函数派生）、投影失败保留上一
+    # active 图；空间回收只走 `versioned_graph_service.prune_projections`
+    # （默认 keep_all，published 与最近 N 版永不可删；真实回收登记 E8）。
+    # 影响面：删除后 `rule_snapshots` 只增不删 ⇒ 读侧仍按 snapshot_time desc 取最新，
+    # 行为不变；`DELETE /api/rule-sets/{id}`（D2）仍会清空该规则集的**全部**图。
 
     return GraphBuildResponse(
         snapshot_id=snapshot.id,
@@ -938,6 +934,12 @@ def apply_graph_edits(
         if op.op == "delete_node" and not op.node_name:
             raise ValueError("delete_node 缺少 node_name")
         planned.append((op, dict(op.properties)))
+
+    # E3.2 / Q8：**参数校验之后、任何写入之前**判定图可写性。
+    # V2 版本图只读（403 v2_graph_readonly）：修改必须回到 Finding / Resolution / 新版本；
+    # legacy 图（`graph_` 前缀）行为逐字不变。顺序很关键：让"属性白名单"这类**确定性
+    # 参数错误**先以 400 暴露，而不是被 403 掩盖（既有回归用例钉住这个顺序）。
+    assert_graph_writable(graph_id)
 
     for op, properties in planned:
         if op.op == "update_node" and op.node_name:

@@ -13,6 +13,12 @@ from .execution_plan import (
     PLAN_STATUSES,
     RuleExecutionPlan,
 )
+from .graph_projection import (
+    PROJECTION_INDEXES,
+    PROJECTION_INDEX_NAMES,
+    PROJECTION_STATUSES,
+    RuleGraphProjection,
+)
 from .ocr_task import OcrTask
 from .ontology_candidate import (
     ONTOLOGY_CANDIDATE_STATUSES,
@@ -80,6 +86,9 @@ __all__ = [
     "OntologyCandidate",
     "PLAN_SCHEMA_VERSION",
     "PLAN_STATUSES",
+    "PROJECTION_INDEXES",
+    "PROJECTION_INDEX_NAMES",
+    "PROJECTION_STATUSES",
     "RULE_LIFECYCLE_MODELS",
     "RULE_LIFECYCLE_TABLES",
     "RefactorMetricEvent",
@@ -90,6 +99,7 @@ __all__ = [
     "RuleCompilationStage",
     "RuleExecutionPlan",
     "RuleFinding",
+    "RuleGraphProjection",
     "RuleGroupRevision",
     "RuleGroupRevisionItem",
     "RuleIdentity",

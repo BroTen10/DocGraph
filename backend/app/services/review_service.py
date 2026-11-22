@@ -523,27 +523,27 @@ def _load_graph_data(
     contract: Contract,
     snapshot_id: Optional[uuid.UUID],
 ) -> Optional[dict]:
-    """读取本次审查所用图谱的节点与边，供意图编译使用（失败返回 None，不阻塞审查）。"""
+    """读取本次审查所用图谱的节点与边，供意图编译使用（失败返回 None，不阻塞审查）。
+
+    E3.2：与 ``run_graph_review`` 走**同一条**读侧解析（开关四态 + 回退），
+    否则"审查用版本图、意图编译读 legacy 图"会出现两张图混用的静默撕裂。
+    """
     try:
-        from sqlalchemy import select
-
         from ..neo4j_client import get_neo4j_client
+        from . import versioned_graph_service
 
+        graph_id: Optional[str] = None
         if snapshot_id is not None:
             snapshot = tenant_get(db, RuleSnapshot, snapshot_id, tenant_id)
+            graph_id = snapshot.graph_id if snapshot is not None else None
         else:
-            snapshot = db.execute(
-                select(RuleSnapshot)
-                .where(
-                    RuleSnapshot.tenant_id == tenant_id,
-                    RuleSnapshot.rule_set_id == contract.rule_set_id,
-                )
-                .order_by(RuleSnapshot.snapshot_time.desc())
-                .limit(1)
-            ).scalars().first()
-        if snapshot is None or not snapshot.graph_id:
+            resolution = versioned_graph_service.resolve_active_graph(
+                db, tenant_id, contract.rule_set_id
+            )
+            graph_id = resolution.graph_id
+        if not graph_id:
             return None
-        return get_neo4j_client().get_graph_data(snapshot.graph_id, tenant_id)
+        return get_neo4j_client().get_graph_data(graph_id, tenant_id)
     except Exception as e:
         logger.info("图谱数据读取失败（意图编译将退化到规则结构/条款）: %s", e)
         return None
