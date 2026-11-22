@@ -417,6 +417,8 @@ MODE_BRANCH_ALLOWED: dict[str, set[str]] = {
     },
     "review_service.py": {"ocr_stage_for_doc"},
     "contract_service.py": {"update_doc_ocr_fields"},
+    # E4.3：质量门跟随 evidence.v2_mode（唯一 mode 分支在落库入口里）
+    "evidence_quality_gate.py": {"evaluate_and_record"},
 }
 
 _MODE_LITERAL_RE = re.compile(r"\bMODE_[A-Z_]+\b|['\"](off|shadow|live)['\"]")
@@ -1362,6 +1364,8 @@ def test_f4_legacy_column_names_confined_to_declared_functions() -> None:
         "previous_page_texts",
         "legacy_row_snapshot",
         "detect_projection_drift",
+        # E4.3 门③ 的比较基线回填（只读；marker 自证相符才回填）
+        "recover_page_texts",
     }
     # 声明的只读函数可以读旧列，但**写**只允许 project_document 一个
     writers = set()
@@ -1378,6 +1382,9 @@ def test_f4_legacy_column_names_confined_to_declared_functions() -> None:
     assert writers == {"project_document"}, writers
     ingest_path = Path(_BACKEND_DIR) / "app" / "services" / "evidence_ingest_service.py"
     assert _function_names_with_token(ingest_path, tokens) == set()
+    # E4.3 质量门同样**一个旧列名都不许有**（它只读证据表 + run 的逐页原文）
+    gate_path = Path(_BACKEND_DIR) / "app" / "services" / "evidence_quality_gate.py"
+    assert _function_names_with_token(gate_path, tokens) == set()
     # 守卫①（依赖方向）：两个新模块不得 import 旧写路径
     banned = ("ocr_task_service", "ocr_service", "review_service", "contract_service", "database")
     for path in (projection_path, ingest_path):
@@ -1429,6 +1436,8 @@ OCR_STATUS_WRITERS: dict[str, set[str]] = {
     # 审查链路的旧写点（off 档）
     "review_service.py": {"ocr_stage_for_doc"},
     "contract_service.py": set(),
+    # E4.3 质量门**永远不写** ocr_status（只写 run.stats 与 canonical conflicting）
+    "evidence_quality_gate.py": set(),
 }
 
 
@@ -1595,12 +1604,23 @@ def test_g2_deleted_key_becomes_absent_and_disappears_from_projection(
 
 
 def test_g3_shadow_correction_writes_candidates_only(world: World, workdir: Path, monkeypatch) -> None:
-    """⑥⑧ shadow 档人工修正：只写候选，旧字段不动（官方结果零副作用）。"""
+    """⑥⑧ shadow 档人工修正：只写候选，旧字段不动（官方结果零副作用）。
+
+    E4.3 起，**live 档质量门**会把"同一字段多页异值"落成 canonical ``conflicting``
+    （门⑤ 的正式产出，本夹具的两页价税合计确实不同）⇒ 本用例的判据收紧为
+    "**影子修正这一跑新增 0 条裁决**"，而不是"文档没有任何裁决"。
+    """
 
     db = session_for(world.tenant_a)
     try:
         document = _prepare_ocr_document(db, world, workdir, "shadowcorr")
         before_fields = dict(document.extracted_fields or {})
+        before_canonical = {
+            row.id
+            for row in db.execute(
+                select(ev.CanonicalFact).where(ev.CanonicalFact.document_id == document.id)
+            ).scalars()
+        }
         monkeypatch.setattr(
             contract_service, "capture_task_context", lambda *a, **k: (_flags("shadow"), "test")
         )
@@ -1614,10 +1634,13 @@ def test_g3_shadow_correction_writes_candidates_only(world: World, workdir: Path
             select(ev.OcrRun).where(ev.OcrRun.run_kind == "human_correction").order_by(ev.OcrRun.created_at.desc())
         ).scalars().first()
         assert run is not None and run.status == "done"
-        assert (
-            db.execute(select(ev.CanonicalFact).where(ev.CanonicalFact.document_id == document.id)).scalars().first()
-            is None
-        )
+        after_canonical = {
+            row.id
+            for row in db.execute(
+                select(ev.CanonicalFact).where(ev.CanonicalFact.document_id == document.id)
+            ).scalars()
+        }
+        assert after_canonical == before_canonical, "影子修正不得新增任何裁决"
     finally:
         db.close()
 

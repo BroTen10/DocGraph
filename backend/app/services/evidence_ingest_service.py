@@ -1207,8 +1207,13 @@ def ingest_after_legacy(
     )
     db.commit()  # 修订 + run + 页 claim 先落库：影子失败也能看见"跑过哪一次"
     for material in materials:
-        if material.normalized_fields is None and normalized_fields is not None:
-            material.normalized_fields = dict(normalized_fields)
+        # **刻意不**把文档级归一值灌给页素材（旧写法在这里 `material.normalized_fields =
+        # dict(normalized_fields)`）：`persist_candidates` 按 `material.fields` 的键取
+        # `normalized_fields` ⇒ 有页级字段的页会把**别的页**看到的值安到这一页头上（实测
+        # 影子档 page-1 候选的 normalized_value 变成末页值），既伪造"这一页看到了这个值"，
+        # 也让多页异值在证据层消失（E4.3 门⑤ 在 shadow 档因此看不见冲突）；而没有页级字段的
+        # 页本就不会由它产生候选（死赋值）。
+        # 文档级字段在下面的 `document_fields` 分支单独落库，并**显式**带 normalized_fields。
         ingest_page_material(db, ctx, material)
     document_fields = result.get("document_fields")
     if document_fields is None and not any(material.fields for material in materials):
@@ -1603,8 +1608,14 @@ def _supersede_slot(
     run: OcrRun,
     decided_by: str = "human",
     normalized_fields: Mapping[str, Any] | None = None,
+    conflicting: Mapping[str, Any] | None = None,
 ) -> int:
-    """两段式取代一个槽位（``slot_key`` 上的 active 部分唯一）。"""
+    """两段式取代一个槽位（``slot_key`` 上的 active 部分唯一）。
+
+    **E4.3 门⑤ / E5.4 共用同一槽位与同一取代链**：``status='conflicting'`` 时由
+    ``conflicting`` 给出 ``raw_text``（按页序 ``" / "`` 连接）、``page_no``、``currency``
+    与引用集合，``selected_candidate_id`` 如实 NULL（冲突没有"被选中的那一个"）。
+    """
 
     slot_key = _slot_key(field_key)
     active = db.execute(
@@ -1627,6 +1638,41 @@ def _supersede_slot(
             .order_by(FactCandidate.created_at.desc())
             .limit(1)
         ).scalars().first()
+    if status == "conflicting":
+        payload = dict(conflicting or {})
+        new_fact = CanonicalFact(
+            tenant_id=document.tenant_id,
+            document_id=document.id,
+            field_key=field_key,
+            slot_key=slot_key,
+            status="conflicting",
+            fact_type=None,
+            raw_text=payload.get("raw_text"),
+            # 冲突**不投影选中值**（R9）：normalized_value 留空，谁都不冒充"选中的值"
+            normalized_value=None,
+            normalization={"converter": "quality_gate"},
+            confidence=None,
+            currency=payload.get("currency"),
+            page_no=payload.get("page_no"),
+            sheet_name=payload.get("sheet_name"),
+            selected_candidate_id=None,
+            supporting_candidate_ids=[
+                str(item) for item in payload.get("supporting_candidate_ids") or []
+            ],
+            source_span_ids=[str(item) for item in payload.get("source_span_ids") or []],
+            decided_by=decided_by,
+        )
+        if active is not None:
+            new_fact.id = uuid.uuid4()
+            active.superseded_by_fact_id = new_fact.id
+            active.superseded_at = _utcnow()
+            db.flush()
+            db.add(new_fact)
+            db.flush()
+            return 1
+        db.add(new_fact)
+        db.flush()
+        return 0
     value = None
     if normalized_fields is not None and field_key in normalized_fields:
         value = normalized_fields.get(field_key)
@@ -1667,6 +1713,45 @@ def _supersede_slot(
     db.add(new_fact)
     db.flush()
     return 0
+
+
+def upsert_conflicting_canonical_fact(
+    db: Session,
+    document: Document,
+    *,
+    field_key: str,
+    raw_text: str,
+    page_no: int | None = None,
+    sheet_name: str | None = None,
+    currency: str | None = None,
+    supporting_candidate_ids: Sequence[str] = (),
+    source_span_ids: Sequence[str] = (),
+    run: OcrRun | None = None,
+    decided_by: str = "system",
+) -> int:
+    """把"同一字段多页异值"落成文档级槽位的 ``conflicting`` 裁决（**E5 共用槽位**）。
+
+    复用 :func:`_supersede_slot` 的**同一条取代链**（两段式 flush + ``slot_key`` 上
+    active 部分唯一）：E4.3 负责**发现**（确定性可重放），E5.4 负责**裁决**（选中 / 写
+    ``present`` / 取代这一行）。返回被取代的 active 行数（0/1）。
+    """
+
+    return _supersede_slot(
+        db,
+        document,
+        field_key,
+        status="conflicting",
+        run=run,
+        decided_by=decided_by,
+        conflicting={
+            "raw_text": raw_text,
+            "page_no": page_no,
+            "sheet_name": sheet_name,
+            "currency": currency,
+            "supporting_candidate_ids": list(supporting_candidate_ids),
+            "source_span_ids": list(source_span_ids),
+        },
+    )
 
 
 __all__ = [
@@ -1713,4 +1798,5 @@ __all__ = [
     "sha256_file",
     "submittable_pages",
     "task_run_key",
+    "upsert_conflicting_canonical_fact",
 ]

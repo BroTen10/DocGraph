@@ -81,6 +81,8 @@ LEGACY_PROJECTION_ALLOWED_FUNCTIONS: tuple[str, ...] = (
     "legacy_row_snapshot",
     # 只读：漂移检测
     "detect_projection_drift",
+    # 只读：E4.3 门③ 在**没有本次 run 原文**时回填比较基线（自证相符才回填）
+    "recover_page_texts",
 )
 
 #: drift 差异码。
@@ -449,6 +451,31 @@ def previous_page_texts(document: Document) -> dict[int, str]:
         if page_no >= 1 and 0 <= start <= end <= len(text):
             recovered[page_no] = text[start:end]
     return recovered
+
+
+def recover_page_texts(document: Document) -> dict[int, str]:
+    """E4.3 门③ 在**没有本次 run 原文**时回填逐页原文的比较基线。
+
+    只在 marker **自证描述的就是当前旧列文本**（``text_sha256`` 与 ``ocr_text`` 相符）时
+    才回填：否则区间可能来自"按 span 重建"的那一次投影（shadow 档的 marker 就是如此），
+    切片会错位 ⇒ 宁可返回 ``{}``（"没查过"），也绝不拿错位切片当 VLM 原文去报案。
+    """
+
+    text = str(getattr(document, "ocr_text", "") or "")
+    marker = getattr(document, EVIDENCE_PROJECTION_COLUMN, None) or {}
+    if isinstance(marker, str):  # pragma: no cover - 防御 raw SQL 写入
+        try:
+            import json
+
+            marker = json.loads(marker)
+        except ValueError:
+            marker = {}
+    if not isinstance(marker, dict):
+        return {}
+    recorded = marker.get(TEXT_SHA256_KEY)
+    if not recorded or str(recorded) != sha256_text(text):
+        return {}
+    return previous_page_texts(document)
 
 
 def merge_existing_has_stamp(document: Document, incoming: Any) -> bool | None:

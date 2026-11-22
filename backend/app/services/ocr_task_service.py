@@ -31,6 +31,7 @@ from ..observability import (
 from ..tenant_scope import tenant_get
 from . import evidence_ingest_service as evidence
 from . import evidence_projection as projection
+from . import evidence_quality_gate
 from .doc_normalizer import normalize_doc_type, normalize_document_fields
 from .ocr_service import (
     OCR_PROFILE_TYPE,
@@ -504,6 +505,18 @@ def run_evidence_ocr(
         _apply_inferred_doc_type(db, tenant_id, doc, result.get("fields", {}) or {})
         doc.extracted_at = datetime.now()
     db.commit()
+    # E4.3 质量门：**已提交后**、独立事务、绝不 raise；逐页 VLM 原文由本次 run 传入
+    # （证据表按 E4.2 的设计只落原文哈希与页区间，不留正文）。
+    _record_quality_gate(
+        db,
+        document=doc,
+        revision=ctx.revision,
+        run=ctx.run,
+        mode=mode,
+        page_texts={
+            int(material.page_no): str(material.text or "") for material in materials
+        },
+    )
     return {"result": result, "outcome": outcome, "ctx": ctx}
 
 
@@ -792,6 +805,54 @@ def _run_shadow_ingest(
             except Exception:  # pragma: no cover - 标记写不进去也不能影响主流程
                 db.rollback()
                 logger.error("shadow failure 标记写入失败", exc_info=True)
+        return
+    # E4.3 质量门：影子写入**已提交后**、独立事务、只写影子 run 的 stats（不写 canonical）；
+    # 门失败只记录，绝不回改官方结果。
+    _record_quality_gate(
+        db,
+        document=doc,
+        mode=evidence.MODE_SHADOW,
+        page_texts={
+            int(material.get("page_no")): str(material.get("text") or "")
+            for material in list(payload.get("page_materials") or [])
+            if material.get("page_no") is not None
+        },
+    )
+
+
+def _record_quality_gate(
+    db: Session,
+    *,
+    document: Document,
+    mode: str,
+    page_texts: dict | None = None,
+    revision: Any = None,
+    run: Any = None,
+) -> dict | None:
+    """E4.3 质量门调用点（两处共用）。
+
+    ``off`` 档**一次都不会走到这里**（调用点前置判断，旧链路逐字节不变）；
+    ``shadow`` 只写影子 run 的 ``stats["quality"]``；``live`` 额外落 canonical
+    ``conflicting``。门契约是**绝不 raise**，这里再兜一层，保证质量门永远不会改变
+    OCR / 影子结果。
+    """
+
+    try:
+        return evidence_quality_gate.evaluate_and_record(
+            db,
+            document=document,
+            revision=revision,
+            run=run,
+            mode=mode,
+            page_texts=page_texts,
+        )
+    except Exception:  # pragma: no cover - 门内部已兜底，这是最后一道
+        logger.warning("质量门调用失败（忽略，不影响 OCR 结果）", exc_info=True)
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        return None
 
 
 def _run_batch(
