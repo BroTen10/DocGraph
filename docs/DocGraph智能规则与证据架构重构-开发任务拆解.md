@@ -2104,6 +2104,55 @@ intent 需要证据
 
 **API**：列表、详情、cluster、resolve、bulk resolve、revalidate、audit history。
 
+> **完成记录（2026-11-23）**：commit `9b4d8d5`（读侧投影）、`99dc403`（七端点与处置委派）。
+> 新增 `services/exception_inbox_service.py`、`schemas/exception_inbox.py`、`routers/exceptions.py`、`tests/test_exception_inbox.py`（61）；
+> 改 `field_binding_service.py`（`find_conflicts` 改**委托** ⇒ 判据单一定义）、
+> `contract_service.py`（`created_by=None` **加性 keyword-only**，仅审计归因）、`main.py`（+2 行）。前端零改动。
+> **零 schema 迁移、零新表、零新列、零新 KNOB、零新 mode 键**（复用既有 `exceptions.inbox_v2_mode`）。
+> 全量 `pytest tests -q` → **2044 passed / 15 skipped**（E6.1 前 1983/15）。
+> 独立 Reviewer **首轮判「不通过」**，1 项阻塞 + 5 项一并修已全部处理。
+>
+> **现状取证（六类来源逐类）**：`RuleFinding` 的**九字段已全部在列上**；但 **③`field_binding_conflict` 只有函数**
+> （零 API、零 Finding、零 Resolution、零审计，且 `promote_bindings()` 遇冲突**静默 `continue`**）；
+> **⑧`knowledge_promotion_failure` 根本不存在**（E7.2/E7.3 未实现）；② 本体冲突**两处并存需合并**；
+> **`RuleFinding.attempt_count` 无任何写者（恒 0）**；**"验证失败不能进入 accepted"今天不存在**（`mark_resolution_validated` 零生产调用者）。
+> 前端今天**分别轮询** `/rules`（legacy `Rule.defects` 才是真入口）、`/doc-types`、`/check-intents`、`/reviews`、`/reviews/{id}/by-rule|by-doc`。
+>
+> **关键设计**：
+> 1. **八值 source 闭集**；`wi1:<source>:<subject_token>` 身份 —— **id 用行身份、去重用指纹**（不得互换）。
+> 2. **九字段"取不到就是 `null`，绝不编造"**：`attempt_count` **全源为 `null`**（①无写者；⑤③**语义不符**；
+>    原值留在 `source_ref` 并标 `unavailable:semantics_mismatch`）；**`recommended_action` 绝无"码→动作"映射表**（红线 1，AST + 植入探针）。
+>    `provenance["reason_code"]` **逐字来自源数据才算 `row`**，合成码一律 `derived:<判据>`。
+> 3. **入箱判据**：① **`open` 非阻塞不入箱**；② 候选与联动 Finding **合并为 1 条**；④ **只收 `conflicting/illegible/truncated`（`absent`/`not_found` 不入箱）**；
+>    ⑤ 从 `plan.stats.gap` **逐字**取；⑥⑦ **一条结果行只进一个信号**（**结构性优先级**：E5.4 的等证据路径也写 `judge_errors`）；
+>    ⑧ **零条目 + `no_producer` + `missing_producer` 标注**（**如实，不沉默**）。
+> 4. **resolve 只委派、不构造源行**（AST 守卫）⇒ **零第二套写路径**；**③⑧ 一律 409**（**绝不新建写通道**）；
+>    统一审计追加进既有 `audit_logs`（**追加非覆盖，零新表**）。
+> 5. **"验证失败不能进入 accepted"**用**既有边 + 既有原因码**补上（**不扩 `FINDING_REOPEN_REASONS`**）。
+> 6. **revalidate 三档**（`projection` 零写零 LLM / `deterministic` 同步纯确定性 / `rerun` ⇒ **202 + 既有 `replay_review`**，不在请求内假装完成）。
+>
+> **审查打回的 1 项阻塞 —— 正是我在设计裁决里点名的"收件箱藏真问题"失效模式**：
+> **游标翻页在真实时钟口径下静默丢条目**：源表时间戳走 `server_default=func.now()`（Postgres 取**会话时区** = Asia/Shanghai ⇒ **本地 naive**），
+> 而 `snapshot_at` 是 Python **UTC naive** ⇒ **恒差 +8h**；实测 `limit=2` 首页 2 条 + **第二页 0 条**，
+> 且响应自相矛盾（item 的 `sort_at` 晚于 `snapshot_at`）。**任何"DB 时区在 UTC 以东"的部署，第 2 页起会丢掉最近 offset 小时内更新的全部条目。**
+> **为什么现有用例没抓到**：用例**手写**了 Python UTC 时间戳 ⇒ **照实现的口径造数据才通过的**。
+> 修法（三层，比"只调时钟"更稳）：`db_now()` 取 DB 时钟（读不到**显式告警**回退，不静默）+
+> 快照取 **`max(DB 时钟, 本次读到的最大行时间)`**（top-K 有序 ⇒ 被截断行必不超过已读最大值 ⇒ **可证无损**，
+> 且对"Python 写的行 / DB 写的行"混用时钟也成立）+ `CURSOR_VERSION` 升版并**显式拒收旧口径游标**（宁可让客户端重翻，不静默丢）。
+> 另 5 项：bulk **不校验自己宣告的 `bulk_ready`**（并顺带修掉"既有入口抛 `ValueError` 会越过循环、丢掉 `atomic`/`committed` 信息"）／
+> 非原子来源的 409 文案谎称"已整体回滚"而**前半已提交**（已改文案并增 `atomic`/`committed_before_failure`，**不改既有服务的 commit 语义**）／
+> 死分支（两分支体逐字相同）／**五处"永远为真"的脆弱断言**（`assert X if False else True`、自比较、SQLAlchemy **私有** API、
+> 词表守卫**只认 CJK**（英文业务词表 0 命中）、AST **只数 `ast.Name`** 会漏属性调用）。
+>
+> **登记给后续 Task**：
+> - **E6.3（必须）**：前端契约**必须置顶展示 `no_producer`/`unavailable`** —— 否则"只渲染 `items` 的前端会把 `no_producer` 读成没问题"，
+>   **这正是收件箱最危险的失效模式**；并注明 ⑧ 的语义拉伸（`alias_write_skipped` 挂在 `knowledge_promotion_failure` 名下）。
+> - **后续任务**：E5.1 的 `plan.stats.planner.findings.skipped`（legacy_v0 无编译 run ⇒ 不写 Finding 行）**在收件箱不可见**——
+>   **不在 E6.1 硬塞**（无行身份 ⇒ 会破坏 8 值闭集与"id=行身份"），已在响应 `notes[]` 明示，需另立 source 值。
+> - ② 的联动归因受 ① top-K 影响（① 被截断时 ② 静默退化为 `candidate_only`，而 `truncated_sources[]` 只标 `rule_finding`）；
+>   ⑤ 的身份直取有 **200 行上限**（历史条目超出后重验/审计会 404）；`recommended_action` 守卫抓不到 `if/elif` 链与 `dict(zip(...))` 形态。
+> - **E8**：`audit_logs` 无 `(target_type,target_id)` 索引 ⇒ 若审计成为主视图需迁移加索引（本轮显式不做）。
+
 ## Task E6.2：实现规则 Finding 聚类与差异确认页面
 
 **目标**：把“逐条看规则”改为“同类问题一次决策”。
