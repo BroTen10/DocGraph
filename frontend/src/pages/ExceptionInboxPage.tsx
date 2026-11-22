@@ -6,6 +6,7 @@ import {
   Card,
   Checkbox,
   Collapse,
+  DatePicker,
   Descriptions,
   Divider,
   Drawer,
@@ -38,6 +39,7 @@ import {
   getErrorDetail,
   getErrorMessage,
   ontologyCandidatesApi,
+  rulesApi,
 } from '../api/client'
 import type {
   ExceptionAuditHistoryResponse,
@@ -50,6 +52,64 @@ import type {
 import { useAuth } from '../auth/AuthContext'
 import PageHeader from '../components/PageHeader'
 import RuleFindingDiff, { formatDetailValue } from '../components/RuleFindingDiff'
+import dayjs, { type Dayjs } from 'dayjs'
+
+/**
+ * `waive`（风险豁免）的适用范围候选（E6.4 / Q7）。
+ *
+ * **逐字对齐后端派发代码**（`exception_inbox_service._dispatch_rule_finding`）：
+ * 只有 `rule_set` 会被显式写进 `applicability.scope`，其余一律落回 `finding`
+ * ⇒ 本页**只提供这两个选项**（列 `finding_type`/`target` 会是假选项：后端静默降级）。
+ */
+export const WAIVE_SCOPE_OPTIONS = [
+  { value: 'finding', label: 'finding（仅本条 Finding；后端默认）' },
+  { value: 'rule_set', label: 'rule_set（整个规则集；宽豁免，必须有到期时间）' },
+] as const
+
+/** `waive` 子表单只在**后端真的消费** `scope`/`expires_at` 的来源上出现（rule_finding）。 */
+export const WAIVE_PAYLOAD_SOURCE = 'rule_finding'
+
+/**
+ * `expires_at` 在 `live` 档缺失时的可读理由（把后端事实一起说清，不发明口径）。
+ *
+ * 后端事实：`rule_lifecycle_service._validate_waiver`（`:2380`）**只在 `mode == "live"`**
+ * 时要求 `applicability.expires_at`；`off`/`shadow` 档口径不变（既有调用逐字节不变）。
+ */
+export const WAIVE_EXPIRY_REQUIRED_REASON =
+  'live 档（rules.lifecycle_v2_mode=live）后端对**所有** scope 的豁免都要求到期时间（expires_at），' +
+  '缺失 ⇒ 409 waiver_requires_expiry；请选一个未来的时间点。'
+
+/**
+ * **读不到档位**时的可读理由：`live` 才要求有效期，读不到就不能假设是 off（那会漏拦），
+ * 也不能假装知道 —— 从严并在文案里说清"为什么从严"（**不许静默收紧**）。
+ */
+export const WAIVE_EXPIRY_UNKNOWN_MODE_REASON =
+  '读不到本规则集的档位（`rules.lifecycle_v2_mode`，取档失败或该 Finding 未带 rule_set_id）' +
+  '⇒ 从严处理：一律要求到期时间。live 档缺失 expires_at 会被后端 409 waiver_requires_expiry，' +
+  '读不到档位时无法排除 live，故本页不放松。'
+
+/** `expires_at` 填了但已过期（任何档位都不覆盖）时的可读理由。 */
+export const WAIVE_EXPIRY_PAST_REASON =
+  '到期时间必须晚于当前时间：已过期的豁免不覆盖任何 Finding（后端 `waiver_covers_finding` 判 `expired`、' +
+  '发布门按 `waiver_expired` 复核）⇒ 等于没授。'
+
+/** **档位读取中**时的可读理由（瞬时状态；同样从严，但不说"读失败"——那是假话）。 */
+export const WAIVE_EXPIRY_LOADING_REASON =
+  '正在读取本规则集的档位（`rules.lifecycle_v2_mode`）…；在读到之前无法排除 live，' +
+  '故此刻提交一律要求到期时间（读到 off/shadow 后可选）。'
+
+/** `scope='rule_set'` 的宽豁免在**所有档位**都要求有效期（后端 D14 校验，与档位无关）。 */
+export const WAIVE_EXPIRY_RULE_SET_REASON =
+  'scope=rule_set 是宽豁免：后端 `ApplicabilitySpec`（D14）在**所有档位**都要求 expires_at —— ' +
+  '整规则集的豁免不允许无期限（`rule_lifecycle_service.waiver_covers_finding` 对 rule_set 兜底 missing_expiry）。'
+
+/** 该 work item 的规则集 id（`source_ref.rule_set_id`；取不到 ⇒ null，不猜）。 */
+export function waiveRuleSetId(item: ExceptionWorkItem | null): string | null {
+  if (!item) return null
+  const ref = (item.source_ref || {}) as Record<string, unknown>
+  const value = ref.rule_set_id
+  return value === undefined || value === null || String(value) === '' ? null : String(value)
+}
 
 const { Text, Paragraph } = Typography
 
@@ -284,6 +344,20 @@ export default function ExceptionInboxPage() {
   // E6.3 C5：③ 的规范字段选择器与适用范围（只给 `doc_type`；别的值后端 422 binding_scope_unsupported）
   const [resolveRuleField, setResolveRuleField] = useState<string | undefined>(undefined)
   const [resolveScope, setResolveScope] = useState<string>('doc_type')
+  // E6.4 / Q7：`waive` 的第 5 要素（有效期）+ 适用范围（后端只认 finding/rule_set）
+  const [resolveWaiveScope, setResolveWaiveScope] = useState<string>('finding')
+  const [resolveWaiveExpiresAt, setResolveWaiveExpiresAt] = useState<Dayjs | null>(null)
+  /**
+   * `waive` 的**档位**（`rules.lifecycle_v2_mode`）——决定 `expires_at` 是否必填。
+   *
+   * 注意：收件箱响应里的 `mode` 是 `exceptions.inbox_v2_mode`，**不是**这个开关
+   * （`exception_inbox_service.blocking_policy_for` 走 `rule_conflict_detector.resolve_detection_mode`）
+   * ⇒ 只能按 `source_ref.rule_set_id` 单拉一次 `GET /api/rules/defect-summary` 取 `mode`。
+   * 取不到（失败 / 缺 rule_set_id）⇒ 从严（必填）并在文案里说明原因。
+   */
+  const [waiveMode, setWaiveMode] = useState<'unknown' | 'loading' | 'off' | 'shadow' | 'live'>(
+    'unknown',
+  )
   const [resolveVerdict, setResolveVerdict] = useState<string | undefined>(undefined)
   const [resolveFields, setResolveFields] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -424,10 +498,69 @@ export default function ExceptionInboxPage() {
     setResolveRuleField(undefined)
     // 默认选中后端投影的第一个适用范围（不写死 doc_type；投影缺失时才回退）
     setResolveScope(fieldBindingAllowedScopes(item)[0])
+    setResolveWaiveScope('finding')
+    setResolveWaiveExpiresAt(null)
+    setWaiveMode('unknown')
     setResolveVerdict(undefined)
     setResolveFields('')
     setActionError(null)
   }
+
+  /**
+   * 只在**真的要提交 `waive`** 且来源是 rule_finding 时拉一次档位（Q7：`off`/`shadow`
+   * 后端**不要求** `expires_at` ⇒ 前端不得越权收紧成"永久豁免也必须在页面编一个远期日期"）。
+   */
+  useEffect(() => {
+    if (resolveAction !== 'waive' || String(resolveTarget?.source) !== WAIVE_PAYLOAD_SOURCE) {
+      return
+    }
+    const ruleSetId = waiveRuleSetId(resolveTarget)
+    if (!ruleSetId) {
+      // 缺 rule_set_id ⇒ 无从判定档位 ⇒ 从严（`unknown`），文案里说明原因
+      setWaiveMode('unknown')
+      return
+    }
+    let cancelled = false
+    setWaiveMode('loading')
+    void rulesApi
+      .getDefectSummary(ruleSetId)
+      .then((data) => {
+        if (cancelled) return
+        const mode = String(data?.mode ?? '')
+        setWaiveMode(mode === 'live' || mode === 'shadow' ? mode : mode === 'off' ? 'off' : 'unknown')
+      })
+      .catch(() => {
+        // 取档失败**不静默**：从严并在弹窗文案里说清"读不到档位所以必填"
+        if (!cancelled) setWaiveMode('unknown')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [resolveAction, resolveTarget])
+
+  /**
+   * `expires_at` 是否必填——**逐条对齐后端的两处判据**（不合并、不越权收紧）：
+   *
+   * 1. `scope == 'rule_set'` ⇒ **任何档位**都必填（`ApplicabilitySpec` 的 D14 校验：
+   *    "scope=rule_set 的宽豁免必须给出 expires_at"）；
+   * 2. `rules.lifecycle_v2_mode == 'live'` ⇒ 所有 scope 必填
+   *    （`rule_lifecycle_service._validate_waiver`，缺失 ⇒ 409 waiver_requires_expiry）；
+   * 3. 读不到档位（unknown / loading）⇒ 从严必填，并在文案里说明"为什么从严"。
+   *
+   * `off`/`shadow` + `scope='finding'` ⇒ **允许不设期限**（与后端一致；旧前端能提交的路径不收紧）。
+   */
+  const waiveScopeNeedsExpiry = resolveWaiveScope === 'rule_set'
+  const waiveExpiryRequired =
+    waiveScopeNeedsExpiry || waiveMode === 'live' || waiveMode === 'unknown' || waiveMode === 'loading'
+  const waiveExpiryHint = waiveScopeNeedsExpiry
+    ? WAIVE_EXPIRY_RULE_SET_REASON
+    : waiveMode === 'live'
+      ? WAIVE_EXPIRY_REQUIRED_REASON
+      : waiveMode === 'loading'
+        ? WAIVE_EXPIRY_LOADING_REASON
+        : waiveExpiryRequired
+          ? WAIVE_EXPIRY_UNKNOWN_MODE_REASON
+          : `当前 rules.lifecycle_v2_mode=${waiveMode} 且 scope=finding：后端**不要求**到期时间，可不设期限（永久豁免）；填了则必须晚于当前时间。`
 
   const runRevalidate = useCallback(
     async (item: ExceptionWorkItem, mode: 'deterministic' | 'projection' | 'rerun') => {
@@ -495,6 +628,30 @@ export default function ExceptionInboxPage() {
       }
       payload.verdict = resolveVerdict as 'pass' | 'fail' | 'unverifiable'
     }
+    // E6.4 / Q7：`waive` 的第 5 要素（有效期）**前端先拦**——后端 live 档缺失 ⇒ 409
+    // `waiver_requires_expiry`，且过期豁免不覆盖任何 Finding（发布门按 `waiver_expired` 复核）
+    // ⇒ 这里一律要求"未来的到期时间"，而不是等后端 409 再让人重填。
+    // 只对**后端真的消费**这两个字段的来源（rule_finding）收集，别的来源该动作不走 waiver 通道
+    // ⇒ 收了也是"写了没人读"的假数据。
+    // E6.4 / Q7：`waive` 的第 5 要素**按档位**（与后端一致）：
+    // - `live` ⇒ 后端 `_validate_waiver` 要求 `expires_at`（缺失 409 waiver_requires_expiry）
+    //   ⇒ 前端先拦；
+    // - `off`/`shadow` ⇒ 后端**不要求**（口径不变）⇒ 前端**允许不设期限**（永久豁免），
+    //   **绝不**为了让页面"看起来合规"而逼用户编一个远期日期（那是反向假数据）；
+    // - 读不到档位 ⇒ 从严必填，并在文案里说清"读不到档位所以从严"（不静默收紧）。
+    // 只对**后端真的消费**这两个字段的来源（rule_finding）收集，别的来源该动作不走 waiver 通道。
+    if (resolveAction === 'waive' && String(item.source) === WAIVE_PAYLOAD_SOURCE) {
+      if (waiveExpiryRequired && !resolveWaiveExpiresAt) {
+        setActionError(waiveExpiryHint)
+        return
+      }
+      if (resolveWaiveExpiresAt && !resolveWaiveExpiresAt.isAfter(dayjs())) {
+        setActionError(WAIVE_EXPIRY_PAST_REASON)
+        return
+      }
+      payload.scope = resolveWaiveScope
+      if (resolveWaiveExpiresAt) payload.expires_at = resolveWaiveExpiresAt.toISOString()
+    }
     if (resolveAction === 'edit_source') {
       try {
         const parsed = JSON.parse(resolveFields || '{}')
@@ -510,7 +667,14 @@ export default function ExceptionInboxPage() {
     try {
       const response = await exceptionsApi.resolve(item.work_item_id, payload)
       setReceipts((previous) => ({ ...previous, [item.work_item_id]: { item, response } }))
-      message.success(`已处置：${ACTION_LABELS[resolveAction] || resolveAction}（status=${response.status}）`)
+      // E6.4：**blocking 项不得宣称"已关闭"**。后端 `_dispatch_rule_finding` 只保证"已提交"
+      // （`status` 原文为凭）；阻塞项在验证通过 / 有效豁免之前**仍然阻塞发布**。
+      message.success(
+        item.blocking
+          ? `已提交：${ACTION_LABELS[resolveAction] || resolveAction}（后端 status=${response.status}）；` +
+              '**未验证通过前仍阻塞发布**'
+          : `已处置：${ACTION_LABELS[resolveAction] || resolveAction}（status=${response.status}）`,
+      )
       setResolveTarget(null)
       // 处置后**自动重验**（分档），再刷新列表（已处置的条目会从投影里消失）
       const plan = revalidatePlan(String(item.source))
@@ -1588,6 +1752,78 @@ export default function ExceptionInboxPage() {
                   ]}
                 />
               </div>
+            )}
+            {resolveAction === 'waive' && String(resolveTarget.source) === WAIVE_PAYLOAD_SOURCE && (
+              <div data-testid="waive-payload">
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <Alert
+                    type={waiveExpiryRequired ? 'warning' : 'info'}
+                    showIcon
+                    data-testid="waive-mode-hint"
+                    message={
+                      waiveMode === 'live'
+                        ? '风险豁免的四要素 + 第 5 要素（有效期）：理由 / 范围 / 操作者 / 到期时间'
+                        : waiveExpiryRequired
+                          ? `风险豁免四要素：理由 / 范围 / 操作者 / 到期时间（${
+                              waiveMode === 'loading'
+                                ? '档位读取中 ⇒ 暂按从严必填'
+                                : waiveScopeNeedsExpiry
+                                  ? 'scope=rule_set 在所有档位都必填'
+                                  : '读不到档位 ⇒ 从严必填'
+                            }）`
+                          : `风险豁免四要素：理由 / 范围 / 操作者 / 有效期（档位 ${waiveMode} ⇒ 可不设期限）`
+                    }
+                    description={waiveExpiryHint}
+                  />
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {waiveMode === 'loading'
+                        ? '档位读取中（rules.lifecycle_v2_mode）…'
+                        : `档位来源：GET /api/rules/defect-summary（rule_set_id=${waiveRuleSetId(resolveTarget) ?? '—（未带 rule_set_id）'}）→ mode=${waiveMode}`}
+                    </Text>
+                  </div>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      适用范围（scope；**只提供后端真的认的两个值**——
+                      后端只对 rule_set 显式落 scope，其余一律落回 finding）
+                    </Text>
+                    <Select
+                      id="waive-scope"
+                      aria-label="豁免适用范围"
+                      style={{ width: '100%' }}
+                      value={resolveWaiveScope}
+                      onChange={setResolveWaiveScope}
+                      options={WAIVE_SCOPE_OPTIONS.map((option) => ({
+                        value: option.value,
+                        label: option.label,
+                      }))}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      到期时间（expires_at，{waiveExpiryRequired ? '**必填**' : '可选（留空 = 不设期限）'}）
+                    </Text>
+                    <DatePicker
+                      id="waive-expires-at"
+                      aria-label="豁免到期时间"
+                      showTime
+                      style={{ width: '100%' }}
+                      value={resolveWaiveExpiresAt}
+                      onChange={(value) => setResolveWaiveExpiresAt(value)}
+                      placeholder={waiveExpiryRequired ? '必须晚于当前时间' : '留空 = 永久豁免（后端不要求）'}
+                    />
+                  </div>
+                </Space>
+              </div>
+            )}
+            {resolveAction === 'waive' && String(resolveTarget.source) !== WAIVE_PAYLOAD_SOURCE && (
+              <Alert
+                type="info"
+                showIcon
+                data-testid="waive-not-applicable"
+                message="该来源的 waive 不走 waiver 通道：后端忽略 expires_at / scope"
+                description="只有 rule_finding 的 waive 会写 FindingResolution(action='waive') 与 applicability（scope/expires_at）。本页因此**不为别的来源**收集这两个字段——收了也只是「写了没人读」的假数据。"
+              />
             )}
             {resolveAction === 'edit_source' && (
               <div>

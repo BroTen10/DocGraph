@@ -5,6 +5,10 @@ import { listSelectOptions, pickSelectOption } from '../test/antdSelect'
 import ExceptionInboxPage, {
   describeValidationFailure,
   KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH,
+  WAIVE_EXPIRY_PAST_REASON,
+  WAIVE_EXPIRY_REQUIRED_REASON,
+  WAIVE_EXPIRY_RULE_SET_REASON,
+  WAIVE_EXPIRY_UNKNOWN_MODE_REASON,
 } from './ExceptionInboxPage'
 import type {
   ExceptionCluster,
@@ -37,6 +41,8 @@ const mocks = vi.hoisted(() => ({
   revalidate: vi.fn(),
   auditHistory: vi.fn(),
   ontologyResolve: vi.fn(),
+  /** E6.4：`waive` 的档位取自 `GET /api/rules/defect-summary`（不是收件箱自己的 mode）。 */
+  rulesDefectSummary: vi.fn(),
 }))
 
 vi.mock('../api/client', async () => {
@@ -51,6 +57,10 @@ vi.mock('../api/client', async () => {
       bulkResolve: mocks.bulkResolve,
       revalidate: mocks.revalidate,
       auditHistory: mocks.auditHistory,
+    },
+    rulesApi: {
+      ...actual.rulesApi,
+      getDefectSummary: mocks.rulesDefectSummary,
     },
     ontologyCandidatesApi: {
       ...actual.ontologyCandidatesApi,
@@ -197,6 +207,15 @@ const bulkErrorAlert = () =>
 /** antd Button 会在两个中文字之间插入空格 ⇒ 可读名是「处 置」。 */
 const ROW_RESOLVE_BUTTON = /^处\s*置$/
 
+/**
+ * 处置弹窗里的**提交拦截理由**（error 态 Alert）。
+ *
+ * 必须这样取：同一条口径文案会同时出现在顶部 hint Alert（description）与提交后的 error Alert
+ * 里 ⇒ `findByText` 会命中多个元素，断言要限定在 error 态那一个上。
+ */
+const submitBlockedReason = (dialog: HTMLElement): string =>
+  dialog.querySelector('.ant-alert-error')?.textContent ?? ''
+
 /** 打开某条目的处置弹窗并（在给定动作已预选时）直接提交。 */
 async function submitResolveFor(
   buttonName: RegExp | string = ROW_RESOLVE_BUTTON,
@@ -212,6 +231,19 @@ async function submitResolveFor(
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.listInbox.mockResolvedValue(makePayload())
+  // E6.4：默认按 live 档（waive 必填 expires_at）；off/shadow 与取档失败各有专门用例
+  mocks.rulesDefectSummary.mockResolvedValue({
+    total_rules: 1,
+    healthy: 0,
+    conflict: 1,
+    error: 0,
+    warning: 0,
+    info: 0,
+    mode: 'live',
+    shadow: false,
+    published_version_id: 'version-1',
+    published_version_no: 2,
+  })
   mocks.get.mockResolvedValue({
     item: makeItem(),
     cluster: makeCluster(),
@@ -1348,5 +1380,276 @@ describe('T21 ② 跨页身份串与本体卡片一致', () => {
     await userEvent.click(await screen.findByRole('button', { name: /^详\s*情$/ }))
     await waitFor(() => expect(mocks.get).toHaveBeenCalledWith('wi1:ontology_collision:cand-1'))
     expect(await screen.findByText('wi1:ontology_collision:cand-1')).toBeInTheDocument()
+  })
+})
+
+describe('T22/T23 E6.4 waive 子表单（scope + **按档位**决定 expires_at 是否必填）', () => {
+  /** live 档的阻塞项：后端把 `allowed_actions` 收敛为 `("waive",)`（逐字） */
+  const blockingWaiveItem = () =>
+    makeItem({
+      blocking: true,
+      recommended_action: 'waive',
+      allowed_actions: ['waive'],
+      source_ref: {
+        finding_id: 'f-1',
+        rule_set_id: 'rs-1',
+        target_kind: 'rule',
+        target_ref: 'R0001',
+        finding_type: 'validation_failed',
+        severity: 'error',
+        status: 'open',
+      },
+    })
+
+  it('T22 blocking 项的允许动作**逐字**只有风险豁免（不出现死按钮）', async () => {
+    mocks.listInbox.mockResolvedValue(
+      makePayload({ items: [blockingWaiveItem()], clusters: [makeCluster({ common_actions: ['waive'] })] }),
+    )
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(/后端允许：waive/)).toBeInTheDocument()
+
+    // 阻塞项已预选 waive ⇒ 子表单直接出现
+    expect(within(dialog).getByTestId('waive-payload')).toBeInTheDocument()
+    expect(within(dialog).getByRole('combobox', { name: '豁免适用范围' })).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('豁免到期时间')).toBeInTheDocument()
+  })
+
+  it('T23a live 档缺 expires_at ⇒ **不提交** + 给可读理由（后端会 409 waiver_requires_expiry）', async () => {
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [blockingWaiveItem()] }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '供应商缺票，先豁免到补票完成')
+    // 等档位读完（live）再提交，避免踩到"加载中"的从严分支
+    await waitFor(() => expect(mocks.rulesDefectSummary).toHaveBeenCalledWith('rs-1'))
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(submitBlockedReason(dialog)).toContain(WAIVE_EXPIRY_REQUIRED_REASON))
+    expect(mocks.resolve).not.toHaveBeenCalled()
+  })
+
+  it('T23b 填了 scope + 未来到期时间 ⇒ 提交载荷带 expires_at（ISO8601）与 scope', async () => {
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [blockingWaiveItem()] }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '供应商缺票，先豁免到补票完成')
+
+    const expiry = within(dialog).getByLabelText('豁免到期时间')
+    fireEvent.change(expiry, { target: { value: '2099-12-31 00:00:00' } })
+    fireEvent.keyDown(expiry, { key: 'Enter', code: 'Enter' })
+
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    const payload = mocks.resolve.mock.calls[0][1] as { action: string; scope?: string; expires_at?: string }
+    expect(payload.action).toBe('waive')
+    expect(payload.scope).toBe('finding')
+    expect(payload.expires_at).toMatch(/^2099-12-3[01]T/)
+  })
+
+  it('T23c 非 rule_finding 来源的 waive：**不收集**后端忽略的字段（避免假数据）', async () => {
+    const item = makeItem({
+      work_item_id: REVIEW_ITEM_ID,
+      source: 'review_judge_challenged',
+      reason_code: 'judge_verification_failed',
+      recommended_action: 'waive',
+      allowed_actions: ['waive'],
+      source_ref: { signal: 'review_judge_challenged', members: [] },
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [item],
+        clusters: [makeCluster({ sources: ['review_judge_challenged'], common_actions: ['waive'], work_item_ids: [REVIEW_ITEM_ID] })],
+      }),
+    )
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByTestId('waive-not-applicable')).toBeInTheDocument()
+    expect(within(dialog).queryByLabelText('豁免到期时间')).not.toBeInTheDocument()
+
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '该判定争议已复核确认')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    const payload = mocks.resolve.mock.calls[0][1] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('expires_at')
+    expect(payload).not.toHaveProperty('scope')
+  })
+
+  it('T23d 填了**已过期**的时间 ⇒ 不提交 + 可读理由（过期豁免不覆盖任何 Finding）', async () => {
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [blockingWaiveItem()] }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '补票后再重验')
+    await waitFor(() => expect(mocks.rulesDefectSummary).toHaveBeenCalledWith('rs-1'))
+
+    const expiry = within(dialog).getByLabelText('豁免到期时间')
+    fireEvent.change(expiry, { target: { value: '2020-01-01 00:00:00' } })
+    fireEvent.keyDown(expiry, { key: 'Enter', code: 'Enter' })
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    expect(await within(dialog).findByText(WAIVE_EXPIRY_PAST_REASON)).toBeInTheDocument()
+    expect(mocks.resolve).not.toHaveBeenCalled()
+  })
+
+  it('T23e **off 档** + finding scope + 缺 expires_at ⇒ **允许提交**（永久豁免；不越权收紧）', async () => {
+    // 后端事实：`_validate_waiver` 只在 mode == "live" 时要求 expires_at；off/shadow 口径不变
+    mocks.rulesDefectSummary.mockResolvedValue({
+      total_rules: 1,
+      healthy: 0,
+      conflict: 0,
+      error: 0,
+      warning: 0,
+      info: 0,
+      mode: 'off',
+      shadow: false,
+      published_version_id: null,
+      published_version_no: null,
+    })
+    const item = makeItem({
+      blocking: false,
+      recommended_action: 'waive',
+      allowed_actions: ['waive'],
+      source_ref: { finding_id: 'f-1', rule_set_id: 'rs-1', target_kind: 'rule', target_ref: 'R0001' },
+    })
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [item] }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    // 文案必须说清"当前档位不要求期限"，不能写 live 的要求
+    await waitFor(() =>
+      expect(within(dialog).getByTestId('waive-mode-hint')).toHaveTextContent('mode=off'),
+    )
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '一次性让步，不留期限')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1))
+    const payload = mocks.resolve.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.action).toBe('waive')
+    expect(payload.scope).toBe('finding')
+    expect(payload).not.toHaveProperty('expires_at')
+  })
+
+  it('T23f **取档失败** ⇒ 从严必填 + 文案说清"读不到档位所以从严"（不静默收紧）', async () => {
+    mocks.rulesDefectSummary.mockRejectedValue({ response: { status: 500, data: { detail: 'boom' } } })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [
+          makeItem({
+            blocking: false,
+            recommended_action: 'waive',
+            allowed_actions: ['waive'],
+            source_ref: { finding_id: 'f-1', rule_set_id: 'rs-1' },
+          }),
+        ],
+      }),
+    )
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() =>
+      expect(within(dialog).getByTestId('waive-mode-hint')).toHaveTextContent('读不到本规则集的档位'),
+    )
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '档位读不到，先按严的来')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(submitBlockedReason(dialog)).toContain(WAIVE_EXPIRY_UNKNOWN_MODE_REASON))
+    expect(mocks.resolve).not.toHaveBeenCalled()
+  })
+
+  it('T23g scope=rule_set ⇒ **所有档位**都必填（后端 D14 校验，与档位无关）', async () => {
+    mocks.rulesDefectSummary.mockResolvedValue({
+      total_rules: 1,
+      healthy: 0,
+      conflict: 0,
+      error: 0,
+      warning: 0,
+      info: 0,
+      mode: 'off',
+      shadow: false,
+      published_version_id: null,
+      published_version_no: null,
+    })
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        items: [
+          makeItem({
+            blocking: false,
+            recommended_action: 'waive',
+            allowed_actions: ['waive'],
+            source_ref: { finding_id: 'f-1', rule_set_id: 'rs-1' },
+          }),
+        ],
+      }),
+    )
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() =>
+      expect(within(dialog).getByTestId('waive-mode-hint')).toHaveTextContent('mode=off'),
+    )
+    // 切到 rule_set（宽豁免）
+    await pickSelectOption(within(dialog).getByRole('combobox', { name: '豁免适用范围' }), 'rule_set')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '整个规则集一次性让步')
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    await waitFor(() => expect(submitBlockedReason(dialog)).toContain(WAIVE_EXPIRY_RULE_SET_REASON))
+    expect(mocks.resolve).not.toHaveBeenCalled()
+  })
+})
+
+describe('T24 E6.4 blocking 项的处置成功文案**不得宣称已关闭**', () => {
+  it('T24a blocking ⇒ "已提交…未验证通过前仍阻塞发布"（status 原文展示）', async () => {
+    const item = makeItem({
+      blocking: true,
+      recommended_action: 'waive',
+      allowed_actions: ['waive'],
+    })
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [item] }))
+    mocks.resolve.mockImplementation(async (id: string, payload: { action: string }) => ({
+      ...resolveOk(makeItem({ work_item_id: id, blocking: true }), payload.action),
+      status: 'open',
+    }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: ROW_RESOLVE_BUTTON }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('处置理由'), '先豁免，补票后重验')
+    const expiry = within(dialog).getByLabelText('豁免到期时间')
+    fireEvent.change(expiry, { target: { value: '2099-12-31 00:00:00' } })
+    fireEvent.keyDown(expiry, { key: 'Enter', code: 'Enter' })
+    await userEvent.click(within(dialog).getByRole('button', { name: /提交处置/ }))
+
+    const success = (await screen.findByText(/未验证通过前仍阻塞发布/)).closest(
+      '.ant-message-notice-content',
+    ) as HTMLElement
+    expect(success.textContent).toContain('已提交')
+    expect(success.textContent).toContain('status=open')
+    expect(success.textContent).not.toContain('已关闭')
+    expect(success.textContent).not.toContain('已处置')
+  })
+
+  it('T24b 非 blocking ⇒ 保持旧文案（"已处置"，不含"仍阻塞发布"）', async () => {
+    mocks.listInbox.mockResolvedValue(makePayload({ items: [makeItem({ blocking: false })] }))
+    renderPage()
+    await submitResolveFor()
+
+    const success = (await screen.findByText(/已处置：拒绝（status=rejected）/)).closest(
+      '.ant-message-notice-content',
+    ) as HTMLElement
+    expect(success.textContent).not.toContain('仍阻塞发布')
   })
 })
