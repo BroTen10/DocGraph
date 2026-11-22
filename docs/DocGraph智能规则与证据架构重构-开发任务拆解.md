@@ -1708,12 +1708,55 @@ observed → escalated_collision → merged | new | rejected_tombstone
 
 **实现步骤**：
 
-- [ ] 汇总 active RuleRevision 的 evidence_requirements。
-- [ ] 结合本体生成语义查询、候选文档类型、字段概念、币种/单位、聚合口径。
-- [ ] 条件字段也进入计划，不能只找断言字段。
-- [ ] 合并相同 need，但保留引用它的 rule ids。
-- [ ] 为每个 need 定义完成条件和风险等级。
-- [ ] 无法规划的规则生成 `evidence_plan_unresolved` Finding。
+- [x] 汇总 active RuleRevision 的 evidence_requirements。
+- [x] 结合本体生成语义查询、候选文档类型、字段概念、币种/单位、聚合口径。
+- [x] 条件字段也进入计划，不能只找断言字段。
+- [x] 合并相同 need，但保留引用它的 rule ids。
+- [x] 为每个 need 定义完成条件和风险等级。
+- [x] 无法规划的规则生成 `evidence_plan_unresolved` Finding。
+
+> **完成记录（2026-11-22）**：commit `2047457`（纯核与落库 C1–C2）、`c6257be`（接线与守卫扩面 C3）。
+> 新增 `schemas/evidence_plan.py`、`services/evidence_planner.py`、`tests/test_evidence_planner.py`（40）；
+> 改 `prompt_templates.py`（+2 模板键）、`models/rule_lifecycle.py`（`FINDING_TARGET_KINDS` +`"need"`）、
+> `services/ontology_resolver.py`（+只读 `registry_view`）、`services/review_service.py`（1 处 hook）、
+> `tests/test_page_evidence_ingest.py`（守卫**纯扩面**）。前端零改动。
+> **零 schema 迁移、零新开关**（`MODE_KEYS` 恒 10、无新 KNOB）、批次 20 是结构常量。
+> 全量 `pytest tests -q` → **1798 passed / 15 skipped**（E5.1 前 1758/15）。
+> 独立 Reviewer 结论：**通过（未发现阻塞问题）**，3 项修订已做。
+>
+> **现状取证（修正了两处任务书/计划的表述）**：
+> ① `evidence_requirements` 子键闭集 `{need_id, object_type, doc_type, field, aggregate, value_type, unit}` —— **没有 `currency`**
+> （币种取 side 或规则级）；`need_id` 须匹配 `NEED_ID_RE = ^need\.[a-z0-9_]+(\.[a-z0-9_]+)*$`；`evidence_requirements` **参与 AST 哈希且顺序不敏感**。
+> ② **`e21_warn_evidence_requirement_unmapped` 早已在编译期被消费**（`rule_compiler_stages` 映射为 `evidence_plan_unresolved`），
+> E3.1 也对"缺 object_type/field"发 `e31_evidence_plan_unresolved` ⇒ **E2.1/E3.1 的登记义务已履行**，
+> E5.1 只加**计划期第三条**（target=need）。**三层并存不替代**。
+> ③ E3.1 的 `evidence_needs` 是 E5.1 的**输入**——但**输入源以版本成员的不可变 AST 为准**：
+> `legacy_v0` 由 E1.4 回填且 `publish_run_id=None`、**不产 `RuleExecutionPlan` 行**，读计划工件会让 legacy 任务一条 need 都没有；
+> 且 `evidence_needs` 仅 6 键，缺 roles/risk 所需的 side/condition/currency。**两条路径已加跨层等价钉住**（E3.1 改键则立刻变红）。
+>
+> **关键设计**：
+> 1. **need 身份由 LLM 拥有**：`need_key ≡ evidence_requirements[].need_id` 原文，E5.1 **不生成、不改名**（黄金 **34 处声明 / 29 个唯一 need 逐字对上**）；
+>    legacy 无 need_id 才走**内容寻址派生**（**无人工映射表**，红线 1）。`rule_digest` **只含规则侧** ⇒ 同版本两跑逐字相等、**跨 run 可对账**。
+> 2. **语义查询由 LLM 生成，不设"省 Token"开关**（红线 4）；失败降级到**规则原文** + `query_source="rule_text_fallback"`
+>    + risk ≥ medium + Finding。LLM **只能重述或细化**已有取值，新概念走 `novel_concepts`（登记 E6.3，**不自建别名表**）；
+>    **被接受的细化值真的并入 scope**（审查者指出原先是"接受后无人消费"的死计算）。
+> 3. **合并 ⇔ 同 `need_key`**、`ref_rule_ids` 有序去重、**风险取 max**；**同键异签名不静默合并**。
+> 4. **`roles` 区分闸门与结论**（`assertion`/`condition`/`exception`/`declared`）——**条件字段必须进计划**，含 `exception` 抬 `high`。
+>    **更正**：黄金 `need.expense.form_amount` 实际**只有 `condition`**（**我计划里的括注写错了**，实现者"以现实为准"正确）。
+> 5. **完成条件逐条承接 E4.4 的四条硬契约**（`gate.require_gate_ran`／`legacy.projection_status="not_found"`／
+>    容器页抑制／页行契约），并**明确登记"JSONB 不保序、消费方不得依赖键序"**。
+> 6. **`publish_run_id` 为 `None` 时（legacy_v0）不发 Finding 但记账**（`findings.skipped`）；**拒绝**把 `RuleFinding.run_id` 改成可空。
+>
+> **登记给后续 Task**：
+> - **E5.4（重要）**：`object_scope["query_source"] != "llm"` ⇒ **视为"没查过"、不得 ready**。
+>   该读点目前**只在代码里**（`grep query_source docs/` 零命中）⇒ E5.4 实现者按任务书工作**有漏消费风险**，必须写进其要求。
+> - **E0.2 owner**：增 `expect.evidence_plan.unresolved_needs[]`，并登记**计划期 unresolved 的"规则级代理"判据**
+>   （"声明它的规则没有任何带 `field` 的侧"）。审查者给了两个反例：(a) 需求字段无人断言但规则别处有字段 ⇒ 不报；
+>   (b) 同 need 由"无字段侧规则"与"有字段侧规则"共同声明 ⇒ 不报且 `primary` 取最小 `(rule_key,ordinal)`。
+>   它**不是为过测写死**（更严的 need 级判据会误伤黄金），但必须登记。
+> - **E5.2/E5.4 接口**：E5.2 只读 `semantic_query`/`object_scope`/`completion_condition`；E5.4 只写 `status`/`attempt_count`，
+>   写 canonical **必须复用** `upsert_conflicting_canonical_fact`（否则撞 active 唯一索引）。
+> - **E8.2 退役前置**：以"模板派生的 need 数 == 0"作为人工字段模板退役的度量（E5.1 不读 `ocr_extra_fields`/`ocr_extract_instructions`）。
 
 ## Task E5.2：实现基础证据检索与定向多模态重读
 
