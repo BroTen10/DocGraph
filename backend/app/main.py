@@ -44,6 +44,7 @@ from .routers import (
     check_intents,
     contracts,
     doc_types,
+    exceptions,
     graph,
     ocr,
     platform,
@@ -277,6 +278,7 @@ app.include_router(rule_parse_skills.router)
 app.include_router(doc_types.router)
 app.include_router(check_intents.router)
 app.include_router(ontology_candidates.router)
+app.include_router(exceptions.router)
 app.include_router(rule_versions.router)
 app.include_router(settings_router.router)
 
