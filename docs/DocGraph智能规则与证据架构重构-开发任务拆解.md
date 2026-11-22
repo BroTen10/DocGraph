@@ -1939,9 +1939,69 @@ intent 需要证据
 
 **要求**：
 
-- [ ] 缺材料进入 `awaiting_evidence`，不要求人替模型直接判 pass/fail。
-- [ ] OCR/provider 故障不能产生错误确定性结论。
-- [ ] 已有确定性结论在 LLM 验证失败时仍按现有护栏保留并标复核。
+- [x] 缺材料进入 `awaiting_evidence`，不要求人替模型直接判 pass/fail。
+- [x] OCR/provider 故障不能产生错误确定性结论。
+- [x] 已有确定性结论在 LLM 验证失败时仍按现有护栏保留并标复核。
+
+> **完成记录（2026-11-22）**：commit `caa9538`。
+> 新增 `services/evidence_gap_resolver.py`、`tests/test_evidence_gap_resolution.py`（30）；
+> 改 `evidence_ingest_service.py`（新增唯一入口 `upsert_canonical_fact` + `_supersede_slot` **加性扩参**）、
+> `evidence_planner.py`（只读 `version_asts`）、`review_intent.py`（+`need_keys`，**payload 键集逐字节不变**）、
+> `review_service.py`（1 hook）、`review_judge.py`（三态 gate + `escalate_result` 公共化）、`tests/test_page_evidence_ingest.py`（守卫**纯扩面**）。
+> 前端零改动；**零 schema 迁移、零新表、零新 mode 键、零新提示词键**。
+> 全量 `pytest tests -q` → **1928 passed / 15 skipped**（E5.4 前 1898/15）。
+> 独立 Reviewer 结论：**有条件通过**，1 项阻塞 + 3 项一并修已全部处理。
+>
+> **现状取证（三条要求逐条对照）**：**`awaiting_evidence` 全库零生产者零消费者**（只作为常量存在）；
+> 缺件今天在 `_check_completeness` 被**确定性判 `fail`** ⇒ **要求①完全不成立**；`intent ↔ need` **零关联**；
+> **E5.2 的返回值被丢弃**（`review_service.py:697`）。**要求③今天已成立**。**要求②有真反例**：
+> provider 故障使 need `escalated`，但 **judge 完全不知道** ⇒ 同 intent 照旧送审，只要模型引用包里**已有**事实就能返回 `pass`
+> ⇒ **错误确定性 pass**。
+>
+> **关键设计**：
+> 1. **三态 7 行真值表**（`ready`/`awaiting_evidence`/`escalated`），**全部复用既有事实**（`NeedOutcome`/门 `decision`/六布尔/`query_source`/legacy 契约），不新造判据。
+> 2. **要求①**：`awaiting_evidence` 的 intent **不进 LLM 批次** ⇒ 人看到的不是"模型判不了"而是"**证据面缺什么**"；
+>    人工动作 = **补材料/重跑**，**不要求人替模型判 pass/fail**（这正是任务书第一条要求）。
+> 3. **要求②**：`escalated` **仍送审**（红线 4），模型给 `pass/fail` **一律不采信**；**provider 故障绝不冒充 `absent`**。
+>    带**反例守卫用例**（同一桩在无 gap 报告时返回 `pass`、有报告时必须 `unverifiable`）。
+> 4. **要求③**：护栏**只覆盖 `source=="graph"`**（**明确不扩面到 legacy**）；resolver 与 judge 走**同一实现**（`escalate_result` 单份）。
+> 5. **`absent` 九条最严判据** + **canonical 写唯一入口** + `_supersede_slot` **加性扩参**（E4.3 路径零行为变化）。
+> 6. **同一保存点**双写（注入异常 ⇒ 双回滚）；`off` 零读零写零 LLM；`shadow` 零写。
+>
+> **canonical 裁决真值表（Lead 追认的 6 行，含偏离）**：
+> | # | 条件 | canonical | 依据 |
+> | --- | --- | --- | --- |
+> | 1 | 有可接受证据 | `present` | 观察到的事实（**解不出候选 ⇒ 不写**） |
+> | 2 | 升级含 `conflict_unresolved` | `conflicting` | 门⑤ 冲突裁决（既有入口） |
+> | 3 | E5.2 判过 `absent` ∧ 九条全真 | `absent` | 穷尽裁决（**唯一 absent 写者**） |
+> | 4 | E5.2 判过 `absent` ∧ 九条缺一 | `not_found` | "查不全"的降级命名 |
+> | 5 | E5.2 判 `escalated` | `not_found` | "没查全"⇒ 不冒充 absent |
+> | 6 | 其余（`status=not_found` / 没有这一跑 / 没查过） | **不写** | **没有依据的裁决比不写更坏** |
+>
+> **审查打回的 1 项阻塞 + 3 项一并修**：
+> ① **`shadow` 档不是"零写"** —— 把**未经 gate 过滤**的 `gap_report` 传给了降级路径，结果行 `detail` **多出 `evidence_gap`**
+>    且取值是**误导性的空裁决**（`state=ready`）；这**违反 §1.3 与该文件自己的注释**，且会落库。已改传过滤后的 `gap_gate`
+>    （形参统一改名，**命名即不变量**），并补"**shadow 与 off 在同一条验证失败路径上 `detail` 逐键相同**"的用例。
+> ② gap 降级改判**不计 `overrides`**（摘要少报）；已补齐并把同类少报一并修。
+> ③ `off` 档 summary 多一个空 `gap` 键（E5.3 冻结参考里零个）；已改**空值不入 dict**。
+> ④ `present` 解不出候选时会写成"说 present 却不可引用"的裁决（**会让同槽候选全被拒**）；已改为**不写 + warning**。
+>
+> **偏离 2（Lead 追认）**：第 6 行**不写 canonical** —— 写一条没有依据的裁决比不写更坏。审查者独立验证后指出：
+> **该机制判断正确**（写 `not_found` 确实会让同槽可引用行被 `not_selected_by_canonical` 拒收），
+> 但 **`absent`/`conflicting` 同样会拒收** ⇒ 问题只被**缩小、未被解决**。
+>
+> **登记给后续 Task**：
+> - **E5.5（重要，新风险）**：E5.4 写的 canonical（`absent`/`not_found`/`conflicting`）**会拒收同槽唯一可引用行**
+>   ⇒ 必须用真模型验证黄金 `review.expense.remarks_missing` 的 `fail + citation` 路径**是否被撞墙**。
+>   另：该黄金用例**在 manifest 与 `tests/golden/review/expense_remarks_missing.yaml` 中确实存在**，
+>   真正缺的是**可执行执行器**（`app.services.golden_live_executor.run_case` 未落地）⇒ 所有 live 用例一律 SKIP；
+>   E5.5 需**补执行器**并跑真模型（审查者原表述为"用例不存在"，实现者已更正）。
+> - **能力边界（如实登记）**：`MAX_GAP_ATTEMPTS` **只是记账常量**（"至多 1 次页级定向重读"**未实现**，E5.2 内部已有一次 L1→L7 重读）；
+>   `attempts=len(outcomes)` 是"每文档 outcome 数"而**非"检索 pass 数"**（3 文档一案 ⇒ `attempt_count=3`），待 E5.2 提供 run 级计数后对齐；
+>   `plan_v2=on` + `bundle=off` 时 gating 生效但**引用审计面仍是 legacy 投影** ⇒ **切换顺序要求两者同档**（E5.5/E8.3）。
+> - **E6/E8**：E5.4 写的 `absent` **会被 E4 投影消费**（`evidence_projection` 对 `absent` 执行 `fields.pop`），
+>   而审查期写的 absent 会被**下一次**人工修正/ingest 投影用到 ⇒ **跨任务副作用**，需评估。
+> - **E6.1**：`awaiting_evidence` 可能一次涌入几十条 ⇒ 收件箱应按 `reason_code` **聚类**（同 `material_missing` + 同 `doc_types` 一条）。
 
 ## Task E5.5：“共计美元”专项黄金验收
 
