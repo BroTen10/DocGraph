@@ -101,11 +101,38 @@ def _values_equal(a: Any, b: Any) -> tuple[bool, bool]:
 
 
 def _layout_lines(doc: Document) -> list[dict]:
+    """展平 layout 里的行，并给每行补上 ``page``（Task E4.2 / Q7①）。
+
+    写侧一直只有 ``{"version":1,"pages":[{"page":n,"lines":[...]}]}``，而旧读侧只认**顶层**
+    ``layout["lines"]`` ⇒ ``_layout_lines`` 恒为 ``[]``、``_bbox_of`` 恒 None、**证据包从来没有
+    bbox**（零测试覆盖）。这里按写侧结构展平，并**容忍**历史/第三方写入的顶层 ``lines``。
+    """
+
     layout = doc.ocr_layout or {}
-    lines = layout.get("lines") if isinstance(layout, dict) else None
-    if isinstance(lines, list):
-        return [x for x in lines if isinstance(x, dict) and x.get("text")]
-    return []
+    if not isinstance(layout, dict):
+        return []
+    lines: list[dict] = []
+    pages = layout.get("pages")
+    if isinstance(pages, list):
+        for entry in pages:
+            if not isinstance(entry, dict):
+                continue
+            page_no = entry.get("page")
+            page_lines = entry.get("lines")
+            if not isinstance(page_lines, list):
+                continue
+            for line in page_lines:
+                if not isinstance(line, dict) or not line.get("text"):
+                    continue
+                item = dict(line)
+                if page_no is not None:
+                    item["page"] = page_no
+                lines.append(item)
+    if not lines:
+        top = layout.get("lines")
+        if isinstance(top, list):
+            lines = [x for x in top if isinstance(x, dict) and x.get("text")]
+    return lines
 
 
 def _match_span(
@@ -113,8 +140,11 @@ def _match_span(
     layout_lines: list[dict],
     key: str,
     value: Any,
-) -> tuple[Optional[str], Optional[int], Optional[list[float]]]:
-    """在原文里定位该字段的出处行：同一行含 key 与 value > 含 key > 含 value。"""
+) -> tuple[Optional[str], Optional[int], Optional[list[float]], Optional[int]]:
+    """在原文里定位该字段的出处行：同一行含 key 与 value > 含 key > 含 value。
+
+    Returns: ``(原文行, 行号, 归一化 bbox, 页号)``。
+    """
     key_norm = _norm_text(key)
     val_norm = _norm_text(value)
     key_hit: Optional[tuple[str, int]] = None
@@ -123,7 +153,7 @@ def _match_span(
         line_norm = _norm_text(line)
         if key_norm and key_norm in line_norm:
             if val_norm and val_norm in line_norm:
-                return line, idx, _bbox_of(layout_lines, line)
+                return line, idx, _bbox_of(layout_lines, line), _page_of(layout_lines, line)
             if key_hit is None:
                 key_hit = (line, idx)
             continue
@@ -131,24 +161,43 @@ def _match_span(
             val_hit = (line, idx)
     hit = key_hit or val_hit
     if hit is None:
-        return None, None, None
-    return hit[0], hit[1], _bbox_of(layout_lines, hit[0])
+        return None, None, None, None
+    return hit[0], hit[1], _bbox_of(layout_lines, hit[0]), _page_of(layout_lines, hit[0])
 
 
-def _bbox_of(layout_lines: list[dict], text: str) -> Optional[list[float]]:
+def _hit_line(layout_lines: list[dict], text: str) -> Optional[dict]:
     target = _norm_text(text)
     if not target:
         return None
     for line in layout_lines:
         if _norm_text(line.get("text")) == target:
-            bbox = line.get("bbox")
-            return list(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None
+            return line
     for line in layout_lines:
         lt = _norm_text(line.get("text"))
         if lt and (lt in target or target in lt):
-            bbox = line.get("bbox")
-            return list(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None
+            return line
     return None
+
+
+def _bbox_of(layout_lines: list[dict], text: str) -> Optional[list[float]]:
+    line = _hit_line(layout_lines, text)
+    if line is None:
+        return None
+    bbox = line.get("bbox")
+    return list(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None
+
+
+def _page_of(layout_lines: list[dict], text: str) -> Optional[int]:
+    """命中行所属页号（Q7①：事实带 ``page``，citation 才能落到页）。"""
+
+    line = _hit_line(layout_lines, text)
+    if line is None:
+        return None
+    page = line.get("page")
+    try:
+        return None if page is None else int(page)
+    except (TypeError, ValueError):
+        return None
 
 
 def _doc_facts(doc: Document, text_lines: list[str], layout_lines: list[dict]) -> list[dict]:
@@ -176,7 +225,7 @@ def _doc_facts(doc: Document, text_lines: list[str], layout_lines: list[dict]) -
             continue
         if value is None or not str(value).strip():
             continue
-        raw, line_no, bbox = _match_span(text_lines, layout_lines, str(key), value)
+        raw, line_no, bbox, page_no = _match_span(text_lines, layout_lines, str(key), value)
         fact: dict = {"key": str(key), "value": value}
         if raw:
             fact["raw"] = raw
@@ -184,6 +233,8 @@ def _doc_facts(doc: Document, text_lines: list[str], layout_lines: list[dict]) -
             fact["line"] = line_no
         if bbox:
             fact["bbox"] = bbox
+        if page_no is not None:
+            fact["page"] = page_no
         facts.append(fact)
     # 优先保留有原文出处的事实（可引用性更强）
     if len(facts) > MAX_FACTS_PER_DOC:

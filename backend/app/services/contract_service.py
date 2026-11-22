@@ -30,6 +30,9 @@ from .contract_normalizer import (
 )
 from .file_classifier import classify_file, get_file_type
 from .doc_normalizer import normalize_doc_type, normalize_document_fields
+from . import evidence_ingest_service as evidence
+from . import evidence_projection as projection
+from .refactor_metrics import capture_task_context
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +270,35 @@ def update_doc_type(
     return doc
 
 
+def _legacy_write_doc_fields(
+    db: Session,
+    doc: Document,
+    tenant_id: uuid.UUID,
+    fields: dict,
+    *,
+    has_stamp: Optional[bool],
+    update_has_stamp: bool,
+) -> None:
+    """旧的人工修正写点（off 档与降级路径用；语句与重构前逐字一致）。"""
+
+    doc.extracted_fields = normalize_document_fields(
+        db, doc.doc_type, fields, tenant_id=tenant_id
+    )
+    if update_has_stamp:
+        doc.has_stamp = has_stamp
+    doc.extracted_at = datetime.now()
+
+
+def _user_editable_keys(fields: dict) -> set[str]:
+    """前端会展示/回传的字段键（内部键 ``__...__`` 不参与"删除键"判定）。"""
+
+    return {
+        str(key)
+        for key in (fields or {})
+        if key and not str(key).startswith("__")
+    }
+
+
 def update_doc_ocr_fields(
     db: Session,
     tenant_id: uuid.UUID,
@@ -279,7 +311,13 @@ def update_doc_ocr_fields(
 
     复用与 OCR 写入一致的字段归一（别名映射 + 数值/日期规范化），
     保证审查读取的 extracted_fields 与自动提取路径口径一致。
+
+    Task E4.2（红线 2）：``evidence.v2_mode`` 非 off 时，修正**不再整字典覆盖**，而是
+    发 ``human_correction`` run + 新候选；被删掉的键落 ``absent`` 裁决；旧候选与旧裁决
+    全部留痕，最后由兼容投影统一回写旧列。影子档只写候选，旧字段不动。
+    原文件不可读（拿不到内容身份）时**降级保留旧写入**并记 ``correction_legacy_fallback``。
     """
+
     doc = tenant_get(db, Document, doc_id, tenant_id)
     if doc is None:
         return None
@@ -291,15 +329,52 @@ def update_doc_ocr_fields(
         if prev:
             fields["__inferred_doc_type__"] = prev
 
-    doc.extracted_fields = normalize_document_fields(
-        db, doc.doc_type, fields, tenant_id=tenant_id
-    )
-    if update_has_stamp:
-        doc.has_stamp = has_stamp
-    doc.extracted_at = datetime.now()
-    db.commit()
-    db.refresh(doc)
-    return doc
+    flags_snapshot, _version = capture_task_context(db, tenant_id, "ocr")
+    mode = evidence.resolve_evidence_mode(flags_snapshot)
+    if mode == evidence.MODE_OFF:
+        _legacy_write_doc_fields(
+            db, doc, tenant_id, fields,
+            has_stamp=has_stamp, update_has_stamp=update_has_stamp,
+        )
+        db.commit()
+        db.refresh(doc)
+        return doc
+
+    normalized = normalize_document_fields(db, doc.doc_type, fields, tenant_id=tenant_id)
+    previous_keys = _user_editable_keys(doc.extracted_fields or {})
+    new_keys = _user_editable_keys(normalized or {})
+    removed_keys = sorted(previous_keys - new_keys)
+    try:
+        evidence.record_human_correction(
+            db,
+            doc,
+            fields=fields,
+            normalized_fields=normalized or {},
+            removed_keys=removed_keys,
+            has_stamp=has_stamp,
+            update_has_stamp=update_has_stamp,
+            flags_snapshot=flags_snapshot,
+            mode=mode,
+            created_by=None,
+        )
+        doc.extracted_at = datetime.now()
+        db.commit()
+        db.refresh(doc)
+        return doc
+    except (OSError, ValueError) as exc:
+        # 原文件不可读 / 内容身份取不到：**降级保留旧写入**（绝不静默丢修正），并留痕。
+        db.rollback()
+        doc = tenant_get(db, Document, doc_id, tenant_id)
+        if doc is None:
+            return None
+        _legacy_write_doc_fields(
+            db, doc, tenant_id, fields,
+            has_stamp=has_stamp, update_has_stamp=update_has_stamp,
+        )
+        projection.mark_correction_fallback(db, doc, reason=str(exc), mode=mode)
+        db.commit()
+        db.refresh(doc)
+        return doc
 
 
 def update_contract_aliases(

@@ -65,7 +65,13 @@ from .ocr_service import (
 from .doc_normalizer import normalize_document_fields, normalize_party_name
 from .settings_service import get_setting, get_pipeline_flags
 from .suggestion_service import build_suggestion_llm
-from . import correction_ledger, result_meta, review_version_pin
+from . import (
+    correction_ledger,
+    evidence_ingest_service,
+    ocr_task_service,
+    result_meta,
+    review_version_pin,
+)
 from .refactor_metrics import capture_task_context
 from ..tenant_scope import tenant_get
 
@@ -461,6 +467,118 @@ def _emit_review_summary(db: Session, task: ReviewTask) -> None:
         db.rollback()
 
 
+def ocr_stage_for_doc(
+    db: Session,
+    tenant_id: uuid.UUID,
+    task: ReviewTask,
+    doc: Document,
+    *,
+    evidence_mode: str,
+    index: int = 0,
+    total: int = 1,
+) -> None:
+    """审查链路阶段1 的单文档 OCR（off / live / shadow 三条分支都在这里）。
+
+    - ``off``：旧链路写点（与引入前逐字节一致）；
+    - ``live``：证据层（页级 checkpoint）；旧列由**投影**统一落；
+    - ``shadow``：旧链路写官方结果 + 影子证据（影子失败只记标记）。
+    """
+
+    # 一期：审查链路内的漏补 OCR 同样使用该文档类型的 OCR 增强点
+    pdata = resolve_ocr_profile(db, tenant_id, doc.doc_type, OCR_PROFILE_TYPE)
+    key_fields = pdata["field_list"] or resolve_field_template(db, tenant_id, doc.doc_type)
+    extra_instructions = render_extra_instructions(db, tenant_id, doc.doc_type, pdata)
+    if evidence_mode != evidence_ingest_service.MODE_OFF:
+        if evidence_mode == evidence_ingest_service.MODE_SHADOW:
+            # shadow：旧链路写官方结果 + 影子证据（同一份识别结果，失败只记标记）
+            try:
+                shadow = ocr_task_service.run_shadow_ocr(
+                    db,
+                    tenant_id=tenant_id,
+                    doc=doc,
+                    task=task,
+                    key_fields=key_fields,
+                    extra_instructions=extra_instructions,
+                    idempotency_key=evidence_ingest_service.task_run_key(
+                        "review-task", task.id, doc.id
+                    ),
+                    fields_transform=lambda fields: cross_validate_contract_no(
+                        doc.file_name, fields
+                    ),
+                    runs_as="review_pipeline",
+                )
+                r = shadow["result"]
+            except Exception as exc:
+                logger.warning("文档 %s 影子采集失败: %s", doc.file_name, exc, exc_info=True)
+                doc.ocr_status = "failed"
+                db.commit()
+                return
+            if not r.get("success"):
+                doc.ocr_status = "failed"
+                logger.warning("文档 %s OCR 失败: %s", doc.file_name, r.get("error"))
+            db.commit()
+            return
+        try:
+            outcome = ocr_task_service.run_evidence_ocr(
+                db,
+                tenant_id=tenant_id,
+                doc=doc,
+                task=task,
+                mode=evidence_mode,
+                key_fields=key_fields,
+                extra_instructions=extra_instructions,
+                idempotency_key=evidence_ingest_service.task_run_key(
+                        "review-task", task.id, doc.id
+                    ),
+                runs_as="review_pipeline",
+                fields_transform=lambda fields: cross_validate_contract_no(
+                    doc.file_name, fields
+                ),
+            )
+        except Exception as exc:
+            logger.warning("文档 %s 证据采集失败: %s", doc.file_name, exc, exc_info=True)
+            ocr_task_service.mark_evidence_failed(db, tenant_id, doc.id, str(exc))
+            db.commit()
+            return
+        r = outcome["result"]
+        if not r.get("success"):
+            # live 档文档状态由证据层状态机决定（这里不直接写 ocr_status）
+            logger.warning("文档 %s OCR 失败: %s", doc.file_name, r.get("error"))
+        db.commit()
+        return
+
+    r = process_document(
+        doc,
+        key_fields=key_fields,
+        db=db,
+        extra_instructions=extra_instructions,
+        tenant_id=tenant_id,
+    )
+    if r.get("success"):
+        doc.ocr_status = "done"
+        doc.ocr_text = r.get("text", "")
+        doc.has_stamp = r.get("has_stamp")
+        doc.ocr_confidence = r.get("confidence", 0.0)
+        doc.ocr_layout = r.get("layout", {}) or {}
+        # 规范化字段（值 + 字段键：别名/单位限定后缀）+ 文件名 ground truth 交叉校验
+        # （防 OCR 合同号末位误识假阳性）
+        doc.extracted_fields = cross_validate_contract_no(
+            doc.file_name,
+            normalize_document_fields(
+                db,
+                doc.doc_type,
+                r.get("fields", {}),
+                tenant_id=tenant_id,
+            ),
+        )
+        doc.extracted_at = datetime.now()
+    else:
+        doc.ocr_status = "failed"
+        doc.ocr_confidence = 0.0
+        logger.warning("文档 %s OCR 失败: %s", doc.file_name, r.get("error"))
+    db.commit()
+
+
 def _run_review_pipeline(
     db: Session,
     tenant_id: uuid.UUID,
@@ -477,6 +595,10 @@ def _run_review_pipeline(
     # pin 来自任务行（不是重新解析）：运行中发布不可能改变在跑任务的口径
     pin = review_version_pin.pin_from_snapshot(task.pipeline_snapshot)
     pinned = bool(not pin.legacy_version_mode and pin.version is not None)
+    # Task E4.2：模式只来自任务启动快照（运行期绝不读设置）；off 档本分支一次都不进。
+    evidence_mode = evidence_ingest_service.resolve_evidence_mode(
+        task.feature_flags_snapshot
+    )
 
     total = len(docs)
     results: list[ReviewResult] = []
@@ -490,44 +612,10 @@ def _run_review_pipeline(
         if doc.ocr_status == "done" and doc.extracted_fields:
             # 已处理过，跳过
             continue
-        # 一期：审查链路内的漏补 OCR 同样使用该文档类型的 OCR 增强点
-        pdata = resolve_ocr_profile(db, tenant_id, doc.doc_type, OCR_PROFILE_TYPE)
-        r = process_document(
-            doc,
-            key_fields=pdata["field_list"]
-            or resolve_field_template(db, tenant_id, doc.doc_type),
-            db=db,
-            extra_instructions=render_extra_instructions(
-                db,
-                tenant_id,
-                doc.doc_type,
-                pdata,
-            ),
-            tenant_id=tenant_id,
+        ocr_stage_for_doc(
+            db, tenant_id, task, doc,
+            evidence_mode=evidence_mode, index=i, total=total,
         )
-        if r.get("success"):
-            doc.ocr_status = "done"
-            doc.ocr_text = r.get("text", "")
-            doc.has_stamp = r.get("has_stamp")
-            doc.ocr_confidence = r.get("confidence", 0.0)
-            doc.ocr_layout = r.get("layout", {}) or {}
-            # 规范化字段（值 + 字段键：别名/单位限定后缀）+ 文件名 ground truth 交叉校验
-            # （防 OCR 合同号末位误识假阳性）
-            doc.extracted_fields = cross_validate_contract_no(
-                doc.file_name,
-                normalize_document_fields(
-                    db,
-                    doc.doc_type,
-                    r.get("fields", {}),
-                    tenant_id=tenant_id,
-                ),
-            )
-            doc.extracted_at = datetime.now()
-        else:
-            doc.ocr_status = "failed"
-            doc.ocr_confidence = 0.0
-            logger.warning("文档 %s OCR 失败: %s", doc.file_name, r.get("error"))
-        db.commit()
         task.progress = 5 + int((i + 1) / max(total, 1) * 50)  # 5%-55%
         db.commit()
 

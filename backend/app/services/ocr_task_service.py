@@ -14,7 +14,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -29,10 +29,13 @@ from ..observability import (
     normalize_correlation_id,
 )
 from ..tenant_scope import tenant_get
+from . import evidence_ingest_service as evidence
+from . import evidence_projection as projection
 from .doc_normalizer import normalize_doc_type, normalize_document_fields
 from .ocr_service import (
     OCR_PROFILE_TYPE,
     build_applied_config,
+    classify_ingest,
     process_document,
     render_extra_instructions,
     resolve_ocr_profile,
@@ -96,8 +99,19 @@ def reconcile_stale_tasks(
         t.end_time = func.now()
         if t.done_count < t.total_count:
             t.failed_count = max(t.failed_count, t.total_count - t.done_count)
+    # Task E4.2（Q6b）：同一批把证据层的 run 置 failed、running 页置 failed，
+    # **live 档**重算文档状态 ⇒ 文档不会停在 done；off 档不碰证据层与文档。
+    recovered = evidence.reconcile_evidence_state(
+        db, task_ids=[t.id for t in rows], tenant_id=tenant_id
+    )
     db.commit()
-    logger.warning("已回收 %d 个中断的 OCR 任务", len(rows))
+    logger.warning(
+        "已回收 %d 个中断的 OCR 任务（证据 run %d / 页 %d / 文档 %d）",
+        len(rows),
+        recovered["runs"],
+        recovered["pages"],
+        recovered["documents"],
+    )
     return len(rows)
 
 
@@ -246,12 +260,19 @@ def start_ocr_for_contract(
 
     reconcile_stale_tasks(db, tenant_id=tenant_id)
 
+    # E0.3：任务启动前取一次开关快照（与任务行同一次 commit 落库；线程内不再读设置）
+    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "ocr")
+    mode = evidence.resolve_evidence_mode(flags_snapshot)
+
     stmt = select(Document).where(
         Document.tenant_id == tenant_id,
         Document.contract_id == contract_id,
     )
     if not force:
-        stmt = stmt.where(Document.ocr_status == "pending")
+        # R2 裁决：**仅 live 档**把 partial 也当作"待识别"（有页没跑完的文档要能续跑）；
+        # off 档逐字节不变（仍只挑 pending）。
+        pending_statuses = ("pending", "partial") if mode == evidence.MODE_LIVE else ("pending",)
+        stmt = stmt.where(Document.ocr_status.in_(pending_statuses))
     docs = db.execute(stmt).scalars().all()
     if not docs:
         raise ValueError("没有待识别的文档" if not force else "该合同下没有可重新识别的文档")
@@ -270,8 +291,6 @@ def start_ocr_for_contract(
         profiles_by_doc[str(d.id)] = profiles_by_type[d.doc_type]
 
     effective_correlation = _resolve_correlation(correlation_id)
-    # E0.3：线程启动前取一次开关快照与流水线版本（与任务行同一次 commit 落库）
-    flags_snapshot, pipeline_version = capture_task_context(db, tenant_id, "ocr")
     task = OcrTask(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -309,6 +328,280 @@ def _resolve_correlation(correlation_id: str | None) -> str:
     )
 
 
+# ============ 写入：旧链路写点 与 证据链路写点 ============
+
+
+def _write_legacy_result(
+    db: Session,
+    tenant_id: uuid.UUID,
+    doc: Document,
+    r: dict,
+    *,
+    fields_transform: "callable | None" = None,
+) -> dict:
+    """旧链路写点（off / shadow 档用；语句顺序与重构前**逐字一致**）。
+
+    ``evidence.v2_mode=off`` 时这是**唯一**写路径；``shadow`` 时它是"官方结果"，
+    证据层另写一份影子数据（失败也不回改这里）。
+    ``fields_transform`` 供审查链路保留既有的"文件名 ground truth 交叉校验"。
+    """
+
+    fields = r.get("fields", {})
+    _apply_inferred_doc_type(db, tenant_id, doc, fields)
+    normalized = normalize_document_fields(
+        db, doc.doc_type, fields, tenant_id=tenant_id
+    )
+    if fields_transform is not None and isinstance(normalized, dict):
+        normalized = fields_transform(normalized)
+    doc.ocr_status = "done"
+    doc.ocr_text = r.get("text", "")
+    doc.has_stamp = r.get("has_stamp")
+    doc.ocr_confidence = r.get("confidence", 0.0)
+    doc.ocr_layout = r.get("layout", {}) or {}
+    doc.extracted_fields = normalized
+    doc.extracted_at = datetime.now()
+    return {"ocr_status": doc.ocr_status, "fields": doc.extracted_fields}
+
+
+def run_evidence_ocr(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    doc: Document,
+    task: OcrTask,
+    mode: str,
+    key_fields: list[str] | None,
+    extra_instructions: str | None,
+    idempotency_key: str,
+    runs_as: str = "ocr",
+    fields_transform: "callable | None" = None,
+) -> dict:
+    """**live 档**编排：claim → 逐页 OCR（页级 checkpoint）→ 收尾 → 投影。
+
+    **只重跑未完成页**：``resumable_page_numbers`` 给出页面清单，``process_document``
+    带 ``page_scope`` 只处理这些页；``done`` 页不重读、不重跑（判据是页状态，不是 span 数）。
+
+    shadow 档走 :func:`evidence_ingest_service.ingest_after_legacy`（旧结果先提交、
+    影子一次性写入，失败不回改官方结果）。
+    """
+
+    if mode != evidence.MODE_LIVE:
+        raise RuntimeError("本入口只服务 live 档（off 不进证据链路；shadow 走 ingest_after_legacy）")
+    page_count = 1
+    try:
+        page_count = evidence.page_count_of(doc.file_path, doc.file_type)
+    except Exception:
+        logger.warning("读取页数失败（按 1 页处理）: %s", doc.file_path, exc_info=True)
+    prompt_snapshot = evidence.build_prompt_identity(
+        db, tenant_id, keys=evidence.prompt_keys_for(doc.file_type)
+    )
+    # 一次判定同时写进修订（不可变）与 run（run_kind 用冻结 5 值）
+    ingest_source, run_kind = classify_ingest(doc.file_type, doc.file_path)
+    ctx = evidence.begin_ingest(
+        db,
+        document=doc,
+        mode=mode,
+        ingest_source=ingest_source,
+        run_kind=run_kind,
+        page_count=page_count,
+        flags_snapshot=task.feature_flags_snapshot,
+        engine=getattr(get_ocr_client_safe(), "name", None) or "vlm_ocr",
+        model_name=getattr(get_llm_client_safe(), "model", None),
+        prompt_snapshot=prompt_snapshot,
+        config={
+            "dpi": 200,
+            "profile": (getattr(task, "applied_config", None) or {}).get("profile"),
+        },
+        idempotency_key=idempotency_key,
+    )
+    db.commit()  # run + 页 claim 落库：中断后 reconcile / 续跑都看得见
+
+    def _persist_page(material) -> None:
+        evidence.ingest_page_material(db, ctx, material)
+        db.commit()  # 页级 checkpoint：每页处理完立刻落库
+
+    result: dict
+    if not ctx.resume_scope:
+        # 所有页都已 done：不重读、不重跑，只收尾（run 记为 done）
+        result = {"success": True, "text": "", "fields": {}, "has_stamp": None,
+                  "confidence": 0.0, "page_materials": []}
+    else:
+        result = process_document(
+            doc,
+            key_fields=key_fields,
+            db=db,
+            extra_instructions=extra_instructions,
+            tenant_id=tenant_id,
+            collect_materials=True,
+            page_scope=ctx.resume_scope,
+            on_page=_persist_page,
+            windowed_text=True,
+        )
+
+    materials = [
+        evidence.material_from_dict(item)
+        for item in list(result.get("page_materials") or [])
+    ]
+    if result.get("page_materials") is not None and not any(
+        material.fields for material in materials
+    ):
+        # 文本 PDF / DOCX：字段是**文档级**的（page_no=None）；扫描件逐页各自成候选
+        document_fields = dict(result.get("document_fields") or result.get("fields") or {})
+        if document_fields:
+            evidence.persist_document_fields(
+                db,
+                ctx,
+                document_fields,
+                normalized_fields=normalize_document_fields(
+                    db, doc.doc_type, document_fields, tenant_id=tenant_id
+                ),
+                origin="native_text" if ingest_source == "native_text" else "llm_field_extract",
+            )
+            db.commit()
+    normalized = normalize_document_fields(
+        db, doc.doc_type, result.get("fields", {}) or {}, tenant_id=tenant_id
+    )
+    if fields_transform is not None and isinstance(normalized, dict):
+        # 审查链路的文件名 ground truth 交叉校验（防合同号末位误识）：仍由投影统一落列
+        normalized = fields_transform(normalized)
+    replace_fields = len(ctx.resume_scope) >= int(ctx.expected_page_count or 0)
+    truncated = bool(result.get("truncated"))
+    if not result.get("success"):
+        final_status = "failed"
+    elif truncated:
+        # Q7⑤：抽取仍有窗口失败 ⇒ 该次抽取**不完整**，绝不静默截断、绝不标 done
+        final_status = "partial"
+    else:
+        final_status = "done"
+    outcome = evidence.finish_ingest(
+        db,
+        ctx,
+        materials=materials,
+        run_status=final_status,
+        error=None if result.get("success") else str(result.get("error") or "OCR 失败"),
+        stats={
+            "pages": len(materials),
+            "spans": sum(len(material.lines or []) for material in materials),
+            "fields": len(normalized or {}),
+            "confidence": result.get("confidence"),
+            "has_stamp": result.get("has_stamp"),
+            "resumed": len(ctx.resume_scope) < int(ctx.expected_page_count or 0),
+            "runs_as": runs_as,
+            "prompt_output_truncated": truncated,
+            "prompt_windows": result.get("windows"),
+        },
+        run_fields=normalized if result.get("success") else None,
+        has_stamp=result.get("has_stamp"),
+        confidence=result.get("confidence"),
+        replace_fields=replace_fields,
+        run_page_texts={
+            int(material.page_no): str(material.text or "")
+            for material in materials
+            if material.text
+        },
+    )
+    if result.get("success"):
+        _apply_inferred_doc_type(db, tenant_id, doc, result.get("fields", {}) or {})
+        doc.extracted_at = datetime.now()
+    db.commit()
+    return {"result": result, "outcome": outcome, "ctx": ctx}
+
+
+def run_shadow_ocr(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    doc: Document,
+    task: Any,
+    key_fields: list[str] | None,
+    extra_instructions: str | None,
+    idempotency_key: str,
+    fields_transform: "callable | None" = None,
+    runs_as: str = "shadow",
+) -> dict:
+    """**shadow 档**统一入口：只识别一次，先写官方结果（旧链路）再写影子证据。
+
+    顺序是关键：``_write_legacy_result`` + ``commit`` 之后才动证据层 ⇒ 影子写失败
+    **不可能**回改官方结果（只落 shadow failure 标记）。单文档、批量、审查链路共用本函数。
+    """
+
+    result = process_document(
+        doc,
+        key_fields=key_fields,
+        db=db,
+        extra_instructions=extra_instructions,
+        tenant_id=tenant_id,
+        collect_materials=True,
+        windowed_text=True,
+    )
+    if not result.get("success"):
+        return {"result": result, "shadow": None}
+    _write_legacy_result(
+        db, tenant_id, doc, result, fields_transform=fields_transform
+    )
+    db.commit()
+    _run_shadow_ingest(
+        db,
+        tenant_id=tenant_id,
+        doc=doc,
+        task=task,
+        key_fields=key_fields,
+        extra_instructions=extra_instructions,
+        idempotency_key=idempotency_key,
+        result=result,
+        runs_as=runs_as,
+    )
+    return {"result": result, "shadow": True}
+
+
+def get_ocr_client_safe():
+    """取 OCR 客户端（只为 run 记录引擎名；取不到就返回 None，不阻断识别）。"""
+
+    try:
+        from ..ocr_client import get_ocr_client
+
+        return get_ocr_client()
+    except Exception:  # pragma: no cover
+        return None
+
+
+def get_llm_client_safe():
+    try:
+        from ..llm_client import get_llm_client
+
+        return get_llm_client()
+    except Exception:  # pragma: no cover
+        return None
+
+
+def mark_evidence_failed(
+    db: Session, tenant_id: uuid.UUID, doc_id: uuid.UUID, error: str
+) -> None:
+    """live 档异常收尾：run 置 failed、running 页置 failed、重算文档状态（**非 done**）。
+
+    这是 live 档异常路径上唯一改文档状态的地方（``apply_document_ocr_status`` 仍在其内部）。
+    """
+
+    doc = tenant_get(db, Document, doc_id, tenant_id)
+    if doc is None:
+        return
+    revision = projection.current_revision(db, doc)
+    if revision is None:
+        return
+    run = evidence.latest_run(db, revision)
+    pages = list(evidence.pages_of_revision(db, revision).values())
+    if run is not None and run.status in ("pending", "running"):
+        evidence.finish_run(db, run, status="failed", error=str(error)[:500])
+    for page in pages:
+        if page.ingest_status == "running":
+            evidence.mark_page(db, page, "failed", error=evidence.PAGE_ERROR_INTERRUPTED)
+    if run is not None and evidence.resolve_evidence_mode(run.feature_flags_snapshot) == evidence.MODE_LIVE:
+        evidence.apply_document_ocr_status(
+            db, doc, pages, run, getattr(revision, "page_count", None)
+        )
+    db.commit()
+
+
 # ============ 后台线程 ============
 def _run_single_doc(
     task_id: uuid.UUID,
@@ -330,6 +623,7 @@ def _process_single_doc(
 ) -> None:
     """后台线程：处理单个文档 OCR。独立 db session。"""
     db = SessionLocal()
+    mode = evidence.MODE_OFF
     try:
         bind_tenant(db, tenant_id)
         task = tenant_get(db, OcrTask, task_id, tenant_id)
@@ -337,44 +631,81 @@ def _process_single_doc(
         if task is None or doc is None:
             logger.error("OCR 任务 %s: 任务或文档不存在", task_id)
             return
+        mode = evidence.resolve_evidence_mode(task.feature_flags_snapshot)
 
         task.status = "running"
         task.stage = f"识别中: {doc.file_name}"
         db.commit()
 
-        r = process_document(
-            doc,
-            key_fields=(profile_data or {}).get("field_list")
-            or resolve_field_template(db, tenant_id, doc.doc_type),
-            db=db,
-            extra_instructions=(profile_data or {}).get("rendered_instructions"),
-            tenant_id=tenant_id,
+        field_list = (profile_data or {}).get("field_list") or resolve_field_template(
+            db, tenant_id, doc.doc_type
         )
-        if r.get("success"):
-            # OCR 完成后自动将模型推测类型关联到已激活的文档类型（命中则更新 doc_type）
-            _apply_inferred_doc_type(db, tenant_id, doc, r.get("fields", {}))
-            doc.ocr_status = "done"
-            doc.ocr_text = r.get("text", "")
-            doc.has_stamp = r.get("has_stamp")
-            doc.ocr_confidence = r.get("confidence", 0.0)
-            doc.ocr_layout = r.get("layout", {}) or {}
-            doc.extracted_fields = normalize_document_fields(
-                db, doc.doc_type, r.get("fields", {}), tenant_id=tenant_id
+        extra = (profile_data or {}).get("rendered_instructions")
+
+        if mode == evidence.MODE_OFF:
+            r = process_document(
+                doc, key_fields=field_list, db=db,
+                extra_instructions=extra, tenant_id=tenant_id,
             )
-            doc.extracted_at = datetime.now()
-            task.success_count = 1
-            task.done_count = 1
+            if r.get("success"):
+                _write_legacy_result(db, tenant_id, doc, r)
+                task.success_count = 1
+                task.done_count = 1
+            else:
+                doc.ocr_status = "failed"
+                task.failed_count = 1
+                task.done_count = 1
+                task.failures = [
+                    {
+                        "doc_id": str(doc_id),
+                        "file_name": doc.file_name,
+                        "error": r.get("error", "未知错误"),
+                    }
+                ]
+        elif mode == evidence.MODE_SHADOW:
+            shadow = run_shadow_ocr(
+                db, tenant_id=tenant_id, doc=doc, task=task,
+                key_fields=field_list, extra_instructions=extra,
+                idempotency_key=evidence.task_run_key("ocr-task", task_id),
+            )
+            if shadow["result"].get("success"):
+                task.success_count = 1
+                task.done_count = 1
+            else:
+                doc.ocr_status = "failed"
+                task.failed_count = 1
+                task.done_count = 1
+                task.failures = [
+                    {
+                        "doc_id": str(doc_id),
+                        "file_name": doc.file_name,
+                        "error": shadow["result"].get("error", "未知错误"),
+                    }
+                ]
         else:
-            doc.ocr_status = "failed"
-            task.failed_count = 1
-            task.done_count = 1
-            task.failures = [
-                {
-                    "doc_id": str(doc_id),
-                    "file_name": doc.file_name,
-                    "error": r.get("error", "未知错误"),
-                }
-            ]
+            outcome = run_evidence_ocr(
+                db,
+                tenant_id=tenant_id,
+                doc=doc,
+                task=task,
+                mode=mode,
+                key_fields=field_list,
+                extra_instructions=extra,
+                idempotency_key=evidence.task_run_key("ocr-task", task_id),
+            )
+            if outcome["result"].get("success"):
+                task.success_count = 1
+                task.done_count = 1
+            else:
+                task.failed_count = 1
+                task.done_count = 1
+                task.failures = [
+                    {
+                        "doc_id": str(doc_id),
+                        "file_name": doc.file_name,
+                        "error": outcome["result"].get("error", "未知错误"),
+                    }
+                ]
 
         task.progress = 100
         task.status = "completed"
@@ -392,11 +723,75 @@ def _process_single_doc(
                 task.error = str(e)
                 task.end_time = datetime.now()
                 db.commit()
+                if mode != evidence.MODE_OFF:
+                    mark_evidence_failed(db, tenant_id, doc_id, str(e))
                 _emit_ocr_summary(db, task, reason_code="ocr_error")
         except Exception:
             logger.error("回写 OCR 失败状态时出错", exc_info=True)
     finally:
         db.close()
+
+
+def _run_shadow_ingest(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    doc: Document,
+    task: OcrTask,
+    key_fields: list[str] | None,
+    extra_instructions: str | None,
+    idempotency_key: str,
+    result: dict | None = None,
+    runs_as: str = "shadow",
+) -> None:
+    """shadow 档：旧结果**已提交**后写影子证据；失败只记 shadow failure，绝不回改旧结果。"""
+
+    # 官方结果已在上一步 commit ⇒ 这里任何失败都**不可能**回改旧结果（两个独立事务）。
+    try:
+        payload = dict(result or {})
+        ingest_source, run_kind = classify_ingest(doc.file_type, doc.file_path)
+        normalized = normalize_document_fields(
+            db, doc.doc_type, payload.get("fields", {}) or {}, tenant_id=tenant_id
+        )
+        evidence.ingest_after_legacy(
+            db,
+            doc,
+            payload,
+            mode=evidence.MODE_SHADOW,
+            ingest_source=ingest_source,
+            run_kind=run_kind,
+            flags_snapshot=task.feature_flags_snapshot,
+            engine="vlm_ocr",
+            model_name=getattr(get_llm_client_safe(), "model", None),
+            prompt_snapshot=evidence.build_prompt_identity(
+                db, tenant_id, keys=evidence.prompt_keys_for(doc.file_type)
+            ),
+            config={"dpi": 200, "runs_as": runs_as},
+            idempotency_key=idempotency_key,
+            page_count=evidence.page_count_of(doc.file_path, doc.file_type),
+            run_fields=normalized,
+            normalized_fields=normalized,
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        fresh = tenant_get(db, Document, doc.id, tenant_id)
+        if fresh is not None:
+            # 影子失败也不改官方结果：run 标 failed + 只写标记列 + 日志
+            try:
+                revision = projection.current_revision(db, fresh)
+                if revision is not None:
+                    shadow_run = evidence.latest_run(db, revision)
+                    if shadow_run is not None and shadow_run.status in ("pending", "running"):
+                        evidence.finish_run(db, shadow_run, status="failed", error=str(exc)[:500])
+                        db.commit()
+                projection.record_shadow_failure(
+                    db, fresh, error=str(exc), mode=evidence.MODE_SHADOW
+                )
+                db.commit()
+            except Exception:  # pragma: no cover - 标记写不进去也不能影响主流程
+                db.rollback()
+                logger.error("shadow failure 标记写入失败", exc_info=True)
 
 
 def _run_batch(
@@ -419,12 +814,14 @@ def _process_batch(
 ) -> None:
     """后台线程：批量处理多个文档。独立 db session。"""
     db = SessionLocal()
+    mode = evidence.MODE_OFF
     try:
         bind_tenant(db, tenant_id)
         task = tenant_get(db, OcrTask, task_id, tenant_id)
         if task is None:
             logger.error("OCR 任务 %s: 任务不存在", task_id)
             return
+        mode = evidence.resolve_evidence_mode(task.feature_flags_snapshot)
 
         task.status = "running"
         db.commit()
@@ -452,39 +849,74 @@ def _process_batch(
 
             try:
                 pdata = (profiles_by_doc or {}).get(str(doc_id)) or {}
-                r = process_document(
-                    doc,
-                    key_fields=pdata.get("field_list")
-                    or resolve_field_template(db, tenant_id, doc.doc_type),
-                    db=db,
-                    extra_instructions=pdata.get("rendered_instructions"),
-                    tenant_id=tenant_id,
+                field_list = pdata.get("field_list") or resolve_field_template(
+                    db, tenant_id, doc.doc_type
                 )
-                if r.get("success"):
-                    # OCR 完成后自动将模型推测类型关联到已激活的文档类型（命中则更新 doc_type）
-                    _apply_inferred_doc_type(db, tenant_id, doc, r.get("fields", {}))
-                    doc.ocr_status = "done"
-                    doc.ocr_text = r.get("text", "")
-                    doc.has_stamp = r.get("has_stamp")
-                    doc.ocr_confidence = r.get("confidence", 0.0)
-                    doc.ocr_layout = r.get("layout", {}) or {}
-                    doc.extracted_fields = normalize_document_fields(
-                        db, doc.doc_type, r.get("fields", {}), tenant_id=tenant_id
+                extra = pdata.get("rendered_instructions")
+                if mode == evidence.MODE_OFF:
+                    r = process_document(
+                        doc, key_fields=field_list, db=db,
+                        extra_instructions=extra, tenant_id=tenant_id,
                     )
-                    doc.extracted_at = datetime.now()
-                    success += 1
+                    if r.get("success"):
+                        _write_legacy_result(db, tenant_id, doc, r)
+                        success += 1
+                    else:
+                        doc.ocr_status = "failed"
+                        failed += 1
+                        failures.append(
+                            {
+                                "doc_id": str(doc_id),
+                                "file_name": doc.file_name,
+                                "error": r.get("error", "未知错误"),
+                            }
+                        )
+                elif mode == evidence.MODE_SHADOW:
+                    shadow = run_shadow_ocr(
+                        db, tenant_id=tenant_id, doc=doc, task=task,
+                        key_fields=field_list, extra_instructions=extra,
+                        idempotency_key=evidence.task_run_key("ocr-task", task_id, doc_id),
+                        runs_as="shadow",
+                    )
+                    if shadow["result"].get("success"):
+                        success += 1
+                    else:
+                        failed += 1
+                        failures.append(
+                            {
+                                "doc_id": str(doc_id),
+                                "file_name": doc.file_name,
+                                "error": shadow["result"].get("error", "未知错误"),
+                            }
+                        )
+                else:
+                    outcome = run_evidence_ocr(
+                        db,
+                        tenant_id=tenant_id,
+                        doc=doc,
+                        task=task,
+                        mode=mode,
+                        key_fields=field_list,
+                        extra_instructions=extra,
+                        idempotency_key=evidence.task_run_key("ocr-task", task_id, doc_id),
+                    )
+                    if outcome["result"].get("success"):
+                        success += 1
+                    else:
+                        failed += 1
+                        failures.append(
+                            {
+                                "doc_id": str(doc_id),
+                                "file_name": doc.file_name,
+                                "error": outcome["result"].get("error", "未知错误"),
+                            }
+                        )
+            except Exception as e:
+                if mode == evidence.MODE_LIVE:
+                    logger.warning("文档 %s 证据采集失败: %s", doc_id, e, exc_info=True)
+                    mark_evidence_failed(db, tenant_id, doc_id, str(e))
                 else:
                     doc.ocr_status = "failed"
-                    failed += 1
-                    failures.append(
-                        {
-                            "doc_id": str(doc_id),
-                            "file_name": doc.file_name,
-                            "error": r.get("error", "未知错误"),
-                        }
-                    )
-            except Exception as e:
-                doc.ocr_status = "failed"
                 failed += 1
                 failures.append(
                     {
