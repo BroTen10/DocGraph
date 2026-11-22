@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -44,6 +45,7 @@ from ..config import settings as app_settings
 from ..models import Contract, Document
 from ..models.evidence import (
     CANDIDATE_ORIGINS,
+    FACT_TYPES,
     PAGE_INGEST_STATUSES,
     REVISION_INGEST_SOURCES,
     RUN_KINDS,
@@ -91,6 +93,9 @@ LOW_CONFIDENCE_FLAG = "low_confidence"
 #: 页级失败原因码。
 PAGE_ERROR_NO_RESULT = "no_result"
 PAGE_ERROR_INTERRUPTED = "interrupted"
+
+#: 显式 ``content_hash``（E4.4 存量回填）的形态：64 位小写十六进制（不伪造内容身份）。
+_CONTENT_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _utcnow() -> datetime:
@@ -375,15 +380,27 @@ def ensure_revision(
     page_count: int = 0,
     original_ref: str | None = None,
     created_by: str | None = None,
+    content_hash: str | None = None,
 ) -> DocumentRevision:
-    """按文件字节内容寻址复用修订；未命中则分配 ``revision_no``（串行化 + 撞键重试一次）。"""
+    """按内容身份复用修订；未命中则分配 ``revision_no``（串行化 + 撞键重试一次）。
+
+    ``content_hash``（**E4.4 加性参数**，默认 ``None`` ⇒ 逐字现状）：显式给出内容身份时
+    **不读文件字节**（存量回填的内容身份是旧载荷文本，文件可能已被替换）；身份不是文件字节
+    ⇒ ``byte_size`` 如实留 ``None``（不把新字节挂到旧文本上）。给值必须是 64 位小写十六进制。
+    """
 
     if ingest_source not in REVISION_INGEST_SOURCES:
         raise ValueError(f"非法 ingest_source: {ingest_source!r}")
-    content_hash = sha256_file(document.file_path)
-    try:
-        byte_size: int | None = os.path.getsize(document.file_path)
-    except OSError:  # pragma: no cover - 文件刚被删
+    if content_hash is None:
+        content_hash = sha256_file(document.file_path)
+        try:
+            byte_size: int | None = os.path.getsize(document.file_path)
+        except OSError:  # pragma: no cover - 文件刚被删
+            byte_size = None
+    else:
+        content_hash = str(content_hash)
+        if not _CONTENT_HASH_PATTERN.fullmatch(content_hash):
+            raise ValueError(f"非法 content_hash: {content_hash!r}（须为 64 位小写十六进制）")
         byte_size = None
 
     def _find() -> DocumentRevision | None:
@@ -730,8 +747,15 @@ def persist_candidates(
     origin: str = "llm_field_extract",
     need_id: uuid.UUID | None = None,
     sheet_name_by_page: Mapping[int | None, str | None] | None = None,
+    normalization_by_key: Mapping[str, Mapping[str, Any]] | None = None,
+    fact_type_by_key: Mapping[str, str] | None = None,
 ) -> list[FactCandidate]:
-    """落候选（多页多值**并存**：指纹含页号，绝不互相覆盖）。"""
+    """落候选（多页多值**并存**：指纹含页号，绝不互相覆盖）。
+
+    ``normalization_by_key`` / ``fact_type_by_key``（**E4.4 加性参数**，默认 ``None`` ⇒
+    逐字现状）：按字段键**覆盖**归一化字典（如 ``legacy_projection`` / ``legacy_filename_override``）
+    与事实类型（如印章 ``boolean``）。存量回填**不猜**类型与置信度——只有已知事实才声明。
+    """
 
     if origin not in CANDIDATE_ORIGINS:
         raise ValueError(f"非法候选来源: {origin!r}")
@@ -765,9 +789,18 @@ def persist_candidates(
                 "converter": "llm_field_extract",
                 "replayable": True,
             }
+            overrides = (normalization_by_key or {}).get(key)
+            if isinstance(overrides, Mapping):
+                normalization.update(dict(overrides))
             if key in low_confidence:
                 # 低置信只标事实、**不编造 confidence**（页级/文档级置信度不下放）
                 normalization["flags"] = [LOW_CONFIDENCE_FLAG]
+            fact_type: str | None = None
+            declared_type = (fact_type_by_key or {}).get(key)
+            if declared_type is not None:
+                if declared_type not in FACT_TYPES:
+                    raise ValueError(f"非法 fact_type: {declared_type!r}")
+                fact_type = str(declared_type)
             fingerprint = candidate_fingerprint(
                 field_key=key,
                 page_no=None if page_no is None else int(page_no),
@@ -785,7 +818,7 @@ def persist_candidates(
                 ocr_run_id=run.id,
                 need_id=need_id,
                 field_key=key,
-                fact_type=None,
+                fact_type=fact_type,
                 raw_text=raw_text,
                 normalized_value=normalized_value,
                 normalization=normalization,
