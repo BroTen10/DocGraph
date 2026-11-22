@@ -415,12 +415,17 @@ MODE_BRANCH_ALLOWED: dict[str, set[str]] = {
         "mark_evidence_failed",
         "start_ocr_for_contract",
     },
-    "review_service.py": {"ocr_stage_for_doc"},
+    # E5.2：检索接线点（`off` 档连 LLM client 都不取 ⇒ 需要一次显式 mode 判断）
+    "review_service.py": {"ocr_stage_for_doc", "_retrieve_evidence_for_task"},
     "contract_service.py": {"update_doc_ocr_fields"},
     # E4.3：质量门跟随 evidence.v2_mode（唯一 mode 分支在落库入口里）
     "evidence_quality_gate.py": {"evaluate_and_record"},
     # E5.1：计划器跟随 review.evidence_plan_v2_mode（分支只在声明入口里：解析 + 编译）
     "evidence_planner.py": {"resolve_planner_mode", "plan_for_review_task"},
+    # E5.2：检索器复用**同一个** mode 键（分支只在两个入口函数里：单 need 检索 + 任务级）
+    "evidence_retriever.py": {"retrieve_for_need", "retrieve_for_task"},
+    # E5.2：区域重读是纯几何 + 单次 VLM 读点，**一个 mode 分支都没有**
+    "targeted_vision_reader.py": set(),
 }
 
 _MODE_LITERAL_RE = re.compile(r"\bMODE_[A-Z_]+\b|['\"](off|shadow|live)['\"]")
@@ -448,8 +453,8 @@ def _mode_branch_functions(path: Path) -> set[str]:
 def test_b3_off_path_has_no_mode_branch_outside_declared_entry() -> None:
     """㊺ ``off`` 第三道证明（AST）：mode 分支只出现在**声明的入口函数**里。
 
-    覆盖 5 个文件（含本次出事的 ``ocr_task_service`` / ``review_service``），
-    且识别属性访问形态（``evidence.MODE_OFF``）——这正是旧守卫的漏洞。
+    覆盖 9 个文件（含本次出事的 ``ocr_task_service`` / ``review_service``，以及 E5.1/E5.2
+    新增的计划器与检索器），且识别属性访问形态（``evidence.MODE_OFF``）——这正是旧守卫的漏洞。
     """
 
     for name, allowed in MODE_BRANCH_ALLOWED.items():
@@ -1443,6 +1448,9 @@ OCR_STATUS_WRITERS: dict[str, set[str]] = {
     "evidence_planner.py": set(),
     # E4.3 质量门**永远不写** ocr_status（只写 run.stats 与 canonical conflicting）
     "evidence_quality_gate.py": set(),
+    # E5.2：检索器与区域重读**都不写** documents.ocr_status（登记为"零写点"⇒ 将来真去写就变红）
+    "evidence_retriever.py": set(),
+    "targeted_vision_reader.py": set(),
 }
 
 
@@ -1482,8 +1490,8 @@ def _ocr_status_writer_functions(path: Path) -> set[str]:
 def test_f6_ingest_status_writers_are_exactly_declared() -> None:
     """⑥⑤ ``ocr_status`` 的写入者**恰好**是声明的那些（live 档唯一写点 + 旧链路写点）。
 
-    扫描面覆盖 ``ocr_task_service`` / ``review_service``（本次出事的两个文件），
-    不是只看新模块——否则"live 档唯一写点"只是新模块内的局部事实。
+    扫描面覆盖 ``ocr_task_service`` / ``review_service``（本次出事的两个文件）以及
+    E5.1/E5.2 的新模块，不是只看一处——否则"live 档唯一写点"只是局部事实。
     """
 
     for name, allowed in OCR_STATUS_WRITERS.items():

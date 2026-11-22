@@ -69,6 +69,7 @@ from . import (
     correction_ledger,
     evidence_ingest_service,
     evidence_planner,
+    evidence_retriever,
     ocr_task_service,
     result_meta,
     review_version_pin,
@@ -605,6 +606,48 @@ def _plan_evidence_for_task(
         return None
 
 
+def _retrieve_evidence_for_task(
+    db: Session,
+    tenant_id: uuid.UUID,
+    task: ReviewTask,
+    docs: list[Document],
+    plan_result: Optional[evidence_planner.PlanResult],
+) -> Optional[evidence_retriever.TaskOutcome]:
+    """Task E5.2 的**唯一接线点**：阶段1 之后、阶段2 之前做一次基础证据检索与定向重读。
+
+    - 模式只读 ``task.feature_flags_snapshot``（与 E5.1 同一个键，``MODE_KEYS`` 恒 10）；
+      ``off`` ⇒ ``retrieve_for_task`` 第一步就返回 ``None``（零读 / 零写 / 零 LLM）；
+    - ``shadow`` ⇒ 只读 dry-run：零 run / 零候选 / 零 LLM / 零 VLM，只把"将读的页/区域/
+      预估成本"并入 ``plan.stats["retrieval"]``；
+    - **注入 LLM/VLM 客户端**（③⑤⑥ 的唯一模型通道）：拿不到 client 时**不传**
+      （``llm=None``）⇒ 检索器如实标注 ``client_unavailable`` 并跳过这三层，
+      **绝不**把"没接线"冒充成供应商故障（``provider_failure``）；
+    - 失败**只降级**（保存点回滚 + warning）：证据检索不得把审查任务打挂（E5.1 同口径）。
+    """
+
+    mode = evidence_retriever.resolve_retriever_mode(task.feature_flags_snapshot)
+    llm = None
+    if mode != evidence_retriever.MODE_OFF:
+        # ``off`` 档连 client 都不取（零副作用）；取不到就是 None（如实降级，不抛）
+        llm = ocr_task_service.get_llm_client_safe()
+    try:
+        with db.begin_nested():
+            return evidence_retriever.retrieve_for_task(
+                db,
+                tenant_id=tenant_id,
+                task=task,
+                documents=list(docs),
+                plan_result=plan_result,
+                mode=mode,
+                llm=llm,
+            )
+    except Exception:  # noqa: BLE001 - 检索是加性能力：失败退回"没有检索"
+        logger.warning(
+            "证据检索失败（任务继续，本条按无检索处理）: task=%s", task.id, exc_info=True
+        )
+        return None
+
+
 def _run_review_pipeline(
     db: Session,
     tenant_id: uuid.UUID,
@@ -627,7 +670,7 @@ def _run_review_pipeline(
     )
     # Task E5.1：pin 解析之后、阶段1 之前编译一次抽取计划（规则决定找什么信息）。
     # off / legacy / 无版本 ⇒ None（零 LLM / 零写 / 零 Finding）；失败只降级，不打断审查。
-    _plan_evidence_for_task(db, tenant_id, task)
+    plan_result = _plan_evidence_for_task(db, tenant_id, task)
 
     total = len(docs)
     results: list[ReviewResult] = []
@@ -647,6 +690,11 @@ def _run_review_pipeline(
         )
         task.progress = 5 + int((i + 1) / max(total, 1) * 50)  # 5%-55%
         db.commit()
+
+    # Task E5.2：阶段1 之后、阶段2 之前做一次基础证据检索与定向多模态重读。
+    # 顺序即语义：先检索已有证据（①②③④），只有缺失/低置信/冲突才重读原图（⑤⑥），
+    # 最后才 escalated（⑦）；失败只降级，不打断审查。
+    _retrieve_evidence_for_task(db, tenant_id, task, docs, plan_result)
 
     # ============ 阶段2：规则比对（图谱优先 + 旧逻辑 fallback） ============
     task.stage = "规则比对中（图谱审查）"
