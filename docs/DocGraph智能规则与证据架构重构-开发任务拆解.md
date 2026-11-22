@@ -2243,6 +2243,57 @@ intent 需要证据
 
 人工动作写 Resolution，服务生成 alias/binding 数据；UI 不提供裸别名表编辑作为主流程。
 
+>
+> **进度记录（2026-11-23，后端部分完成，前端待做 ⇒ 本 Task 尚未完成，故不勾选）**：
+> commit `7225c7f`（C1 服务与八处缺陷）、`132fc05`（C2 字段绑定例外）、`7a3b934`（C3 契约与闸门）。
+> 改 `ontology_resolver.py`、`check_intent_service.py`、`field_binding_service.py`、`exception_inbox_service.py`、
+> `review_judge.py`、`routers/ontology_candidates.py`、`routers/exceptions.py`、`schemas/exception_inbox.py`；
+> 新增 `tests/test_ontology_resolution_feedback.py`（24 用例）。**零 schema 迁移、零新表/列/mode 键/KNOB/提示词键**；
+> **`frontend/**` 零改动**（C4/C5 归下一轮）。
+> 全量 `pytest tests -q` → **2068 passed / 15 skipped**（E6.3 前 2044/15）。
+> 独立 Reviewer 结论：**有条件通过**（2 项阻塞已修）。
+>
+> **现状取证（含一处必须限定的口径）**：别名表 UI **早已不可编辑**（E2.6 拆净：只读 Tag + `handleEdit` 剔除别名字段 +
+> 4 个 DTO `extra="forbid"` + S1/S2/S3 三重 AST 守卫 + `OntologyAliasReadonly.test.tsx`）。
+> **但有一处遗留裸别名编辑**：`UploadPage` 合同号"归一化"弹窗 → `PUT /api/contracts/{id}/aliases`（`alias_list`），
+> 而 S2 按字段名 `{aliases, field_aliases}` 拦截**抓不到 `alias_list`** ⇒ **本轮只登记 E8.2**，
+> 且完成记录的口径**严格限定为"本体注册表别名无裸编辑入口"，绝不声明"全系统无裸别名编辑"**。
+> tombstone 今天**已存在**（`status='rejected_tombstone'`，**状态值不是表**）⇒ 不建表、不建列。
+>
+> **修掉八处既有缺陷 —— 其中两处直接让本任务的目标失效**：
+> - **D2（最重要）**：发布门允许集只有 `("matched_existing","active","provisional_active")`，而 `RESOLVED_STATUSES`
+>   （含 `merged`/`new`）**零消费者** ⇒ 人工 `provide_term` 后该 run **仍被判阻塞发布** ⇒
+>   **"合并为推荐概念"对流水线完全无效（直接违背红线 2）**。已对齐，且**未裁决的 `observed` 仍阻塞**（**不整体放水**）。
+> - **D1**：`merge_intent` 无条件 INSERT 撞唯一约束 ⇒ 合并**已被编译器观测过**的检查项（**正是本页要治的场景**）**500**。已改走幂等收据。
+> - D3 写字段别名**静默丢 `aggregate=SUM`**／D4 可并入非 active 概念／D8 field 的 undo **没删别名却显示已撤销**／
+>   D5 例外列**读侧有语义、零写者**／D6 `promote_bindings` 三处静默路径**不可观测**／
+>   D7 本体 resolution **无 mode 闸门**（shadow 档仍写 live 注册表，**违反 §1.3**）。
+>
+> **计划外另修三处同族既有缺陷**（不修则本任务目标不成立）：`self_canonical`/`self_registry_id` 与 `prior_observations`
+> **从规划循环泄漏到落库循环** ⇒ 把**别的概念名**写到候选、把**别人的计数**写到 `observation_count`
+> ⇒ **概念过早晋升 `active` 并建出 live 注册行**（实测：只被观察 **2 次**的概念因被写入别人的 **9** 而在下一 run 变 active）。
+> **修法不是逐个补变量，而是把逐 ref 状态量钉进一条冻结记录**（`_PlannedRef`）⇒ **消除这一整类缺陷**，
+> 并新增**同口径 AST 扫描 + 植入探针反证**的守卫。第三处：`_load_registry` 跳过 rejected 行 ⇒ INSERT 撞唯一键（500/502）。
+>
+> **审查打回的 2 项阻塞**：① 同类陈旧泄漏 `prior_observations`（**已消除整类**）；
+> ② **C3 给 `revalidate` 挂 `response_model` 静默丢掉了既有字段 `undo_resolution_id`（回归）** ——
+> 审查者用 FastAPI **真实序列化路径** `route.response_field.validate(body)` 证明该键消失，而现有测试未覆盖
+> ⇒ **2061 全绿也照样丢字段**；已补声明（**不用 `extra="allow"` 兜底**）并加断言。
+> 另修 6 项：`undo` 可点到失败 + 撤销后赢家状态不自洽／③ 的 undo 委派异常类型不一致／
+> `_fail` 直通面过宽／`new_provisional` 复用非 active 行／⑤ 收据不复用联动 Finding 不收敛（**"第二次不再需要人"有缝**）。
+>
+> **Lead 裁决（①b 目标可用性）**：发布门除状态外**还要求注册目标存在且 `active`` —— **保留，方向正确**
+> （**解锁到引擎用不了的目标比阻塞更糟**），但它是**未登记的行为变更**（field ref 的归属文档类型缺失/停用时，
+> `provisional_active` 由放行变为阻塞，**可能让原本可发布的 run 变红**）⇒ 已改 docstring 与行为一致、
+> **两侧都补测**（目标可用 ⇒ 放行／不可用 ⇒ 阻塞／恢复 ⇒ 再次放行），并在本记录登记该行为变更与风险。
+>
+> **登记给后续 Task**：**C4/C5（前端，下一轮）**：卡片与两页嵌入、`ExceptionInboxPage` 的 `source_ref_digest` + `rule_field` 选择器、
+> ⑧ 的语义拉伸注记、以及 Q7 第四层"**面枚举断言**"；**E7.1** `scope` 只支持 `doc_type`；
+> **E7.2** `request_sample` **不自动闭环** 与 tombstone 重复命中告警；**E8.2** 合同号 `alias_list` 遗留入口；
+> **E8** `off` 档仍可写本体（与 shadow 的不对称）与 `audit_logs` 无索引。
+> **如实登记的边界**：`existing_mapping_differs` **生产不可达**（与 `conflict_group` 同源同一次 DB 状态，先被后者命中；
+> **该情形现在进 ③ 收件箱，更好**）⇒ docstring 已改为**不再宣称"三处静默路径全部生产可达"**；
+> 键口径三套（写入 `normalize_field_name`／判据**原始 `doc_key`**／索引 `fold_name`）在 doc_key 含大小写/标点时可能漏判。
 ## Task E6.4：拆开规则内容、执行态、缺陷和 waiver
 
 **目标**：删除“确认即全部缺陷 resolved”的风险语义。
