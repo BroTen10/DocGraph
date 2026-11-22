@@ -200,11 +200,15 @@ _METRIC_REASON_BY_STATE: dict[str, str] = {
 }
 
 #: 回滚引用检查的能力探测清单：``(表名, 列名)``。
-#: 只列**有文档依据**的列（E3.3 新增 ``review_tasks.rule_set_version_id`` /
-#: ``review_tasks.graph_projection_id``）。今天两列都不存在 ⇒ ``probes`` 全 False。
+#: E3.3 起 ``review_tasks`` 的版本固定两列真实存在 ⇒ 这两个探测**转真**
+#: （被审查任务引用的版本不允许删除，与复合外键 ``NO ACTION DEFERRED`` 同语义）。
+#: 第三项在 E3.3 修正表名（E3.2 建的台账表是 ``rule_graph_projections``，不是
+#: ``graph_projections``）：改前该探测恒 False ⇒ 已投影的 ``legacy_backfill`` 版本
+#: 会被判"未被引用"，删除时撞 FK 变成 500，而不是干净的 409 ``referenced_by_review_task``。
 REFERENCE_PROBES: tuple[tuple[str, str], ...] = (
     ("review_tasks", "rule_set_version_id"),
     ("review_tasks", "graph_projection_id"),
+    ("rule_graph_projections", "rule_set_version_id"),
 )
 
 #: E1.4 新增的 3 个审计动作（沿用 ``rule_lifecycle.<entity>.<verb>`` 命名，不新增枚举值域）。
@@ -1963,10 +1967,10 @@ def find_version_references(
 ) -> VersionReferenceReport:
     """版本引用检查（能力探测 + 版本自引用 FK）。
 
-    **诚实声明**：今天 ``review_tasks.rule_set_version_id`` / ``review_tasks.graph_projection_id``
-    / ``graph_projections.rule_set_version_id`` 都不存在，``probes`` 里如实记 ``False``、
-    这些维度计 0——这是"未检查到"，**不是"检查通过"**。今天实际可命中：版本自引用 FK
-    （``parent_version_id`` / ``superseded_by_version_id``，NO ACTION DEFERRED）。
+    **诚实声明**：``probes`` 记录**探测到的事实**——E3.3 起 ``review_tasks`` 的两列与
+    ``rule_graph_projections.rule_set_version_id`` 都存在，三个维度都参与引用判定；
+    探测不到的维度仍如实记 ``False`` 并计 0（那是"未检查到"，**不是"检查通过"**）。
+    另有版本自引用 FK（``parent_version_id`` / ``superseded_by_version_id``，NO ACTION DEFERRED）。
     """
 
     stmt = select(RuleSetVersion).where(
@@ -1985,9 +1989,9 @@ def find_version_references(
             db, table="review_tasks", tenant_id=tenant_id, version_id=version_id
         )
     graph_projection_ids: tuple[uuid.UUID, ...] = ()
-    if probes.get("graph_projections.rule_set_version_id"):
+    if probes.get("rule_graph_projections.rule_set_version_id"):
         graph_projection_ids = _rows_referencing_version(
-            db, table="graph_projections", tenant_id=tenant_id, version_id=version_id
+            db, table="rule_graph_projections", tenant_id=tenant_id, version_id=version_id
         )
 
     parent_of = tuple(

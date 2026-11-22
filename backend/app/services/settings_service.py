@@ -403,6 +403,19 @@ KNOBS: dict[str, dict] = {
         "kind": "boolean",
         "default": True,
     },
+    "review.version_pinned_require_version": {
+        "label": "审查任务必须有可固定版本（严格档）",
+        "group": "运行参数",
+        "description": (
+            "配合「审查任务固定 RuleSetVersion」（review.version_pinned_mode）使用。"
+            "开启：规则集没有 active published 版本、或显式指定的版本事实缺失时，"
+            "启动审查直接拒绝（409），绝不静默退回当前规则；"
+            "关闭（默认）：不拒绝启动，但任务显式标 legacy_version_mode=true 并记录原因码，"
+            "避免开关一开就打断全部存量合同。"
+        ),
+        "kind": "boolean",
+        "default": False,
+    },
     "review.binding_promote_threshold": {
         "label": "字段绑定自动升级阈值",
         "group": "运行参数",

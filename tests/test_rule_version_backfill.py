@@ -1305,6 +1305,13 @@ def test_g24_delete_refuses_when_version_is_parent_or_superseded_by(env: SimpleN
 
 
 def test_g25_delete_refuses_when_future_review_task_references_version(env: SimpleNamespace) -> None:
+    """被审查任务引用的版本禁止删除（E3.3 起该列已**真实存在**，不再靠 ALTER 造未来态）。
+
+    E1.4 写这条用例时 ``review_tasks.rule_set_version_id`` 还不存在，只能临时
+    ``ALTER TABLE`` 加一列来模拟"未来列"；E3.3 落地后它已是永久列，于是本用例
+    改成用**真列**取证（更强：走的是生产路径的列与外键）。
+    """
+
     with session_for(env.tenant_id) as db:
         rule_set = new_rule_set(db, env.tenant_id, prefix="future-ref")
         seed_rules(db, rule_set)
@@ -1314,19 +1321,18 @@ def test_g25_delete_refuses_when_future_review_task_references_version(env: Simp
 
     db = session_for(env.tenant_id)
     try:
-        db.execute(text("ALTER TABLE review_tasks ADD COLUMN rule_set_version_id uuid"))
         contract = Contract(
             tenant_id=env.tenant_id, rule_set_id=rule_set_id, contract_no=f"C-{uuid.uuid4().hex[:8]}"
         )
         db.add(contract)
         db.flush()
-        task = ReviewTask(tenant_id=env.tenant_id, contract_id=contract.id)
+        task = ReviewTask(
+            tenant_id=env.tenant_id,
+            contract_id=contract.id,
+            rule_set_version_id=unit.version_id,
+        )
         db.add(task)
         db.flush()
-        db.execute(
-            text("UPDATE review_tasks SET rule_set_version_id = :vid WHERE id = :tid"),
-            {"vid": unit.version_id, "tid": task.id},
-        )
 
         report = backfill.find_version_references(
             db, tenant_id=env.tenant_id, version_id=unit.version_id
@@ -1347,12 +1353,13 @@ def test_g25_delete_refuses_when_future_review_task_references_version(env: Simp
         db.rollback()
         db.close()
 
-    # ROLLBACK 复原：列不存在、版本仍在
+    # ROLLBACK 复原：任务行没了，但列是 E3.3 的永久列（探测仍为真）⇒ 不再有引用
     with session_for(env.tenant_id) as db:
         report = backfill.find_version_references(
             db, tenant_id=env.tenant_id, version_id=unit.version_id
         )
-    assert report.probes["review_tasks.rule_set_version_id"] is False
+    assert report.probes["review_tasks.rule_set_version_id"] is True
+    assert report.review_task_ids == ()
     assert report.referenced is False
     assert rule_set_counts(env.tenant_id, rule_set_id)["versions"] == 1
 

@@ -289,42 +289,63 @@ def _flatten_flag_payload(payload: dict) -> dict | None:
     return flat or None
 
 
-def capture_feature_flags_snapshot(db: Session | None, tenant_id: uuid.UUID | None) -> dict:
+def capture_feature_flags_snapshot(
+    db: Session | None,
+    tenant_id: uuid.UUID | None,
+    *,
+    rule_set_id: uuid.UUID | None = None,
+    snapshot: Any = None,
+) -> dict:
     """捕获任务启动时的开关快照（10 个 key + 来源 + 捕获时刻），永不抛异常。
 
     E0.3 之前 ``settings_service.get_pipeline_flags`` 还不存在：惰性导入失败按
     "defaults"（全 off）记录，E0.3 落地后自动切到 provider 值（"provider"）。
     provider 缺失/异常时回落全 off，保证快照永远可复现、可 JSON 序列化。
+
+    ``rule_set_id``（Task E3.3，R-o3 修复）：开关可以配**规则集白名单**。E0.3 起这里
+    一直没把 rule_set_id 传给 ``get_pipeline_flags`` ⇒ 配了规则集白名单的租户，快照里
+    永远记 ``SCOPE_MISS_RULE_SET``（与运行期真实生效值不符，"可复现当次配置"名不副实）。
+    本轮把 rule_set_id 透传下去。**注册的 provider 调用形状不变**（``provider(db, tenant_id)``）：
+    它是测试注入点，改签名会把既有注入用例打成 TypeError。
+
+    ``snapshot``（Task E3.3 / Q3）：调用方已经读过一次 ``get_pipeline_flags`` 时把它传进来
+    ——"启动时固定版本"与"开关快照"共用**同一次**读取，避免同一次启动读两遍设置
+    （两遍之间设置被改会得到"固定版本用旧值、快照用新值"的假一致）。
     """
+
     flags = dict(DEFAULT_PIPELINE_FLAGS)
     source = "defaults"
     payload: Any = None
 
-    for provider in reversed(list(_feature_flag_providers)):
-        try:
-            payload = provider(db, tenant_id)
-        except Exception:
-            logger.warning("feature flag provider 失败，按全 off 记录", exc_info=True)
-            source = "unavailable"
-            payload = None
-            break
-        source = "provider" if payload is not None else "defaults"
-        break
-
-    if payload is None and not _feature_flag_providers:
-        get_pipeline_flags: Any = None
-        try:  # 惰性导入：E0.3 才提供该函数
-            from .settings_service import get_pipeline_flags  # type: ignore[attr-defined]
-        except Exception:
-            get_pipeline_flags = None
-        if get_pipeline_flags is not None:
+    if snapshot is not None:
+        payload = snapshot
+        source = "provider"
+    else:
+        for provider in reversed(list(_feature_flag_providers)):
             try:
-                payload = get_pipeline_flags(db, tenant_id)
-                source = "provider"
+                payload = provider(db, tenant_id)
             except Exception:
-                logger.warning("读取流水线开关失败，按全 off 记录", exc_info=True)
+                logger.warning("feature flag provider 失败，按全 off 记录", exc_info=True)
                 source = "unavailable"
                 payload = None
+                break
+            source = "provider" if payload is not None else "defaults"
+            break
+
+        if payload is None and not _feature_flag_providers:
+            get_pipeline_flags: Any = None
+            try:  # 惰性导入：E0.3 才提供该函数
+                from .settings_service import get_pipeline_flags  # type: ignore[attr-defined]
+            except Exception:
+                get_pipeline_flags = None
+            if get_pipeline_flags is not None:
+                try:
+                    payload = get_pipeline_flags(db, tenant_id, rule_set_id=rule_set_id)
+                    source = "provider"
+                except Exception:
+                    logger.warning("读取流水线开关失败，按全 off 记录", exc_info=True)
+                    source = "unavailable"
+                    payload = None
 
     # ★ E0.3：PipelineFlagsSnapshot 的快照是**嵌套**结构（flags[key].effective），
     #   而 E0.1 的 provider 契约是扁平 {key: mode}。所以必须先试 effective_map()，
@@ -371,6 +392,9 @@ def capture_task_context(
     db: Session | None,
     tenant_id: uuid.UUID | None,
     stage: str,
+    *,
+    rule_set_id: uuid.UUID | None = None,
+    snapshot: Any = None,
 ) -> tuple[dict, str]:
     """任务创建时的统一启动上下文：``(开关快照, 流水线版本)``。
 
@@ -378,23 +402,27 @@ def capture_task_context(
     "跑一半换配置"的漂移）。本函数只做两件事，且**永不抛**：
 
     - ``capture_feature_flags_snapshot``：E0.3 起由 settings_service 提供，
-      一次读取并返回嵌套快照（见该函数 docstring）；
+      一次读取并返回嵌套快照（见该函数 docstring）；``rule_set_id`` 透传下去
+      （Task E3.3 修掉 E0.3 未传规则集导致的"规则集白名单永不命中"缺陷）；
+      ``snapshot`` 允许调用方复用已读到的 ``PipelineFlagsSnapshot``；
     - ``resolve_pipeline_version(stage)``：当前生效的流水线版本。
 
     捕获失败一律回退 ``({}, "legacy-v1")`` 并只 warning：任务创建绝不能被
     观测设施拖垮（与导入链路 ``rule_import_task._capture_feature_flags_snapshot`` 同一约定）。
     """
     try:
-        snapshot = capture_feature_flags_snapshot(db, tenant_id)
+        snapshot_payload = capture_feature_flags_snapshot(
+            db, tenant_id, rule_set_id=rule_set_id, snapshot=snapshot
+        )
     except Exception:  # pragma: no cover - 快照 provider 已内部兜底
         logger.warning("捕获开关快照失败，回退空快照（不影响任务创建）", exc_info=True)
-        snapshot = {}
+        snapshot_payload = {}
     try:
         version = resolve_pipeline_version(stage)
     except Exception:  # pragma: no cover - 版本 provider 已内部兜底
         logger.warning("解析流水线版本失败，回退默认版本", exc_info=True)
         version = DEFAULT_PIPELINE_VERSION
-    return (snapshot if isinstance(snapshot, dict) else {}), version
+    return (snapshot_payload if isinstance(snapshot_payload, dict) else {}), version
 
 
 # ============ 写入 ============

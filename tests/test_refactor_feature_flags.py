@@ -1366,7 +1366,10 @@ def test_task_creation_survives_snapshot_failure(
     """快照捕获失败：任务仍创建成功，回落 {} + legacy-v1，只 warning。"""
     from app.services import graph_build_progress, ocr_task_service, review_service
 
-    def boom(db, tenant_id):
+    # Task E3.3：``capture_feature_flags_snapshot`` 新增了 keyword-only 参数
+    # （``rule_set_id`` / ``snapshot``），注入桩必须按同一形状接收，否则测的是
+    # TypeError 而不是"快照函数抛错"这条契约。
+    def boom(db, tenant_id, **kwargs):
         raise RuntimeError("settings read exploded")
 
     monkeypatch.setattr(metrics, "capture_feature_flags_snapshot", boom)

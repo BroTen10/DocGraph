@@ -140,6 +140,12 @@ def init_db() -> None:
     )
 
     apply_rule_graph_projection_v1_migration(engine)
+    # 审查任务版本固定列（Task E3.3 / C1）：4 列 + 3 索引 + 2 复合外键 + legacy 回填，全幂等
+    from .migrations.review_version_pin_v1 import (
+        apply_review_version_pin_v1_migration,
+    )
+
+    apply_review_version_pin_v1_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）
