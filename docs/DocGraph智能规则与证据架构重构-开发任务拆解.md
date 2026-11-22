@@ -2335,6 +2335,57 @@ intent 需要证据
 
 **兼容**：旧接口先标 deprecated；开关关闭保持旧行为，V2 页面不再调用旧批量确认。
 
+>
+> **进度记录（2026-11-23，后端完成，前端 C3 待做 ⇒ 本 Task 尚未完成，故不勾选）**：commit `a6ecaae`（后端 C1+C2 合成一个提交）。
+> 改 `rule_service.py`、`rule_defects.py`、`routers/rules.py`、`schemas/rule.py`、`rule_lifecycle_service.py`、
+> `exception_inbox_service.py`、`routers/rule_versions.py`；新增 `tests/test_rule_confirmation_axes.py`（47 用例）。**前端零改动**。
+> 全量 `pytest tests -q` → **2115 passed / 15 skipped**（基线 2068/15，**+47 全部新增**）。
+> **`git diff -- tests/` 为空 ⇒ 零既有断言被改写**（本任务整个兼容性论证都建立在这一点上）。
+> 独立 Reviewer 结论：**有条件通过**（未发现阻塞性代码缺陷；3 处陈述已改准）。
+>
+> **为什么 C1+C2 合成一个提交**：审查者实测**C1 单独提交会有 7 条红**（测试文件整体已存在而 C2 未到）⇒ 拆开只会制造一个红的中途态。
+>
+> **现状取证（决定性）**：今天"确认"**同时完成 4 件事**，**"确认即 resolved"的唯一写入点是 `rule_defects.py:148`**；
+> **`verified_resolved` 零生产生产者** ⇒ 对已升级到人的阻塞 Finding，**今天唯一的关闭方式就是 `human_resolved`/`rejected`**
+> —— 正是要删的风险语义；且 **`resolve_finding` 完全不看 `blocking`**。
+>
+> **关键设计**：四轴拆成四个独立端点/落点；`off` **逐字节旧行为**、`shadow` **写行为与 `off` 完全一致**（只多上报 `would_refuse`）、`live` 生效；
+> 旧接口 **OpenAPI 可机械断言的 `deprecated`** + 四响应头 + live 档 409（**不再假装能一次做完四轴**）；
+> ⑤ 分层（**人类普通确认路径零调用** + blocking + 非豁免动作 ⇒ 409 且**零处置行**）+ 收件箱 blocking 项 `allowed_actions` **收敛为 `("waive",)`**（**避免死按钮**）；
+> waiver 第 5 要素（live 下所有 scope 要 `expires_at`）；**明确否决 `exit_condition` 自由文本**（**写了没人读的假数据**）；
+> `defects` **不迁移**（零迁移，四条理由见提交说明）；**AST 登记表守卫双向**。
+>
+> **审查者证明的三处"陈述与事实不符"（已全部改准，结论未改 ⇒ 但这是本轮最有价值的产出）**：
+> - **① 阻塞谓词并没有收敛**：`rule_import_service` 两处与 `rule_shadow_adapter` 一份各自实现、**不含冲突类判据**
+>   ⇒ **冲突类 + `info` 级缺陷在 live 档会被导入链路写成 `resolved`**（LLM 可产出该形状）。
+>   故"live 档一次都不调用"与"谓词只有一个定义"**两句都不成立**；`test_a2`（名为 `only_one_definition`）**只扫一个文件**。
+>   **Lead 裁决**：Q8-a 的**意图**是"**人类的普通确认**不得关闭阻塞缺陷"，导入链路是**系统**路径（Q7 视其为合法写者）
+>   ⇒ 计划那句**写宽了**，正确口径是"**人类普通确认路径零调用**"；但**分歧本身是真实缺陷** ⇒
+>   已改准 docstring、`test_a2` 改名并扩到**全仓双向登记表**、**补端到端用例如实钉住分歧**（**不掩盖**），并**登记后续收敛**。
+> - **② `execution_disabled_by_published_version` 不是漂移防护所需**：`projection_documents()` 的键**不含 `enabled`**，
+>   漂移判据**看不见它**（已实测）⇒ 闸门作为**策略**保留（执行态事实源必须是版本，且这是唯一机械保护），
+>   但**理由已改写**并**登记 E2.7 补 `enabled` 的版本一致性检查**。
+> - **③ 给 `RuleOut` 加 `would_refuse` 不会让既有用例变红**（实测 243 条全绿）⇒ 放进 `RuleMutationOut` 是**更好的设计**
+>   （`RuleOut` 是资源契约），但属"**选择**"而非"**被迫的兼容处理**"，记录已改写。
+>
+> **登记给后续 Task**：
+> - **N1（后续任务）**：**收敛阻塞谓词**（导入链路 2 处 + 影子适配器 1 份）；后果已由 `test_a7` 端到端钉住。
+> - **C3（前端，下一轮）**：**两个入口的错误码不同** —— 收件箱入口实际是 **422 `action_not_allowed`**，
+>   而 `_dispatch_rule_finding` 的 `verified_only` 分支对 blocking 项**不可达**（`allowed_actions=["waive"]` 先拦）⇒ **纵深防御**；
+>   **409** 只对 `POST /api/rule-findings/{id}/resolve` 字面成立（实测 409 + 0 行）。**C3 必须按此区分两个入口。**
+> - **N7（加性/签名变更，如实登记）**：`confirm_rules_batch` 返回 `int → BatchConfirmOutcome`；
+>   `POST`/`PUT` 响应体**所有档**多 `would_refuse`（off 恒 `[]`）；`/confirm` 响应体加 5 键 ——
+>   **落库逐字节不变已证，但响应体不是逐字节旧**。
+> - **R6**：`verified_resolved` **仍无生产生产者** ⇒ live 档阻塞 Finding 的**人类出口目前只有带有效期的 waiver**；
+>   **明确否决"revalidate 通过即提升 `verified_resolved`"**（`FindingResolution.patch` 不落到 AST ⇒ **会把"验证通过"变成橡皮图章**）。
+> - **R7** waiver 第 5 要素**无 DB CHECK**（极端 raw SQL 可绕过，兜底是发布门复核）；**R8** `undo` 仍缺（不造第二套撤销）；
+>   **R10** `golden_schema` 的 3 值词表与模型 7 值不一致、`update_rule` 的 `enabled is True` 分支口径微妙。
+>
+> **环境披露（如实）**：实现者的独立取证脚本里 `TestClient(app)` 触发 lifespan 的 Neo4j 回填，**连上了开发库**（`bolt://localhost:17687`）。
+> 审查者**独立核实**：事务日志 `neostore.transaction.db.0` 的 **mtime 仍是 `2026-11-22 07:18:54`**（此后**没有任何提交过的事务**）、
+> 开发库相关表**全 0**、且回填的写分支要求 `rule_snapshots.graph_id IS NOT NULL` 而两库该计数均为 **0** ⇒ **确认只读、零写入**。
+> 实现者随后在脚本里**封死 `GraphDatabase.driver`** 重跑。**但这已是该项目第三次触碰开发 Neo4j**——
+> 交接说明需重申：**独立脚本里若用 `TestClient`，必须自己封死 driver（conftest 的守卫不覆盖独立脚本）**。
 ## Task E6.5：产品化 review escalation 与 awaiting_evidence
 
 **目标**：只向人显示真正需要决策的审查项。
