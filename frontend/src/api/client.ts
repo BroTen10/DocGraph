@@ -65,8 +65,13 @@ import type {
   ReviewTaskListItem,
   ReviewTaskSummary,
   Rule,
+  RuleAcceptResponse,
+  RuleBatchConfirmResponse,
+  RuleDefectSummary,
+  RuleExecutionResponse,
   RuleImportResponse,
   RuleImportRun,
+  RuleMutation,
   RuleScenarioOption,
   RuleSet,
   RuleSetCreate,
@@ -388,7 +393,7 @@ export const rulesApi = {
   list: (ruleSetId: string, params?: { doc_type?: string; check_category?: string; enabled_only?: boolean; defect_severity?: string; only_confirmed?: boolean }) =>
     http.get<Rule[]>('/rules', { params: { rule_set_id: ruleSetId, ...params } }).then((r) => r.data),
   create: (ruleSetId: string, data: Partial<Rule>) =>
-    http.post<Rule>('/rules', data, { params: { rule_set_id: ruleSetId } }).then((r) => r.data),
+    http.post<RuleMutation>('/rules', data, { params: { rule_set_id: ruleSetId } }).then((r) => r.data),
   importBatch: (ruleSetId: string, raw_text: string, skill_ids?: string[], scenario?: string) =>
     http
       .post<RuleImportResponse>(
@@ -427,7 +432,34 @@ export const rulesApi = {
         params: { rule_set_id: ruleSetId, limit },
       })
       .then((r) => r.data),
-  update: (id: string, data: Partial<Rule>) => http.put<Rule>(`/rules/${id}`, data).then((r) => r.data),
+  /**
+   * 更新规则（**普通写**）。
+   *
+   * E6.4：`live` 档下请求体出现 `status` / `enabled` / `defects` 之一 ⇒ 后端 **409**
+   * 且整体零写入（`details.blocked[]` 给出逐条阻塞缺陷事实）。这三个轴各有独立通道：
+   * ①`acceptContent`、②`setExecution`、③④只能在收件箱/检测链路里关闭。
+   * `shadow` 档写行为与 `off` 相同，响应**加性**带 `would_refuse[]`（只读上报）。
+   */
+  update: (id: string, data: Partial<Rule>) =>
+    http.put<RuleMutation>(`/rules/${id}`, data).then((r) => r.data),
+  /**
+   * **轴①：接受内容**（`POST /api/rules/{rule_id}/accept`）——只写 `status`/`confirmed_*`。
+   *
+   * 幂等：已 `confirmed` ⇒ 响应 `changed=false`，`confirmed_at`/`confirmed_by` 保持原值。
+   * **不碰** `enabled`（轴②）与 `defects`（轴③/④）。
+   */
+  acceptContent: (ruleId: string) =>
+    http.post<RuleAcceptResponse>(`/rules/${ruleId}/accept`).then((r) => r.data),
+  /**
+   * **轴②：启用/停用执行**（`POST /api/rules/{rule_id}/execution`）。
+   *
+   * `enabled=false` **恒放行**（安全方向）；`enabled=true` 要求该规则属于 published version
+   * （未投影的 legacy 行一律 409）。三个 409 码（后端 `RuleAxisRefused`，逐字）：
+   * `axis_write_blocked_by_open_defect` / `execution_requires_published_version` /
+   * `execution_disabled_by_published_version`。
+   */
+  setExecution: (ruleId: string, enabled: boolean) =>
+    http.post<RuleExecutionResponse>(`/rules/${ruleId}/execution`, { enabled }).then((r) => r.data),
   delete: (id: string) => http.delete(`/rules/${id}`).then((r) => r.data),
   /** 批量删除规则：传 ids 仅删指定；不传则清空该规则集全部规则 */
   batchDelete: (ruleSetId: string, ids?: string[]) =>
@@ -439,10 +471,22 @@ export const rulesApi = {
         },
       })
       .then((r) => r.data),
-  /** 批量确认规则：传 ids 仅确认指定；不传则确认该规则集所有 pending 规则 */
+  /**
+   * 批量确认规则：传 ids 仅确认指定；不传则确认该规则集所有 pending 规则。
+   *
+   * @deprecated **E6.4 / Q5：一次调用同时写四轴的旧语义已退役。**
+   * 替代通道 = {@link rulesApi.acceptContent}（轴① 接受内容）+ {@link rulesApi.setExecution}
+   * （轴② 启用执行）**两次独立操作**（各有独立审计）。
+   *
+   * - `off` / `shadow`：逐字节旧行为（`shadow` 只**加性**上报 `would_refuse[]`）；
+   * - `live`：**409 `batch_confirm_retired_in_live_mode`**，整体零写入。
+   *
+   * V2 面（规则页 live 档 / 收件箱）**不得**再调用它：`rulesConfirmSurface.test.ts` 用
+   * 源扫描守卫机械钉住这一点。
+   */
   confirmBatch: (ruleSetId: string, ids?: string[]) =>
     http
-      .post<{ success: boolean; confirmed: number; message: string }>(
+      .post<RuleBatchConfirmResponse>(
         '/rules/confirm',
         { ids: ids || null },
         { params: { rule_set_id: ruleSetId } },
@@ -454,9 +498,14 @@ export const rulesApi = {
   /** 语义冲突检测 */
   detectConflicts: (ruleSetId: string) =>
     http.post<ConflictDetectionResponse>('/rules/detect-conflicts', null, { params: { rule_set_id: ruleSetId } }).then((r) => r.data),
-  /** 缺陷概览统计 */
+  /**
+   * 缺陷概览统计（E6.4 **加性**四键：`mode`/`shadow`/`published_version_id`/`published_version_no`）。
+   *
+   * `mode` 是渲染分档的唯一来源（`live` ⇒ 四轴面板；`shadow` ⇒ 面板只读 + 旧入口仍可用；
+   * `off` ⇒ 完全旧 UI）。**前端不自算档位**：字段缺失（老后端）一律按 `off` 处理。
+   */
   getDefectSummary: (ruleSetId: string) =>
-    http.get<{ total_rules: number; healthy: number; conflict: number; error: number; warning: number; info: number }>(
+    http.get<RuleDefectSummary>(
       '/rules/defect-summary', { params: { rule_set_id: ruleSetId } },
     ).then((r) => r.data),
 }

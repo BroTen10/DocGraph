@@ -370,6 +370,124 @@ export interface Rule {
   provenance?: Record<string, unknown> | null
 }
 
+// ---------------------------------------------------------------------------
+// E6.4：规则四轴（内容 / 执行 / 缺陷 / waiver）的**手工镜像**
+//
+// 逐字镜像后端 `backend/app/schemas/rule.py` 与 `routers/rules.py`（零代码生成通道，
+// 零新依赖），并由文件末的 `AssertSameKeys` 双向守卫钉住：任一侧多/少一个键 ⇒ `tsc -b` 失败。
+//
+// 三档位语义（后端 `rule_service.MODE_*`，逐字）：
+// - `off`：逐字节旧行为（含"确认即把全部缺陷标记为 resolved"）；
+// - `shadow`：写行为与 `off` 完全一致，只**加性**上报 `would_refuse[]`（只读判定）；
+// - `live`：四轴生效；普通确认（`PUT` / `POST` / 批量 `/confirm`）一律不改轴字段。
+//
+// ⚠️ `would_refuse` **只在变更响应（`RuleMutationOut`）上**，不在 `RuleOut`（GET 列表）上
+// —— 它是"本次写会被拒在哪"的**操作级**事实，不是资源表示的一部分（E6.4 复审裁决）。
+// ---------------------------------------------------------------------------
+
+/** 规则四轴档位（后端 `rules.lifecycle_v2_mode` 的解析结果；fail-closed 到 `off`）。 */
+export type RuleAxesMode = 'off' | 'shadow' | 'live'
+
+/** 409 载荷 `details.blocked[]` 的一条（只用既有字段，不含正文/思维链）。 */
+export interface RuleBlockedDefect {
+  rule_id: string | null
+  rule_code: string | null
+  type: string
+  severity: string
+  description: string
+}
+
+/**
+ * `would_refuse[]` 的一条（**只读**上报）。
+ *
+ * `PUT` / `POST` 的变更响应只有 `code`/`keys`/`blocked` 三键；批量确认的上报多带
+ * `rule_id`/`rule_code` 两个规则身份键（**可选**，不是所有上报都有）。
+ */
+export interface RuleWouldRefuse {
+  code: string
+  keys: string[]
+  blocked: RuleBlockedDefect[]
+  /** 仅批量确认的逐规则上报带这两键。 */
+  rule_id?: string
+  rule_code?: string
+}
+
+/** `POST` / `PUT` 的变更响应（`RuleMutationOut` = `RuleOut` + `would_refuse`）。 */
+export interface RuleMutation extends Rule {
+  would_refuse: RuleWouldRefuse[]
+}
+
+/** 三个轴的执行结果标签（`accept` / `execution` 响应里的 `axes`，逐字）。 */
+export interface RuleAxisTags {
+  content: string
+  execution: string
+  defects: string
+}
+
+/** `POST /api/rules/{rule_id}/accept` 的响应（轴①；幂等）。 */
+export interface RuleAcceptResponse {
+  success: boolean
+  deprecated: boolean
+  rule_id: string
+  rule_code: string
+  status: string
+  confirmed_at: string | null
+  confirmed_by: string | null
+  /** `false` = 幂等命中（本次没有写任何字段）。 */
+  changed: boolean
+  axes: RuleAxisTags
+}
+
+/** `POST /api/rules/{rule_id}/execution` 的响应（轴②）。 */
+export interface RuleExecutionResponse {
+  success: boolean
+  rule_id: string
+  enabled: boolean
+  changed: boolean
+  mode: RuleAxesMode | string
+  reason: string
+  axes: RuleAxisTags
+}
+
+/** 旧批量确认的四个退役响应头（后端 `_deprecation_headers()` 逐字，键名大小写敏感）。 */
+export interface RuleDeprecationHeaders {
+  Deprecation: string
+  Sunset: string
+  Link: string
+  Warning: string
+}
+
+/** `POST /api/rules/confirm`（**deprecated**）的响应；`live` 档该端点直接 409。 */
+export interface RuleBatchConfirmResponse {
+  success: boolean
+  confirmed: number
+  message: string
+  deprecated: boolean
+  deprecation: RuleDeprecationHeaders
+  successors: string[]
+  mode: RuleAxesMode | string
+  would_refuse: RuleWouldRefuse[]
+}
+
+/**
+ * `GET /api/rules/defect-summary`：各页签计数（规则条数，互斥且穷尽）+ E6.4 加性四键。
+ *
+ * `mode` / `shadow` / `published_version_*` 是**只读事实**：客户端据此决定
+ * "缺陷计数是可操作项还是观察事实"（live 档下它是**观察事实**）。
+ */
+export interface RuleDefectSummary {
+  total_rules: number
+  healthy: number
+  conflict: number
+  error: number
+  warning: number
+  info: number
+  mode: RuleAxesMode | string
+  shadow: boolean
+  published_version_id: string | null
+  published_version_no: number | null
+}
+
 export interface RuleSnapshot {
   id: string
   snapshot_time: string
@@ -1572,6 +1690,124 @@ type AssertSameKeys<T, K extends readonly string[]> = [keyof T] extends [K[numbe
     ? true
     : never
   : never
+
+// ---- E6.4 规则四轴面（逐字镜像后端 schemas/rule.py + routers/rules.py） ----
+
+/** `RuleOut` 的字段名（GET 列表 / 创建 / 更新的资源表示）。 */
+export const RULE_KEYS = [
+  'id',
+  'rule_no',
+  'rule_code',
+  'doc_type',
+  'check_category',
+  'scenario',
+  'rule_text',
+  'tolerance',
+  'enabled',
+  'priority',
+  'rule_set_id',
+  'confidence',
+  'status',
+  'defects',
+  'confirmed_at',
+  'confirmed_by',
+  'updated_at',
+  'created_at',
+  'structure',
+  'scope',
+  'intents',
+  'provenance',
+] as const
+
+/** `RuleMutationOut` = `RuleOut` + `would_refuse`（**只在变更响应上**）。 */
+export const RULE_MUTATION_KEYS = [...RULE_KEYS, 'would_refuse'] as const
+
+export const RULE_WOULD_REFUSE_KEYS = [
+  'code',
+  'keys',
+  'blocked',
+  'rule_id',
+  'rule_code',
+] as const
+
+export const RULE_BLOCKED_DEFECT_KEYS = [
+  'rule_id',
+  'rule_code',
+  'type',
+  'severity',
+  'description',
+] as const
+
+export const RULE_AXIS_TAGS_KEYS = ['content', 'execution', 'defects'] as const
+
+export const RULE_ACCEPT_RESPONSE_KEYS = [
+  'success',
+  'deprecated',
+  'rule_id',
+  'rule_code',
+  'status',
+  'confirmed_at',
+  'confirmed_by',
+  'changed',
+  'axes',
+] as const
+
+export const RULE_EXECUTION_REQUEST_KEYS = ['enabled'] as const
+
+export const RULE_EXECUTION_RESPONSE_KEYS = [
+  'success',
+  'rule_id',
+  'enabled',
+  'changed',
+  'mode',
+  'reason',
+  'axes',
+] as const
+
+export const RULE_DEPRECATION_HEADER_KEYS = [
+  'Deprecation',
+  'Sunset',
+  'Link',
+  'Warning',
+] as const
+
+export const RULE_BATCH_CONFIRM_RESPONSE_KEYS = [
+  'success',
+  'confirmed',
+  'message',
+  'deprecated',
+  'deprecation',
+  'successors',
+  'mode',
+  'would_refuse',
+] as const
+
+export const RULE_DEFECT_SUMMARY_KEYS = [
+  'total_rules',
+  'healthy',
+  'conflict',
+  'error',
+  'warning',
+  'info',
+  'mode',
+  'shadow',
+  'published_version_id',
+  'published_version_no',
+] as const
+
+export const RULE_TYPE_KEY_GUARDS: [
+  AssertSameKeys<Rule, typeof RULE_KEYS>,
+  AssertSameKeys<RuleMutation, typeof RULE_MUTATION_KEYS>,
+  AssertSameKeys<RuleWouldRefuse, typeof RULE_WOULD_REFUSE_KEYS>,
+  AssertSameKeys<RuleBlockedDefect, typeof RULE_BLOCKED_DEFECT_KEYS>,
+  AssertSameKeys<RuleAxisTags, typeof RULE_AXIS_TAGS_KEYS>,
+  AssertSameKeys<RuleAcceptResponse, typeof RULE_ACCEPT_RESPONSE_KEYS>,
+  AssertSameKeys<{ enabled: boolean }, typeof RULE_EXECUTION_REQUEST_KEYS>,
+  AssertSameKeys<RuleExecutionResponse, typeof RULE_EXECUTION_RESPONSE_KEYS>,
+  AssertSameKeys<RuleDeprecationHeaders, typeof RULE_DEPRECATION_HEADER_KEYS>,
+  AssertSameKeys<RuleBatchConfirmResponse, typeof RULE_BATCH_CONFIRM_RESPONSE_KEYS>,
+  AssertSameKeys<RuleDefectSummary, typeof RULE_DEFECT_SUMMARY_KEYS>,
+] = [true, true, true, true, true, true, true, true, true, true, true]
 
 export const EXCEPTION_TYPE_KEY_GUARDS: [
   AssertSameKeys<ExceptionWorkItem, typeof EXCEPTION_WORK_ITEM_KEYS>,
