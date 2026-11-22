@@ -1095,23 +1095,31 @@ def test_evidence_layer_imports_no_service_module() -> None:
         assert offenders == [], f"{path.name} 依赖了 service 模块：{offenders}"
 
 
-def test_projection_marker_has_zero_writers_in_e4_1() -> None:
-    """守卫③（写入者归 E4.2）：E4.1 只有标记列与契约，**没有任何写入者**。"""
+def test_projection_marker_has_exactly_one_declared_writer() -> None:
+    """守卫③（E4.1 写"零写入者"，E4.2 收紧为"**唯一**声明的写入者"）。
+
+    E4.1 的原始断言是"标记列没有任何写入者"（写入者归 E4.2）。E4.2 落地后本用例
+    **升级而不是删除**：声明模块必须存在，且全仓源码里只有"模型定义 / 迁移加列 /
+    契约常量 / 投影模块"四处能提到该列；旧列名的函数级收口由
+    ``tests/test_page_evidence_ingest.py::test_f4_legacy_column_names_confined_to_declared_functions``
+    独立强制（投影模块内部也只有声明的 3 个函数能碰旧列）。
+    """
 
     assert ev.EVIDENCE_PROJECTION_COLUMN == "evidence_projection"
     assert ev.EVIDENCE_PROJECTION_WRITER_MODULE == "app.services.evidence_projection"
     assert ev.EVIDENCE_PROJECTION_WRITER_TASK == "E4.2"
-    assert not (_BACKEND_DIR / "app" / "services" / "evidence_projection.py").exists()
+    assert (_BACKEND_DIR / "app" / "services" / "evidence_projection.py").exists()
     # 已登记的第二写者（启动期键归一）与差异码
     assert ev.REGISTERED_PROJECTION_WRITERS == (
         ("app.database._migrate_canonical_types", "doc_normalizer.normalize_extracted_keys"),
     )
     assert ev.PROJECTION_DRIFT_KEY_NORMALIZED == "key_normalized"
-    # 全仓源码扫描：只有模型定义 / 迁移加列 / 契约常量三处可以提到该列
+    # 全仓源码扫描：只有模型定义 / 迁移加列 / 契约常量 / 投影模块可以提到该列
     allowed = {
         "models/evidence.py",
         "models/document.py",
         "migrations/evidence_v2.py",
+        "services/evidence_projection.py",
     }
     hits: set[str] = set()
     for path in (_BACKEND_DIR / "app").rglob("*.py"):
@@ -1121,7 +1129,7 @@ def test_projection_marker_has_zero_writers_in_e4_1() -> None:
             path, exempt=frozenset({"EVIDENCE_PROJECTION_COLUMN"})
         ):
             hits.add(path.relative_to(_BACKEND_DIR / "app").as_posix())
-    assert hits <= allowed, f"E4.1 出现未登记的投影列写入者/引用者：{sorted(hits - allowed)}"
+    assert hits <= allowed, f"出现未登记的投影列写入者/引用者：{sorted(hits - allowed)}"
 
 
 def test_document_brief_has_no_new_dto_field() -> None:

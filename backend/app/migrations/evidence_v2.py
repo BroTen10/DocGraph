@@ -9,8 +9,8 @@
    DEFAULT '{}'::jsonb`` —— 兼容投影标记列（Q5：E4.1 只落标记列与契约，
    **写入者归 E4.2**；该列不进 ``DocumentBrief`` ⇒ 前端零 DTO 变更）；
 2. ``Base.metadata.create_all(tables=[10 张])``（幂等，只建缺失的表；索引/约束随建表落地）；
-3. 安装 **1 个 plpgsql 函数 + 5 个触发器**（``evidence_immutable_guard``），
-   作为 ORM 守卫之外的 DB 层兜底；
+3. 安装 **2 个 plpgsql 函数 + 6 个触发器**（``evidence_immutable_guard`` ×5 +
+   E4.2 的 ``document_page_content_guard`` ×1），作为 ORM 守卫之外的 DB 层兜底；
 4. 装后自检：缺列 / 缺表 / 缺触发器一律 ``raise`` ⇒ **启动失败**（不能只留一行日志）。
 
 触发器语义（计划 §2 Q2）：
@@ -45,6 +45,7 @@ from ..models.evidence import (
     EVIDENCE_APPEND_ONLY_TABLES,
     EVIDENCE_IMMUTABLE_TABLES,
     EVIDENCE_TABLES,
+    PAGE_MUTABLE_COLUMNS_ON_INGEST,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,22 @@ IMMUTABLE_GUARD_FUNCTION = "evidence_immutable_guard"
 TRIGGER_SPECS: tuple[tuple[str, str, str], ...] = tuple(
     (table, f"trg_{table}_immutable", "UPDATE OR DELETE")
     for table in EVIDENCE_IMMUTABLE_TABLES
+)
+
+#: 页**内容列冻结**触发器（Task E4.2 附加裁决）：``document_pages`` 是混合表——
+#: 内容列一次落定即冻结，状态列（E4.2 的 checkpoint）可就地推进。ORM 守卫只在 ORM 路径生效，
+#: Core / raw SQL 能绕过去（E4.1 审查实测）⇒ 这里补 DB 层兜底。
+#: **``TRIGGER_SPECS`` 保持 5 不变**（E4.1 既有断言 ``len == 5`` 不得改），页冻结单独一组。
+PAGE_FREEZE_TRIGGER_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("document_pages", "trg_document_pages_content_freeze", "UPDATE"),
+)
+
+#: 状态列（可变）由 ``PAGE_MUTABLE_COLUMNS_ON_INGEST`` **生成**（单一来源，防两处漂移）。
+PAGE_FREEZE_STATUS_COLUMNS: tuple[str, ...] = tuple(PAGE_MUTABLE_COLUMNS_ON_INGEST)
+
+#: 全部证据层触发器（装后自检覆盖 6 个 = 5 个不可变 + 1 个页冻结）。
+ALL_TRIGGER_SPECS: tuple[tuple[str, str, str], ...] = (
+    TRIGGER_SPECS + PAGE_FREEZE_TRIGGER_SPECS
 )
 
 #: ``documents`` 的兼容投影标记列（Q5）。``NOT NULL DEFAULT '{}'::jsonb`` ⇒
@@ -139,8 +156,30 @@ END
 $evidence_immutable$;
 """
 
+PAGE_FREEZE_GUARD_FUNCTION = "document_page_content_guard"
+
+_PAGE_FREEZE_GUARD_SQL = f"""
+CREATE OR REPLACE FUNCTION {PAGE_FREEZE_GUARD_FUNCTION}() RETURNS trigger
+LANGUAGE plpgsql AS $page_freeze$
+BEGIN
+    -- 状态列之外的任何列变化都拒绝：页的"当时长什么样"是不可变事实，
+    -- 改内容必须新 DocumentRevision（与 ORM 守卫同判据，同一列清单由 Python 生成）。
+    IF (to_jsonb(NEW) - ARRAY[{", ".join(repr(name) for name in PAGE_FREEZE_STATUS_COLUMNS)}]::text[])
+       = (to_jsonb(OLD) - ARRAY[{", ".join(repr(name) for name in PAGE_FREEZE_STATUS_COLUMNS)}]::text[])
+    THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION
+        'evidence_immutable: document_pages 内容列冻结（只允许状态列 % 变化）',
+        ARRAY[{", ".join(repr(name) for name in PAGE_FREEZE_STATUS_COLUMNS)}]::text[]
+        USING ERRCODE = '55000';
+END
+$page_freeze$;
+"""
+
 TRIGGER_FUNCTION_SQL: tuple[tuple[str, str], ...] = (
     (IMMUTABLE_GUARD_FUNCTION, _IMMUTABLE_GUARD_SQL),
+    (PAGE_FREEZE_GUARD_FUNCTION, _PAGE_FREEZE_GUARD_SQL),
 )
 
 
@@ -217,17 +256,22 @@ def evidence_column_installed(conn: Connection, name: str) -> bool:
 
 
 def install_evidence_triggers(conn: Connection) -> None:
-    """幂等安装 1 个函数 + 5 个触发器（``CREATE OR REPLACE`` + ``DROP TRIGGER IF EXISTS``）。"""
+    """幂等安装 2 个函数 + 6 个触发器（5 不可变 + 1 页冻结；``CREATE OR REPLACE`` + ``DROP``）。"""
 
     for _name, sql in TRIGGER_FUNCTION_SQL:
         conn.execute(text(sql))
-    for table, trigger, events in TRIGGER_SPECS:
+    for table, trigger, events in ALL_TRIGGER_SPECS:
+        function = (
+            PAGE_FREEZE_GUARD_FUNCTION
+            if trigger in {name for _t, name, _e in PAGE_FREEZE_TRIGGER_SPECS}
+            else IMMUTABLE_GUARD_FUNCTION
+        )
         conn.execute(text(f"DROP TRIGGER IF EXISTS {trigger} ON {table}"))
         conn.execute(
             text(
                 f"CREATE TRIGGER {trigger} "
                 f"BEFORE {events} ON {table} "
-                f"FOR EACH ROW EXECUTE FUNCTION {IMMUTABLE_GUARD_FUNCTION}()"
+                f"FOR EACH ROW EXECUTE FUNCTION {function}()"
             )
         )
 
@@ -273,7 +317,7 @@ def apply_evidence_v2_migration(engine: Engine) -> None:
         ]
         missing_triggers = [
             trigger
-            for table, trigger, _events in TRIGGER_SPECS
+            for table, trigger, _events in ALL_TRIGGER_SPECS
             if not evidence_trigger_installed(conn, table, trigger)
         ]
         if missing_columns or missing_tables or missing_triggers:
@@ -282,22 +326,26 @@ def apply_evidence_v2_migration(engine: Engine) -> None:
             raise RuntimeError(
                 "证据层迁移 v2 失败："
                 f"缺列 {missing_columns}，缺表 {missing_tables}，"
-                f"缺触发器 {missing_triggers}（应装 {len(TRIGGER_SPECS)} 个）"
+                f"缺触发器 {missing_triggers}（应装 {len(ALL_TRIGGER_SPECS)} 个）"
             )
     logger.info(
         "证据层迁移 v2 完成：%d 列 + %d 张表 + %d 个触发器",
         len(EVIDENCE_DOCUMENT_COLUMNS),
         len(EVIDENCE_TABLES),
-        len(TRIGGER_SPECS),
+        len(ALL_TRIGGER_SPECS),
     )
 
 
 __all__ = [
+    "ALL_TRIGGER_SPECS",
     "EVIDENCE_APPEND_ONLY_TABLES",
     "EVIDENCE_DOCUMENT_COLUMNS",
     "EVIDENCE_IMMUTABLE_TABLES",
     "IMMUTABLE_GUARD_FUNCTION",
     "MAINTENANCE_SETTING",
+    "PAGE_FREEZE_GUARD_FUNCTION",
+    "PAGE_FREEZE_STATUS_COLUMNS",
+    "PAGE_FREEZE_TRIGGER_SPECS",
     "TRIGGER_FUNCTION_SQL",
     "TRIGGER_SPECS",
     "apply_evidence_v2_migration",

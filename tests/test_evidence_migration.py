@@ -246,16 +246,21 @@ def test_migration_schema_snapshot_equals_create_all(world: World) -> None:
             assert len(snapshot_s1["columns"]) > 100
             assert len(snapshot_s1["constraints"]) > 50
             assert snapshot_s1 == snapshot_s2
+            # Task E4.2 追加：页内容列冻结触发器（``TRIGGER_SPECS`` 仍 5，见下）
+            declared = {
+                trigger for _t, trigger, _e in mig.ALL_TRIGGER_SPECS
+            }
             assert triggers_s1 == set()
-            assert triggers_s2 == {
-                trigger for _t, trigger, _e in mig.TRIGGER_SPECS
+            assert triggers_s2 == declared
+            assert declared == {t for _t, t, _e in mig.TRIGGER_SPECS} | {
+                t for _t, t, _e in mig.PAGE_FREEZE_TRIGGER_SPECS
             }
         finally:
             trans.rollback()
 
     with engine.connect() as conn:
         assert _evidence_trigger_names(conn) == {
-            trigger for _t, trigger, _e in mig.TRIGGER_SPECS
+            trigger for _t, trigger, _e in mig.ALL_TRIGGER_SPECS
         }
 
 
