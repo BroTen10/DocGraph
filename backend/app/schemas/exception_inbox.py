@@ -119,8 +119,10 @@ class ResolveRequest(BaseModel):
     patch: dict[str, Any] = Field(default_factory=dict)
     validation: dict[str, Any] = Field(default_factory=dict)
     reason_code: str | None = Field(default=None, max_length=48)
-    #: ② ``provide_term`` 的规范名（**不传别名清单**，数据变更由服务生成）。
+    #: ② ``provide_term`` 的规范名 / ③ 选中的规范字段（**不传别名清单**，数据变更由服务生成）。
     canonical: str | None = Field(default=None, max_length=128)
+    #: ③ ``provide_term`` 的规范字段选择器（显式字段，与 ``canonical`` 二选一；E6.3 C2 契约）。
+    rule_field: str | None = Field(default=None, max_length=128)
     #: ① ``waive`` 的适用范围（默认由服务按源行推导为 ``finding``）。
     scope: str | None = Field(default=None, max_length=32)
     expires_at: str | None = None
@@ -158,6 +160,53 @@ class RevalidateRequest(BaseModel):
     mode: Literal["projection", "deterministic", "rerun"] = REVALIDATE_DEFAULT_MODE
     force: bool = True
     reason: str = Field(default="", max_length=240)
+
+
+class InboxRevalidateResponse(BaseModel):
+    """三档重验的响应（E6.3 C3：显式 ``response_model``，前端不必靠"全可选兜底"猜）。
+
+    同一端点三种形态，**取不到就是缺席**（不拿 ``False``/``0`` 充数）：
+
+    - ``projection``（200）：``status`` ∈ ``{"present","absent"}``、``item``/``cluster``、
+      ``writes=[]``、``llm_calls=0``（**零写零 LLM**）；
+    - ``deterministic``（200）：``status="validated"`` + 归因字段（``failed_stages`` /
+      ``validation_status`` / ``reopened`` / ``candidate_demoted`` / ``reopen_skipped``……）；
+    - ``rerun``（**202**）：``status="accepted"`` + ``review_task_id`` —— 结果不在本请求内。
+    """
+
+    work_item_id: str
+    source: str
+    mode: str
+    status: str
+    item: dict[str, Any] | None = None
+    cluster: dict[str, Any] | None = None
+    writes: list[dict[str, Any]] = []
+    llm_calls: int = 0
+    # deterministic 档的归因（取不到即 ``None`` ⇒ 如实表示"这次没发生"）
+    attempt: int | None = None
+    run_status: str | None = None
+    errors: int | None = None
+    warnings: int | None = None
+    error_codes: list[str] = []
+    candidate_id: str | None = None
+    stage_rows: list[dict[str, Any]] = []
+    failed_stages: list[dict[str, Any]] = []
+    field_validation_status: str | None = None
+    field_validation_carried_from: int | None = None
+    passed: bool | None = None
+    resolution_id: str | None = None
+    validation_status: str | None = None
+    finding_status: str | None = None
+    reopened: bool | None = None
+    reopen_skipped: str | None = None
+    candidate_demoted: bool | None = None
+    #: 验证失败 ⇒ ``undo_resolution`` 写下的**撤销处置行 id**（复审阻塞项：挂
+    #: ``response_model`` 时漏声明它 ⇒ FastAPI 序列化会**静默丢键**，前端永远看不到
+    #: "这次打回是怎么撤的"。契约字段与生产者 ``_validate_pending_resolution`` 一一对应。）
+    undo_resolution_id: str | None = None
+    # rerun 档（202）
+    review_task_id: str | None = None
+    note: str | None = None
 
 
 class AuditEventOut(BaseModel):

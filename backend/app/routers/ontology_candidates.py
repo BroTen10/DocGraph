@@ -38,7 +38,15 @@ MAX_PAGE_SIZE = 200
 
 
 class OntologyCandidateOut(BaseModel):
-    """候选行只读视图（含召回依据与裁决收据）。"""
+    """候选行只读视图（含召回依据与裁决收据）。
+
+    E6.3 C3 追加三个**服务端算出**的字段（前端不自算、不自选 top1）：
+
+    - ``allowed_actions``：该状态下合法且可达的人工动作闭集（
+      :func:`app.services.ontology_resolver.resolution_actions_for`）——前端按钮**逐字**取它；
+    - ``recommended_canonical``：召回清单里的推荐规范名（``None`` = 没有可用候选，不编造）；
+    - ``mode`` / ``shadow``：本租户的编译档（``off``/``shadow``/``live``）；``shadow`` ⇒ 只读。
+    """
 
     id: str
     kind: str
@@ -71,12 +79,20 @@ class OntologyCandidateOut(BaseModel):
     observed_at: str | None = None
     escalated_at: str | None = None
     resolved_at: str | None = None
+    #: E6.3 契约
+    allowed_actions: list[str] = []
+    recommended_canonical: str | None = None
+    mode: str = "off"
+    shadow: bool = False
 
 
 class OntologyCandidateListResponse(BaseModel):
     candidates: list[OntologyCandidateOut]
     total: int = 0
     escalated: int = 0
+    #: 空列表也必须能渲染模式横幅 ⇒ 信封上也带档位（逐字，前端不猜）
+    mode: str = "off"
+    shadow: bool = False
 
 
 class OntologyResolutionRequest(BaseModel):
@@ -84,8 +100,9 @@ class OntologyResolutionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["undo", "provide_term", "reject"]
-    #: ``provide_term`` 且给出规范名 ⇒ 并入该概念；留空 ⇒ 按观察名建新概念
+    action: Literal["undo", "provide_term", "new_provisional", "reject", "request_sample"]
+    #: ``provide_term`` 且给出规范名 ⇒ 并入该概念（**只认 active**）；
+    #: ``new_provisional`` / ``request_sample`` 忽略本字段。
     canonical: str | None = Field(default=None, max_length=128)
     reason: str = Field(default="", max_length=240)
     resolver_id: str | None = Field(default=None, max_length=128)
@@ -98,9 +115,13 @@ class OntologyResolutionResponse(BaseModel):
     canonical: str | None = None
     removed: list[str] = []
     resolution_id: str | None = None
+    #: ``request_sample`` 的累计请求次数（零知识资产写入；``status`` 不变）
+    sample_request_count: int | None = None
+    mode: str = "off"
+    shadow: bool = False
 
 
-def _to_out(row: OntologyCandidate) -> OntologyCandidateOut:
+def _to_out(row: OntologyCandidate, *, mode: str = "off") -> OntologyCandidateOut:
     def _iso(value) -> str | None:
         return value.isoformat() if value else None
 
@@ -136,7 +157,35 @@ def _to_out(row: OntologyCandidate) -> OntologyCandidateOut:
         observed_at=_iso(row.observed_at),
         escalated_at=_iso(row.escalated_at),
         resolved_at=_iso(row.resolved_at),
+        allowed_actions=list(onto.resolution_actions_for(row.status)),
+        recommended_canonical=onto.recommended_canonical_for(row),
+        mode=mode,
+        shadow=mode == "shadow",
     )
+
+
+def _ontology_mode(db: Session, tenant_id: uuid.UUID) -> str:
+    """本租户的编译档（``rules.parser_v2_mode``；**零新 mode 键**）。"""
+
+    return onto.ontology_mode_for_tenant(db, tenant_id)
+
+
+def _shadow_gate(mode: str) -> None:
+    """D7：``shadow`` 档**零知识资产写入**（§1.3）⇒ 本体裁决 409 ``ontology_write_disabled``。
+
+    ``off`` 档**保持 E2.6 既有语义**（显式人工裁决仍可写）——这种不对称如实登记在
+    Q9 / E8，不在本轮改。
+    """
+
+    if mode == "shadow":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "ontology_write_disabled",
+                "message": "shadow 档只读：本体裁决不写 live 注册表（§1.3 零知识资产写入）",
+                "mode": mode,
+            },
+        )
 
 
 def _load_candidate(db: Session, tenant_id: uuid.UUID, candidate_id: uuid.UUID) -> OntologyCandidate:
@@ -166,6 +215,7 @@ def list_ontology_candidates(
 ) -> OntologyCandidateListResponse:
     """列出本体候选（默认按最近观察倒序）。"""
 
+    mode = _ontology_mode(db, ctx.tenant.id)
     stmt = select(OntologyCandidate).where(OntologyCandidate.tenant_id == ctx.tenant.id)
     if kind:
         stmt = stmt.where(OntologyCandidate.kind == kind)
@@ -193,7 +243,11 @@ def list_ontology_candidates(
         )
     )
     return OntologyCandidateListResponse(
-        candidates=[_to_out(row) for row in rows], total=len(rows), escalated=escalated
+        candidates=[_to_out(row, mode=mode) for row in rows],
+        total=len(rows),
+        escalated=escalated,
+        mode=mode,
+        shadow=mode == "shadow",
     )
 
 
@@ -205,7 +259,8 @@ def get_ontology_candidate(
 ) -> OntologyCandidateOut:
     """候选详情（含召回候选清单与五维分量）。"""
 
-    return _to_out(_load_candidate(db, ctx.tenant.id, candidate_id))
+    mode = _ontology_mode(db, ctx.tenant.id)
+    return _to_out(_load_candidate(db, ctx.tenant.id, candidate_id), mode=mode)
 
 
 @router.post("/{candidate_id}/resolution", response_model=OntologyResolutionResponse)
@@ -215,12 +270,16 @@ def resolve_ontology_candidate(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> OntologyResolutionResponse:
-    """人工裁决一个本体候选：``undo`` / ``provide_term`` / ``reject``。
+    """人工裁决一个本体候选：五个动作
+    ``undo`` / ``provide_term`` / ``new_provisional`` / ``reject`` / ``request_sample``。
 
     动作写成 Resolution（有对应 Finding 时走 E1.2 ``resolve_finding``，否则以候选行为收据），
     别名与字段清单由唯一写入器生成；**请求体不接受裸别名清单**。
+    ``shadow`` 档 ⇒ **409 ``ontology_write_disabled`` 且零注册表写入**（D7）。
     """
 
+    mode = _ontology_mode(db, ctx.tenant.id)
+    _shadow_gate(mode)
     row = _load_candidate(db, ctx.tenant.id, candidate_id)
     resolver_id = payload.resolver_id or (
         str(getattr(ctx.user, "email", "") or getattr(ctx.user, "id", "") or "")
@@ -245,6 +304,7 @@ def resolve_ontology_candidate(
             "ontology_resolution_action_unknown",
             "ontology_nothing_to_undo",
             "ontology_target_unknown",
+            "ontology_target_rejected",
             "alias_write_denied",
         }:
             logger.info("本体裁决被拒: %s (%s)", exc, code)
@@ -254,10 +314,17 @@ def resolve_ontology_candidate(
     db.commit()
     db.refresh(row)
     return OntologyResolutionResponse(
-        candidate=_to_out(row),
+        candidate=_to_out(row, mode=mode),
         action=str(result.get("action") or payload.action),
         status=str(result.get("status") or row.status),
         canonical=result.get("canonical") or row.matched_canonical,
         removed=[str(item) for item in (result.get("removed") or [])],
         resolution_id=str(result["resolution_id"]) if result.get("resolution_id") else None,
+        sample_request_count=(
+            int(result["sample_request_count"])
+            if result.get("sample_request_count") is not None
+            else None
+        ),
+        mode=mode,
+        shadow=mode == "shadow",
     )

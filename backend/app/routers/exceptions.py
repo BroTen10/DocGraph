@@ -31,6 +31,7 @@ from ..schemas.exception_inbox import (
     ResolveRequest,
     ResolveResponse,
     RevalidateRequest,
+    InboxRevalidateResponse,
     SourceReportOut,
     WorkItemOut,
 )
@@ -55,7 +56,11 @@ def _reports(snapshot: inbox.InboxSnapshot) -> list[SourceReportOut]:
 
 
 def _gate(db: Session, ctx: AuthContext) -> str:
-    """模式闸门（**先于任何源读**）。"""
+    """模式闸门（**先于任何源读**）。
+
+    503 必须带 ``reason``（E6.3 C3）：``inbox_disabled`` 一个码不足以区分"整档关闭"与
+    "某规则集把该档关了"（``rule_set_id`` 维度）——前端据此给不同处置，**不猜**。
+    """
 
     mode = inbox.inbox_mode(db, ctx.tenant.id)
     if mode == "off":
@@ -63,6 +68,7 @@ def _gate(db: Session, ctx: AuthContext) -> str:
             status_code=503,
             detail={
                 "error": "inbox_disabled",
+                "reason": inbox.inbox_mode_reason(db, ctx.tenant.id),
                 "message": "收件箱开关为 off（exceptions.inbox_v2_mode）：不读任何来源",
             },
         )
@@ -84,8 +90,20 @@ def _fail(db: Session, exc: Exception) -> HTTPException:
     """把委派通道的异常映射为契约化 HTTP 错误（绝不吞掉原因）。"""
 
     if isinstance(exc, inbox.InboxError):
+        # 收件箱自己的类型化错误：status_code 是它的契约面（404 / 409 / 422 / 503）
         return HTTPException(status_code=exc.status_code, detail=exc.as_detail())
     code = str(getattr(exc, "code", "") or type(exc).__name__)
+    # **只认显式声明的服务层契约错误**（复审阻塞项：别让"服务层声明的建议状态"变成
+    # 任意异常都能用的通用后门）：``field_binding_service.BindingResolutionError`` 用
+    # 422 表达"引擎无法兑现的适用范围"、404 表达"归属行不存在"、409 表达"无可撤销"。
+    # 其余异常一律走下面的既有映射，**不放宽**。
+    from ..services import field_binding_service as fbs
+
+    if isinstance(exc, fbs.BindingResolutionError):
+        payload: dict[str, Any] = {"error": code, "message": str(exc)}
+        if exc.details:
+            payload["details"] = dict(exc.details)
+        return HTTPException(status_code=exc.status_code, detail=payload)
     if isinstance(exc, (lcs.LifecycleEntityNotFound, LookupError)):
         return HTTPException(status_code=404, detail={"error": code, "message": str(exc)})
     if isinstance(
@@ -108,7 +126,16 @@ def _payload_of(payload: ResolveRequest) -> dict[str, Any]:
         "validation": dict(payload.validation),
         "update_has_stamp": bool(payload.update_has_stamp),
     }
-    for key in ("source_ref", "fields", "verdict", "reason_code", "canonical", "scope", "expires_at"):
+    for key in (
+        "source_ref",
+        "fields",
+        "verdict",
+        "reason_code",
+        "canonical",
+        "rule_field",
+        "scope",
+        "expires_at",
+    ):
         value = getattr(payload, key)
         if value is not None:
             body[key] = value
@@ -293,7 +320,16 @@ def resolve(
     return ResolveResponse(shadow=False, **outcome.as_payload())
 
 
-@router.post("/inbox/{work_item_id}/revalidate")
+@router.post(
+    "/inbox/{work_item_id}/revalidate",
+    response_model=InboxRevalidateResponse,
+    responses={
+        202: {
+            "model": InboxRevalidateResponse,
+            "description": "rerun 已受理（结果不在本请求内，**不假装完成**）",
+        }
+    },
+)
 def revalidate(
     work_item_id: str,
     payload: RevalidateRequest,
@@ -301,7 +337,10 @@ def revalidate(
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> dict[str, Any]:
     """三档重验：``projection``（默认零写零 LLM）/ ``deterministic``（仅①②）/
-    ``rerun``（⑤⑥⑦ ⇒ **202** + 既有 ``replay_review``，不在请求内假装完成）。"""
+    ``rerun``（⑤⑥⑦ ⇒ **202** + 既有 ``replay_review``，不在请求内假装完成）。
+
+    E6.3 C3：显式 ``response_model=InboxRevalidateResponse``（同一端点三种形态，字段取不到即缺席）。
+    """
 
     mode = _gate(db, ctx)
     _write_gate(mode)
