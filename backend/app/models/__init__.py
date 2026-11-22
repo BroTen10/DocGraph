@@ -19,6 +19,14 @@ from .graph_projection import (
     PROJECTION_STATUSES,
     RuleGraphProjection,
 )
+from .graph_projection_comparison import (
+    COMPARE_SCHEMA_VERSION,
+    COMPARISON_INDEXES,
+    COMPARISON_INDEX_NAMES,
+    COMPARISON_STATUSES,
+    MAX_STORED_DIFFS,
+    GraphProjectionComparison,
+)
 from .ocr_task import OcrTask
 from .ontology_candidate import (
     ONTOLOGY_CANDIDATE_STATUSES,
@@ -67,6 +75,10 @@ __all__ = [
     "AuditLog",
     "AuthSession",
     "AuthToken",
+    "COMPARE_SCHEMA_VERSION",
+    "COMPARISON_INDEXES",
+    "COMPARISON_INDEX_NAMES",
+    "COMPARISON_STATUSES",
     "COMPILER_VERSION",
     "CandidateRuleRevision",
     "CheckIntent",
@@ -77,12 +89,14 @@ __all__ = [
     "EXECUTION_PLAN_INDEX_NAMES",
     "FieldBinding",
     "FindingResolution",
+    "GraphProjectionComparison",
     "LlmCorrection",
-    "OcrTask",
+    "MAX_STORED_DIFFS",
     "ONTOLOGY_CANDIDATE_KINDS",
     "ONTOLOGY_CANDIDATE_STATUSES",
     "ONTOLOGY_CANDIDATE_TABLE",
     "ONTOLOGY_SOURCE_KINDS",
+    "OcrTask",
     "OntologyCandidate",
     "PLAN_SCHEMA_VERSION",
     "PLAN_STATUSES",

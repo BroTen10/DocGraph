@@ -146,6 +146,12 @@ def init_db() -> None:
     )
 
     apply_review_version_pin_v1_migration(engine)
+    # 双图对比报告索引（Task E3.4 / C1）：3 个幂等只增索引，表由上面的 create_all 建
+    from .migrations.graph_projection_comparison_v1 import (
+        apply_graph_projection_comparison_v1_migration,
+    )
+
+    apply_graph_projection_comparison_v1_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）

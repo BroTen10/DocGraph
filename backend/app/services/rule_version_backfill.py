@@ -205,10 +205,14 @@ _METRIC_REASON_BY_STATE: dict[str, str] = {
 #: 第三项在 E3.3 修正表名（E3.2 建的台账表是 ``rule_graph_projections``，不是
 #: ``graph_projections``）：改前该探测恒 False ⇒ 已投影的 ``legacy_backfill`` 版本
 #: 会被判"未被引用"，删除时撞 FK 变成 500，而不是干净的 409 ``referenced_by_review_task``。
+#: E3.4 追加第四项：``graph_projection_comparisons.rule_set_version_id``（复合外键
+#: ``NO ACTION DEFERRED`` 引用 ``rule_set_versions``）——双图对比结论按版本落库后，
+#: 已被对比的版本同样"被引用"，删除时必须报 409 而不是撞 FK 变 500。
 REFERENCE_PROBES: tuple[tuple[str, str], ...] = (
     ("review_tasks", "rule_set_version_id"),
     ("review_tasks", "graph_projection_id"),
     ("rule_graph_projections", "rule_set_version_id"),
+    ("graph_projection_comparisons", "rule_set_version_id"),
 )
 
 #: E1.4 新增的 3 个审计动作（沿用 ``rule_lifecycle.<entity>.<verb>`` 命名，不新增枚举值域）。

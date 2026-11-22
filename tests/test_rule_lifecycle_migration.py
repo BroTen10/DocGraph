@@ -73,6 +73,12 @@ _PLAN_TABLE = "rule_execution_plans"
 #: 生命周期表里（表由 create_all 建、无触发器），但 drop 时必须一起带上，否则
 #: ``DROP TABLE rule_set_versions`` 会被它的外键挡住。
 _PROJECTION_TABLE = "rule_graph_projections"
+#: E3.4：``graph_projection_comparisons`` 以 NO ACTION DEFERRED 复合外键引用
+#: ``rule_set_versions`` 与 ``rule_sets``（对比结论是"版本 × 投影器"的派生事实，
+#: 被引用的版本不允许被删除）——它同样不在 12 张生命周期表里（表由 create_all 建、
+#: 无触发器），但 drop 时必须一起带上，否则 ``DROP TABLE rule_set_versions``
+#: 会被它的外键挡住（与 E3.2 的 ``rule_graph_projections`` 同类）。
+_COMPARISON_TABLE = "graph_projection_comparisons"
 #: E3.3：``review_tasks`` 以 NO ACTION DEFERRED 复合外键引用 ``rule_set_versions``
 #: （任务固定的版本不允许被删除）与 ``rule_graph_projections``（固定的投影台账行）。
 #: ``review_tasks`` 本身不在 12 张生命周期表里、也不参与 S1/S2 结构快照，但它的两个
@@ -88,7 +94,7 @@ _DROP_PIN_FKS_SQL = "ALTER TABLE review_tasks " + ", ".join(
 )
 _TRIGGER_TABLES = (*RULE_LIFECYCLE_TABLES, _PLAN_TABLE)
 _DROP_TABLES_SQL = "DROP TABLE IF EXISTS " + ", ".join(
-    (_PLAN_TABLE, _PROJECTION_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
+    (_PLAN_TABLE, _COMPARISON_TABLE, _PROJECTION_TABLE, *reversed(RULE_LIFECYCLE_TABLES))
 )
 
 

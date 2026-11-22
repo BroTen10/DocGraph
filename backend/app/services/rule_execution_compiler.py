@@ -1216,6 +1216,43 @@ def _legacy_aggregate(
     return None, None
 
 
+#: legacy **不可表达**原因码闭集（E3.4 / Q4：`"有解释"`的机械判据之一）。
+#: 来源 = :func:`_legacy_expressibility` 的全部返回分支；`legacy_expressible=false` 的
+#: 计划**必定**带其中一条（且只带这一条作为首因）。
+LEGACY_SKIP_REASONS: frozenset[str] = frozenset(
+    {
+        "plan_not_executable",
+        "semantic_plan_not_expressible",
+        "multi_witness_all_not_expressible",
+        "at_least_quantifier_not_expressible",
+        "any_of_options_not_expressible",
+        "unknown_quantifier_not_expressible",
+        "operator_not_expressible",
+        "field_pair_not_expressible",
+        "aggregate_not_expressible",
+        "evidence_target_unresolved",
+        "requirement_target_missing",
+        "obligation_not_expressible",
+    }
+)
+
+#: legacy **可表达但降级**（advisory）原因码闭集：边仍然产出，只是语义有损。
+#: 来源 = :func:`_legacy_blocks` / :func:`_legacy_tolerance` / :func:`_legacy_aggregate`
+#: 的 skipped 分支；这些**不阻断**门禁，但进 ``diffs`` 的 advisory 明细。
+LEGACY_ADVISORY_REASONS: frozenset[str] = frozenset(
+    {
+        "check_category_omitted",
+        "condition_unstructured",
+        "exception_unevaluable",
+        "tolerance_time_unit_not_expressible",
+        "no_legacy_edge_for_shape",
+    }
+)
+
+#: 全部 legacy 原因码（不可表达 ∪ 降级）；``"有解释"`` 的白名单就是它。
+LEGACY_REASON_CODES: frozenset[str] = LEGACY_SKIP_REASONS | LEGACY_ADVISORY_REASONS
+
+
 def _legacy_expressibility(
     *,
     status: str,
@@ -2209,16 +2246,19 @@ __all__ = [
     "FINDING_RECOMMENDED_ACTION",
     "FINDING_TYPE_DEFAULT",
     "LEGACY_AGGREGATE_ALIASES",
+    "LEGACY_ADVISORY_REASONS",
     "LEGACY_CHECK_ROOTS",
     "LEGACY_DATE_OPERATOR_ALIASES",
     "LEGACY_DATE_VALUE_TYPES",
     "LEGACY_OPERATOR_ALIASES",
     "LEGACY_QUANTIFIER_AGGREGATES",
+    "LEGACY_REASON_CODES",
     "LEGACY_REL_COMPARE",
     "LEGACY_REL_EXIST",
     "LEGACY_REL_REQUIRED",
     "LEGACY_REL_STAMP",
     "LEGACY_REL_TYPES",
+    "LEGACY_SKIP_REASONS",
     "LEGACY_TOLERANCE_PARAM_KEYS",
     "MAPPING_FINGERPRINT",
     "MAX_PLAN_NODES",
