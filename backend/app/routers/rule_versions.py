@@ -26,6 +26,7 @@ import logging
 import threading
 import uuid
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -61,6 +62,9 @@ from ..schemas.rule_publish import (
     GraphProjectionOut,
     GraphReconcileOut,
     PlanCensusOut,
+    ProjectionCompareOut,
+    ProjectionComparisonConfirmationRequest,
+    ProjectionComparisonConfirmationResponse,
     PublishRequest,
     PublishResponse,
     RevalidateRequest,
@@ -75,6 +79,7 @@ from ..schemas.rule_publish import (
 from ..services import rule_compiler as rc
 from ..services import rule_graph_projector as projector_mod
 from ..services import rule_lifecycle_service as lcs
+from ..services import graph_projection_compare as projection_compare
 from ..services import rule_projection as proj
 from ..services import rule_publish_service as pub
 from ..services import rule_shadow_adapter as shadow_adapter
@@ -1221,3 +1226,139 @@ def get_version_plan_census(
         db, tenant_id=ctx.tenant.id, version_id=version.id
     )
     return PlanCensusOut.model_validate(payload)
+
+
+# ============================================================================
+# ⑪ E3.4：双图 shadow 对比与切换门禁（Q5：新服务 + 3 个端点；**不新增 stage**）
+# ============================================================================
+
+
+def _compare_response(
+    *,
+    version_id: uuid.UUID,
+    row: Any,
+    report: Mapping[str, Any] | None,
+) -> ProjectionCompareOut:
+    payload = dict(report) if isinstance(report, Mapping) else None
+    summary = projection_compare.report_summary(payload) if payload else {}
+    return ProjectionCompareOut(
+        version_id=str(version_id),
+        stored=row is not None,
+        comparison_id=str(row.id) if row is not None else None,
+        gate_status=str(
+            (row.gate_status if row is not None else None)
+            or summary.get("gate_status")
+            or projection_compare.GATE_INSUFFICIENT
+        ),
+        reason_code=(row.reason_code if row is not None else None) or summary.get("reason_code"),
+        reason_codes=list(summary.get("reason_codes") or []),
+        boundary=summary.get("boundary"),
+        manifest_digest=(row.manifest_digest if row is not None else None)
+        or summary.get("manifest_digest"),
+        report_hash=(row.report_hash if row is not None else None) or summary.get("report_hash"),
+        summary=summary,
+        report=payload,
+    )
+
+
+@router.get(
+    "/api/rule-set-versions/{version_id}/projection-compare",
+    response_model=ProjectionCompareOut,
+)
+def get_projection_compare(
+    version_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> ProjectionCompareOut:
+    """读取**已落库**的双图对比结论（门禁机械读取的就是这一行）。
+
+    没有落库结论时 ``stored=false`` + ``gate_status=insufficient_data``——**不放行**。
+    """
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    row = projection_compare.latest_comparison(
+        db, tenant_id=ctx.tenant.id, version_id=version.id
+    )
+    report = dict(row.report) if row is not None and isinstance(row.report, Mapping) else None
+    return _compare_response(version_id=version.id, row=row, report=report)
+
+
+@router.post(
+    "/api/rule-set-versions/{version_id}/projection-compare",
+    response_model=ProjectionCompareOut,
+)
+def run_projection_compare(
+    version_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("graph.manage")),
+) -> ProjectionCompareOut:
+    """跑一次双图对比并落库（**对比服务零写图**；Neo4j 不可达 ⇒ ``insufficient_data``）。"""
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    report = projection_compare.run_comparison(
+        db,
+        tenant_id=ctx.tenant.id,
+        rule_set_id=version.rule_set_id,
+        version_id=version.id,
+    )
+    row = projection_compare.persist_comparison(
+        db,
+        tenant_id=ctx.tenant.id,
+        rule_set_id=version.rule_set_id,
+        version_id=version.id,
+        report=report,
+        actor=str(ctx.user.id),
+    )
+    return _compare_response(version_id=version.id, row=row, report=dict(row.report))
+
+
+@router.post(
+    "/api/rule-set-versions/{version_id}/projection-compare/confirmations",
+    response_model=ProjectionComparisonConfirmationResponse,
+)
+def confirm_projection_compare_diff(
+    version_id: uuid.UUID,
+    payload: ProjectionComparisonConfirmationRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("graph.manage")),
+) -> ProjectionComparisonConfirmationResponse:
+    """确认一条差异（决策落数据；只解除 ``unexplained`` 合取项，硬闸门不可解除）。"""
+
+    version = _load_version(db, ctx.tenant.id, version_id)
+    row = projection_compare.latest_comparison(
+        db, tenant_id=ctx.tenant.id, version_id=version.id
+    )
+    if row is None or not isinstance(row.report, Mapping):
+        raise HTTPException(status_code=404, detail="该版本还没有对比结论")
+    report = projection_compare.apply_confirmations(
+        row.report,
+        [
+            {
+                "diff_id": payload.diff_id,
+                "decision": payload.decision,
+                "reason_code": payload.reason_code,
+                "rationale": payload.rationale,
+                "actor": str(ctx.user.id),
+                "evidence_refs": payload.evidence_refs,
+            }
+        ],
+    )
+    row = projection_compare.persist_comparison(
+        db,
+        tenant_id=ctx.tenant.id,
+        rule_set_id=version.rule_set_id,
+        version_id=version.id,
+        report=report,
+        actor=str(ctx.user.id),
+    )
+    gate = report.get("gate") if isinstance(report.get("gate"), Mapping) else {}
+    return ProjectionComparisonConfirmationResponse(
+        version_id=str(version.id),
+        comparison_id=str(row.id),
+        gate_status=str(gate.get("status") or row.gate_status),
+        reason_codes=list(gate.get("reason_codes") or []),
+        unexplained_diff_total=int(gate.get("unexplained_diff_total") or 0),
+        confirmations_total=len(report.get("confirmations") or []),
+        report_hash=report.get("report_hash"),
+        report=dict(report),
+    )

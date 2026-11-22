@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -64,17 +65,21 @@ def update_settings(
         items,
         actor_user_id=ctx.user.id,
     )
-    return {
-        "settings": result.settings,
-        "rejected": [
-            {
-                "key": item.key,
-                "reason": item.reason,
-                "value_preview": item.value_preview,
-            }
-            for item in result.rejected
-        ],
-    }
+    rejected = [
+        {
+            "key": item.key,
+            "reason": item.reason,
+            "value_preview": item.value_preview,
+            **({"detail": item.detail} if item.detail else {}),
+        }
+        for item in result.rejected
+    ]
+    body = {"settings": result.settings, "rejected": rejected}
+    # E3.4 / Q8：第二道独立闸门（投影开关 canary/on 无 passed 对比结论）⇒ **400 + rejected
+    # 明细**，不是异常、不是 500；本次写入一个字节都没生效（库中按原值保留）。
+    if any(item["reason"] == settings_service.REJECT_SWITCH_GATE_BLOCKED for item in rejected):
+        return JSONResponse(status_code=400, content=body)
+    return body
 
 
 @router.post("/optimize-prompt")

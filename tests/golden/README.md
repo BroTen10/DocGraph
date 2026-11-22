@@ -57,7 +57,18 @@ GOLDEN_LIVE_CAPABILITIES=rule_compiler_v2,clause_map_v2 \
 
 ## 4. manifest 结构
 
-顶层：`schema_version` / `generator_version` / `policy` / `coverage` / `cases`（按 `id` 升序）。
+顶层：`schema_version` / `generator_version` / `policy` / `coverage` / `projection_gate` / `cases`（按 `id` 升序）。
+
+`projection_gate`（Task E3.4 / Q3b，位于 `cases:` **之前**）是**双图对比切换门禁**的数据：
+分母来源（`kind: rule` case 的 `expect.atomic_rules[].atomic_id` 全集，键空间
+`v2.<atomic_id>`）、`legacy_expressible_false[]`（旧引擎不可表达的豁免清单，**今天 15 条**）、
+`semantic_expected[]` / `non_executable_expected[]`（已声明的例外）、Tier A 判定对比配置与
+Tier B 的 E5 登记。**该块由 `scripts/update_projection_gate.py` 按实测产出，不得手写**
+（`--check` 报漂移，退出码 0/1）；`--check` 与 `tests/test_golden_projection_gate.py` 会做
+**双向对账**（census 有而清单无 ⇒ `exemption_missing_in_manifest`；清单有而 census 已可
+表达 ⇒ `exemption_stale`，两者都 blocking）。键名**不得**落在 5 个 hash 键
+（`artifact_sha256` / `content_sha256` / `params_sha256` / `text_sha256` / `artifact_env`）里，
+否则会污染 `generate_samples.py --update-manifest` 的行级重写。
 
 case 公共字段：`id`（`kind.xxx`，`kind` 必须等于 id 首段）、`title`、`scenario`、`tags`、
 `live{required,stages,model_class,requires_capabilities}`、`sources[]`。

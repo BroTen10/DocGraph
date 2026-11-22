@@ -360,6 +360,101 @@ coverage:
       allow_empty: false
       owner_task: E5.3
 
+projection_gate:
+  schema_version: '1'
+  owner_task: E3.4
+  denominator:
+    source: manifest.kind_rule.atomic_rules.atomic_id
+    key_format: v2.{atomic_id}
+    total: 20
+    cases_total: 4
+  verdict_comparison:
+    required: true
+    min_cases: 8
+    tier: tier_a_edge_driven_synthetic
+    scenario_source: tests/minimal_test_set.py:SCENARIOS
+    tier_b:
+      tier: tier_b_golden_review_verdicts
+      status: deferred_to_E5
+      reason_code: golden_review_live_gated
+  legacy_expressible_false:
+  - atomic_id: atomic.dg.class_and_packing_group
+    rule_key: v2.atomic.dg.class_and_packing_group
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.dg.emergency_option
+    rule_key: v2.atomic.dg.emergency_option
+    reason: at_least_quantifier_not_expressible
+  - atomic_id: atomic.dg.net_weight_limit
+    rule_key: v2.atomic.dg.net_weight_limit
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.edge.ambiguous
+    rule_key: v2.atomic.edge.ambiguous
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.edge.and_group
+    rule_key: v2.atomic.edge.and_group
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.edge.at_least_n
+    rule_key: v2.atomic.edge.at_least_n
+    reason: at_least_quantifier_not_expressible
+  - atomic_id: atomic.edge.cross_block
+    rule_key: v2.atomic.edge.cross_block
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.edge.or_group
+    rule_key: v2.atomic.edge.or_group
+    reason: any_of_options_not_expressible
+  - atomic_id: atomic.edge.terms_30_a
+    rule_key: v2.atomic.edge.terms_30_a
+    reason: field_pair_not_expressible
+  - atomic_id: atomic.edge.terms_30_b
+    rule_key: v2.atomic.edge.terms_30_b
+    reason: field_pair_not_expressible
+  - atomic_id: atomic.edge.terms_45
+    rule_key: v2.atomic.edge.terms_45
+    reason: field_pair_not_expressible
+  - atomic_id: atomic.expense.approval_level
+    rule_key: v2.atomic.expense.approval_level
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.expense.submit_deadline
+    rule_key: v2.atomic.expense.submit_deadline
+    reason: field_pair_not_expressible
+  - atomic_id: atomic.trade.docs_completeness
+    rule_key: v2.atomic.trade.docs_completeness
+    reason: at_least_quantifier_not_expressible
+  - atomic_id: atomic.trade.signature_required
+    rule_key: v2.atomic.trade.signature_required
+    reason: multi_witness_all_not_expressible
+  semantic_expected:
+  - atomic_id: atomic.dg.class_and_packing_group
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.dg.emergency_option
+    reason: at_least_quantifier_not_expressible
+  - atomic_id: atomic.dg.net_weight_limit
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.dg.un_number_required
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.edge.ambiguous
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.edge.and_group
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.edge.cross_block
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.edge.or_group
+    reason: any_of_options_not_expressible
+  - atomic_id: atomic.expense.approval_level
+    reason: multi_witness_all_not_expressible
+  - atomic_id: atomic.expense.finance_signature_conditional
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.expense.usd_note_required
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.trade.date_order
+    reason: semantic_plan_not_expressible
+  - atomic_id: atomic.trade.signature_required
+    reason: multi_witness_all_not_expressible
+  non_executable_expected: []
+  tolerances: {}
+  generated_by: scripts/update_projection_gate.py
+  census_source: golden_manifest_pure_compiler
+
 cases:
   - id: evidence.docs.media_matrix
     kind: evidence

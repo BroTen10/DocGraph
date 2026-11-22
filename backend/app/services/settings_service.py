@@ -94,12 +94,15 @@ MODE_OPTIONS: tuple[dict[str, str], ...] = (
 
 EXPERIMENTAL_GROUP = "实验特性"
 
+#: 投影开关的 key（E3.4 / Q8 的第二道门禁只作用于它；仍是同一个 mode 键，**不新增**）。
+PROJECTION_MODE_KEY: str = "graph.projection_v2_mode"
+
 # 十个 V2 入口：E1–E7 的每条新链路都必须挂在这十个开关之一上
 MODE_KEYS: tuple[str, ...] = (
     "rules.lifecycle_v2_mode",
     "rules.parser_v2_mode",
     "rules.publish_v2_mode",
-    "graph.projection_v2_mode",
+    PROJECTION_MODE_KEY,
     "review.version_pinned_mode",
     "evidence.v2_mode",
     "review.evidence_plan_v2_mode",
@@ -669,16 +672,26 @@ def get_all_settings(db: Session, tenant_id: uuid.UUID) -> list[dict]:
 # ============ 写入端：新增 kind 的闸门（Task E0.3） ============
 REJECT_INVALID_VALUE = "invalid_value"
 REJECT_NOT_ALLOWED = "not_allowed"
+#: E3.4 / Q8：第二道**独立**闸门（与 ``pipeline.allow_full_on`` 并列，缺一不可）。
+#: 投影开关打到 canary/on 前，必须有"该范围内每个规则集的 active published 版本都已
+#: 双图对比且 ``gate_status=passed``、``manifest_digest`` 未陈旧"的**已落库结论**。
+REJECT_SWITCH_GATE_BLOCKED = "switch_gate_blocked"
 MAX_PREVIEW_CHARS = 120
 
 
 @dataclass(frozen=True, slots=True)
 class RejectedSetting:
-    """一条被拒收的设置写入：本次值未生效，库中按原值保留。"""
+    """一条被拒收的设置写入：本次值未生效，库中按原值保留。
+
+    ``detail``（E3.4 / Q8）：机读的拒收依据（第二道投影切换门禁会带
+    ``failures[{reason_code, rule_set_id, version_id, ...}]``），让 400 响应能给出**明细**
+    而不是一句"拒绝"。
+    """
 
     key: str
     reason: str
     value_preview: str
+    detail: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -765,6 +778,42 @@ def _positive_number(value: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return math.isfinite(number) and number > 0
+
+
+def _needs_projection_switch_gate(key: str, value: Any) -> bool:
+    """哪些写入需要**第二道**投影切换门禁（E3.4 / Q8）：只有投影开关的 canary/on。"""
+
+    if key != PROJECTION_MODE_KEY or not isinstance(value, str):
+        return False
+    return value.strip().lower() in (MODE_CANARY, MODE_ON)
+
+
+def _projection_switch_scope(
+    db: Session, tenant_id: uuid.UUID, key: str
+) -> tuple[list[uuid.UUID] | None, bool]:
+    """门禁范围：``(规则集名单, 是否 fail-closed)``。
+
+    - 未声明名单 ⇒ ``(None, False)``：范围 = 本租户**全部**规则集（Q8"范围内每个规则集"）；
+    - 声明了名单 ⇒ ``(名单内 UUID, False)``；声明了但一个都解析不出来 ⇒ ``([], True)``
+      **fail-closed**（配置坏了就不放行）。
+    """
+
+    try:
+        raw = get_setting(db, tenant_id, f"{key}{RULE_SET_ALLOWLIST_SUFFIX}")
+    except Exception:  # noqa: BLE001 - 读不到名单 ⇒ fail-closed
+        return [], True
+    if raw in (None, "", [], ()):
+        return None, False
+    tokens = _split_allowlist_tokens(raw)
+    if tokens is None:
+        return [], True
+    scope: list[uuid.UUID] = []
+    for token in tokens:
+        try:
+            scope.append(uuid.UUID(str(token)))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return (scope, False) if scope else ([], True)
 
 
 def _needs_full_on_gate(key: str, value: Any) -> bool:
@@ -866,6 +915,31 @@ def update_settings_with_report(
     allow_full_on = (
         _truthy(get_setting(db, tenant_id, ALLOW_FULL_ON_KEY)) if gate_needed else False
     )
+    # E3.4 / Q8：第二道**独立**闸门（与 allow_full_on 并列）。即使 allow_full_on=true，
+    # 没有"已落库的 passed 对比结论"也一律拒收（reason=switch_gate_blocked，400 + 明细）。
+    switch_gate_needed = any(
+        _needs_projection_switch_gate(str(item.get("key") or "").strip(), item.get("value"))
+        for item in items
+    )
+    switch_gate_detail: dict[str, Any] = {}
+    switch_gate_allowed = True
+    switch_gate_reason: str | None = None
+    if switch_gate_needed:
+        scope, scope_invalid = _projection_switch_scope(
+            db, tenant_id, PROJECTION_MODE_KEY
+        )
+        if scope_invalid:
+            switch_gate_allowed, switch_gate_reason = False, REJECT_SWITCH_GATE_BLOCKED
+            switch_gate_detail = {"error": "rule_set_allowlist_invalid", "fail_closed": True}
+        else:
+            from . import graph_projection_compare
+
+            allowed, reason, detail = graph_projection_compare.assert_projection_switch_allowed(
+                db, tenant_id=tenant_id, rule_set_ids=scope
+            )
+            switch_gate_allowed = bool(allowed)
+            switch_gate_reason = None if allowed else REJECT_SWITCH_GATE_BLOCKED
+            switch_gate_detail = {**detail, "gate_reason": reason}
 
     for item in items:
         key = str(item.get("key") or "").strip()
@@ -889,6 +963,14 @@ def update_settings_with_report(
             cleaned, reason = _clean_mode_value(value)
             if reason is None and cleaned in (MODE_CANARY, MODE_ON) and not allow_full_on:
                 cleaned, reason = None, REJECT_NOT_ALLOWED
+            if (
+                reason is None
+                and key == PROJECTION_MODE_KEY
+                and cleaned in (MODE_CANARY, MODE_ON)
+                and not switch_gate_allowed
+            ):
+                # 第二道闸门：allow_full_on 通过也不放行（两道并列，缺一不可）
+                cleaned, reason = None, switch_gate_reason or REJECT_SWITCH_GATE_BLOCKED
         elif kind == "list":
             cleaned = _normalize_allowlist(value)
             reason = None if cleaned is not None else REJECT_INVALID_VALUE
@@ -913,8 +995,18 @@ def update_settings_with_report(
                 )
             cleaned = value
         if reason is not None:
+            detail = (
+                dict(switch_gate_detail)
+                if reason == REJECT_SWITCH_GATE_BLOCKED
+                else None
+            )
             rejected.append(
-                RejectedSetting(key=key, reason=reason, value_preview=_preview(value))
+                RejectedSetting(
+                    key=key,
+                    reason=reason,
+                    value_preview=_preview(value),
+                    detail=detail,
+                )
             )
             continue
         if row is None:
@@ -936,7 +1028,12 @@ def update_settings_with_report(
         metadata: dict[str, Any] = {"keys": sorted(set(changed_keys))}
         if rejected:
             metadata["rejected"] = [
-                {"key": r.key, "reason": r.reason, "value_preview": r.value_preview}
+                {
+                    "key": r.key,
+                    "reason": r.reason,
+                    "value_preview": r.value_preview,
+                    **({"detail": r.detail} if r.detail else {}),
+                }
                 for r in rejected
             ]
         audit_service.record(

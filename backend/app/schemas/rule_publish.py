@@ -442,5 +442,71 @@ class PlanCensusOut(BaseModel):
     compat_edge_total: int = 0
 
 
+# ============================================================================
+# ⑪ E3.4：双图 shadow 对比与切换门禁
+# ============================================================================
+
+
+class ProjectionCompareOut(BaseModel):
+    """``GET/POST /api/rule-set-versions/{id}/projection-compare``。
+
+    ``stored=false`` 表示**还没有落库结论**（先 POST 一次）；此时 ``gate_status`` 一律
+    ``insufficient_data``——门禁只认 ``passed``，**不放行**。
+    """
+
+    version_id: str
+    stored: bool = False
+    comparison_id: str | None = None
+    gate_status: str = "insufficient_data"
+    reason_code: str | None = None
+    reason_codes: list[str] = []
+    boundary: str | None = None
+    manifest_digest: str | None = None
+    report_hash: str | None = None
+    summary: dict = {}
+    report: dict | None = None
+
+
+class ProjectionComparisonConfirmationRequest(BaseModel):
+    """人工确认（E1.2 Resolution 决策词表；结论**落数据**，不是备注）。"""
+
+    diff_id: str = Field(min_length=1, max_length=64)
+    decision: str = Field(min_length=1, max_length=32)
+    reason_code: str = Field(default="manual_review", min_length=1, max_length=48)
+    rationale: str = Field(default="", max_length=1000)
+    evidence_refs: list[dict] = Field(default_factory=list)
+
+    @field_validator("decision")
+    @classmethod
+    def _decision_in_vocabulary(cls, value: str) -> str:
+        decision = (value or "").strip()
+        if decision not in RESOLUTION_DECISION_ACTIONS:
+            raise ValueError(
+                f"decision 必须落在 E1.2 决策词表 {list(RESOLUTION_DECISION_ACTIONS)} 内"
+            )
+        return decision
+
+    @field_validator("reason_code")
+    @classmethod
+    def _reason_code_shape(cls, value: str) -> str:
+        text = (value or "").strip()
+        if not REASON_CODE_PATTERN_TEXT:
+            return text
+        if not re.match(REASON_CODE_PATTERN_TEXT, text):
+            raise ValueError("reason_code 形态非法")
+        return text
+
+
+class ProjectionComparisonConfirmationResponse(BaseModel):
+    version_id: str
+    comparison_id: str
+    gate_status: str
+    reason_codes: list[str] = []
+    unexplained_diff_total: int = 0
+    confirmations_total: int = 0
+    report_hash: str | None = None
+    report: dict | None = None
+
+
 #: 词表再导出（测试对账用；真源在 models / services）。
 PUBLISH_OBLIGATIONS = OBLIGATIONS
