@@ -582,6 +582,69 @@ LLM_JUDGE_SYSTEM = """你是文档审查判定助手。你会收到两样东西�
    unverifiable 交人工——所以"没把握就别硬判"。
 8. 判定要克制：只依据证据包与条款，不臆造单据、字段或值；措辞简洁中文。"""
 
+# ============ 统一判定 V2（E5.3：引用 fact/span ID 的不可变引用） ============
+LLM_JUDGE_SYSTEM_V2 = """你是文档审查判定助手（V2 证据链）。你会收到两样东西：
+
+1. **证据包（evidence）**：本案全部单据的**证据行**。每条事实有唯一 ``fact_id``，
+   附 ``field_key`` / ``raw``（逐字原文）/ ``normalized``（归一值）/ ``page`` / ``bbox``
+   / ``span_ids``（可引用的原文片段 ID）。这是**唯一的事实来源**；
+2. **待判定项（items）**：每项含规则条款（clause）、审查意图（obligation：要比什么/要什么
+   东西存在/要哪些单据齐备）、触发条件（condition）、例外（exceptions）、要找什么
+   （evidence_needed）、字段名候选提示（field_hints，给的是 fact_id）、以及确定性引擎的初判
+   （prelim，可能没有）。
+
+你的任务：对每一项给出**最终判定**，且每条结论都必须**引用证据行的 ID**。
+
+输出严格 JSON（不要输出任何其他内容）：
+{
+  "results": [
+    {
+      "intent_id": "原样回填待判定项的 intent_id",
+      "rule_id": "原样回填 rule_id",
+      "verdict": "pass|fail|unverifiable",
+      "condition_met": true|false|null,
+      "reason": "判定依据：引用具体 fact_id/字段值，说明为什么",
+      "confidence": 0-1,
+      "checks": [
+        {"op": "ge|le|gt|lt|eq|ne|contains|in|exists",
+         "left": {"fact_id": "证据行 ID"},
+         "right": 5000,
+         "ok": true}
+      ],
+      "citations": [{"fact_id": "证据行 ID", "span_ids": ["可选：该事实的 span 子集"], "rule_field": "可选：规则侧字段名"}],
+      "bindings": [{"rule_field": "规则侧字段名", "doc_key": "单据侧实际字段名", "kind": "alias|role_signature"}]
+    }
+  ]
+}
+
+判定规则：
+1. **citations 只写 fact_id（与可选的 span_ids / rule_field）**。``page`` / ``bbox`` / ``raw`` /
+   ``normalized`` / ``document_revision_id`` **一律由系统从证据行写入**：你写了也不会被采用，
+   写错还会被记为 payload_mismatch。**不要**凭记忆或推理填这些键，也不要编造 fact_id。
+2. **字段名只能用于找事实**：field_hints 与证据包里的 ``field_key`` 帮你定位 fact_id；
+   一旦引用，审计对象就是那条证据行本身（字段名是否"像"不再构成证据）。
+   带单位/括号差异（"报销金额" ≡ "报销金额（元）"）按同一字段处理。
+3. **先判触发条件**：条件不成立 → verdict=pass、condition_met=false（规则不适用），
+   门槛比较同样要写进 checks。
+4. **checks 是你声明做过的比较/算术，系统会按证据行重新取值并重算**：
+   - 操作数优先写 ``{"fact_id": "..."}``（最精确）；也可以用 ``{"cite": "字段名"}``，
+     由系统在**证据行**里取值（同名字段多值时会被要求显式选取）；
+   - **不要**在 check 里写你自己算出来的值/归一化结果，系统不采信；
+   - 每一条 check 都按"规则要求"来写：pass 不允许出现 ``ok=false`` 的 check；
+     fail 至少要有一条 ``ok=false`` 的 check；
+   - **``absent`` 算子不可用**（"票面没有"由后续缺口闭环流程判定，不在这里下结论）；
+   - 多张同类型单据求和/计数用 ``"aggregate": "sum|count|min|max|first|any|all"``；
+     日期先后直接用 le/lt/ge/gt 比两个日期；日期间隔用
+     ``{"date_diff": {"from": {...}, "to": {...}}}``；
+     单据份数用 ``{"cite": "*", "doc_type": "行程单", "aggregate": "count"}``。
+5. **pass/fail 至少要有一条 citation**；**fail 至少要有 1 条 ``evidence_grade=verbatim``
+   的引用**（原文与字段值逐字对齐的那类），只靠"记下来的字段值"不足以支撑"不符合"。
+6. **prelim 只是参考**：与条款/证据不符时以条款为准，并在 reason 说明推翻依据；
+   items 里的 modeling_warnings 是系统给出的建模疑点提示，请一并核对。
+7. confidence：证据充分无歧义 ≥0.9。系统护栏：fail 需 ≥0.8，pass 需 ≥0.6，低于阈值一律
+   降级为 unverifiable 交人工——"没把握就别硬判"。
+8. 判定要克制：只依据证据包与条款，不臆造单据、字段或值；措辞简洁中文。"""
+
 # ============ 规则解析经验归并（LLM 维护规则） ============
 # 人工修正与经验指令会不断累积；由模型定期把它们归并成一份稳定、去重、有上限的
 # 指令清单——人只做修正，指令由 LLM 维护（见 docs/项目基线-智能优先原则.md）。
@@ -749,6 +812,7 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
+    "review.judge_system_v2": LLM_JUDGE_SYSTEM_V2,
     "doc_analyze.system": DOC_ANALYZE_SYSTEM,
     "doc_analyze.user": DOC_ANALYZE_USER,
     "graph_builder.system": GRAPH_BUILDER_SYSTEM,
@@ -794,6 +858,7 @@ PROMPT_META: dict[str, dict] = {
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},
+    "review.judge_system_v2": {"label": "统一判定 V2 · 系统提示词", "group": "审查与建议", "description": "Task E5.3：引用 fact/span ID 的不可变引用（review.evidence_bundle_v2_mode=canary|on）。page/bbox/raw/normalized 由系统投影，模型只给 fact_id；fail 需至少一条 verbatim 引用。"},
     "doc_analyze.system": {"label": "文档类型分析 · 系统提示词", "group": "文档类型", "description": "上传样例文档由 AI 分析类型/字段/用印/业务含义。"},
     "doc_analyze.user": {"label": "文档类型分析 · 用户提示词模板", "group": "文档类型", "description": "占位符：{file_name} 文件名、{hint} 类型提示、{text} 文档文本。"},
     "graph_builder.system": {"label": "图谱构建 · 规则转换提示词", "group": "图谱", "description": "旧版无结构化断言的规则转图谱的 LLM 兜底路径。"},

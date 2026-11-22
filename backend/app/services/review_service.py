@@ -825,6 +825,10 @@ def _run_review_pipeline(
             results,
             graph_data=graph_data,
             progress_callback=_judge_progress,
+            # Task E5.3：档位与案件作用域从**任务启动快照 + 本合同**来
+            # （``review.evidence_bundle_v2_mode`` 已在 MODE_KEYS 内，零新开关）
+            contract=contract,
+            flags_snapshot=task.feature_flags_snapshot,
         )
         judge_metrics = report.as_dict()
         intents_total = int(report.items_total)

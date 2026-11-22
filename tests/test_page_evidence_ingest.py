@@ -426,9 +426,21 @@ MODE_BRANCH_ALLOWED: dict[str, set[str]] = {
     "evidence_retriever.py": {"retrieve_for_need", "retrieve_for_task"},
     # E5.2：区域重读是纯几何 + 单次 VLM 读点，**一个 mode 分支都没有**
     "targeted_vision_reader.py": set(),
+    # E5.3：判定证据包的 V2 档（同一个既有 mode 键；分支只在解析与判定入口里）
+    "review_evidence.py": {
+        "resolve_bundle_mode",
+        "_declared_bundle_mode",
+        "mode_is_v2",
+        "mode_is_shadow",
+    },
+    "review_judge.py": {"run_unified_judgement"},
 }
 
-_MODE_LITERAL_RE = re.compile(r"\bMODE_[A-Z_]+\b|['\"](off|shadow|live)['\"]")
+#: mode 形态（E5.3 扩面：``BUNDLE_MODE_*`` 常量与 ``mode_is_v2()`` 判定助手同样算分支）
+_MODE_LITERAL_RE = re.compile(
+    r"\bMODE_[A-Z_]+\b|\bBUNDLE_MODE_[A-Z_]+\b|['\"](off|shadow|live|canary|on)['\"]"
+    r"|mode_is_(?:v2|shadow)\s*\("
+)
 
 
 def _mode_branch_functions(path: Path) -> set[str]:

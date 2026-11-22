@@ -41,6 +41,7 @@ import hashlib
 import logging
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
@@ -1059,6 +1060,253 @@ def _split_value(raw_text: Any, view: NeedView) -> SplitValue:
     if fact_type == "identifier":
         return SplitValue(value={"value": body}, dropped=tuple(dropped))
     return SplitValue(value={"text": body}, dropped=tuple(dropped))
+
+
+# ============================================================================
+# Task E5.3 验证门②：``normalized`` 的可重放性（只读 + 登记闭集）
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """一次归一化重放的结论（**纯数据**；不写任何证据行）。"""
+
+    ok: bool
+    reason: str
+    converter: str = ""
+    strategy: str = ""
+    #: ``split`` / ``declared_number`` / ``declared_text`` / ``declared_bool`` / ``human``
+    basis: str = ""
+    replayed: Any = None
+    declared: Any = None
+
+    def as_stats(self) -> dict[str, Any]:
+        return {
+            "ok": bool(self.ok),
+            "reason": self.reason,
+            "converter": self.converter,
+            "strategy": self.strategy,
+            "basis": self.basis,
+        }
+
+
+#: 重放策略闭集：
+#: - ``split``：用检索器的 ``_split_value`` 从 ``raw_text`` **重新推导**（同源等价）；
+#: - ``declared``：生产者声明式归一（LLM 抽字段 / 存量投影）——要求声明的值**确实能从原文推出**
+#:   （数字/日期必须出现在 ``extract_key_tokens`` 里，文本必须能从比较侧键找到），
+#:   篡改过的 ``normalized`` 因此仍然过不去；
+#: - ``human``：人工修正（红线 2 的沉淀结论）——**人类权威**，如实记 ``basis="human"``，
+#:   不假装机器能重算人的判断。
+REPLAY_STRATEGY_SPLIT: Final[str] = "split"
+REPLAY_STRATEGY_DECLARED: Final[str] = "declared"
+REPLAY_STRATEGY_HUMAN: Final[str] = "human"
+
+#: **转换器注册表**（每个生产者都要在这里登记；未登记/``replayable:false`` ⇒ 不可重放）。
+#: 值 = ``(strategy, 默认 replayable)``。
+REPLAY_CONVERTERS: Final[Mapping[str, tuple[str, bool]]] = {
+    f"{RETRIEVER_VERSION}/split": (REPLAY_STRATEGY_SPLIT, True),
+    "llm_field_extract": (REPLAY_STRATEGY_DECLARED, True),
+    "legacy_projection": (REPLAY_STRATEGY_DECLARED, True),
+    "human_correction": (REPLAY_STRATEGY_HUMAN, True),
+    # 下面两个只在**不被引用**的写侧出现（冲突裁决 / 文件名覆盖）：登记但不可重放
+    "quality_gate": (REPLAY_STRATEGY_DECLARED, False),
+    "legacy_filename_override": (REPLAY_STRATEGY_DECLARED, False),
+}
+
+#: 重放拒收码闭集（``ok=False`` 时只会是这两个之一）。
+REPLAY_REJECT_CODES: Final[tuple[str, ...]] = ("not_replayable", "normalized_mismatch")
+
+
+def _replay_decimal(value: Any) -> Decimal | None:
+    """比较侧十进制（**复用门的数字形态**，不写第二套正则）。"""
+
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        return Decimal(str(value))
+    text = gate.normalize_for_compare(value).replace(",", "").rstrip("%").strip()
+    if not text or not gate._NUMERIC_TEXT_RE.fullmatch(text):
+        return None
+    try:
+        return Decimal(text)
+    except (InvalidOperation, ValueError):  # pragma: no cover - 形态正则已挡住
+        return None
+
+
+def _replay_close(left: Decimal, right: Decimal) -> bool:
+    return abs(left - right) <= Decimal("1e-6") * max(Decimal(1), abs(left), abs(right))
+
+
+def _replay_declared(
+    raw_text: Any,
+    declared: Any,
+    *,
+    fact_type: str | None,
+    converter: str,
+) -> ReplayResult:
+    """生产者声明式归一的重放：**声明的值必须能从逐字原文推出来**。
+
+    只复用门的 :func:`evidence_quality_gate.extract_key_tokens` /
+    :func:`evidence_quality_gate.normalize_for_compare` /
+    :func:`evidence_quality_gate.comparable_value_key`（**不写第二套正则**）。
+    因此"生产时说得通、事后被篡改"的 ``normalized`` 一定过不去。
+    """
+
+    tokens = gate.extract_key_tokens(raw_text)
+    numbers = [
+        _number_of(token)
+        for token in tokens
+        if token.form in ("number", "percent", "money")
+    ]
+    numbers = [number for number in numbers if number is not None]
+    currencies = {
+        parts[0]
+        for parts in (_money_parts(token) for token in tokens if token.form == "money")
+        if parts[0]
+    }
+    raw_key = gate.comparable_value_key(raw_text)
+
+    def _ok(basis: str) -> ReplayResult:
+        return ReplayResult(
+            ok=True,
+            reason="ok",
+            converter=converter,
+            strategy=REPLAY_STRATEGY_DECLARED,
+            basis=basis,
+            replayed=declared,
+            declared=declared,
+        )
+
+    def _bad(basis: str) -> ReplayResult:
+        return ReplayResult(
+            ok=False,
+            reason="normalized_mismatch",
+            converter=converter,
+            strategy=REPLAY_STRATEGY_DECLARED,
+            basis=basis,
+            replayed=None,
+            declared=declared,
+        )
+
+    if isinstance(declared, bool):
+        if gate.comparable_value_key(declared) == raw_key:
+            return _ok("declared_bool")
+        numeric = _replay_decimal(raw_text)
+        if numeric is not None and numeric == (Decimal(1) if declared else Decimal(0)):
+            return _ok("declared_bool")
+        return _bad("declared_bool")
+    amount = (
+        declared.get("amount", declared.get("value"))
+        if isinstance(declared, Mapping)
+        else declared
+    )
+    declared_currency = declared.get("currency") if isinstance(declared, Mapping) else None
+    declared_decimal = _replay_decimal(amount)
+    if declared_decimal is not None:
+        hit = any(
+            _replay_close(declared_decimal, Decimal(str(number))) for number in numbers
+        )
+        if not hit:
+            # 裸整数不是"关键 token"（``30`` 不关键）：仍要求它**逐字出现在原文里**
+            bare = format(declared_decimal.normalize(), "f")
+            hit = bool(bare) and bare in raw_key
+        if not hit:
+            return _bad("declared_number")
+        if declared_currency and currencies and str(declared_currency) not in currencies:
+            return _bad("declared_currency")
+        return _ok("declared_number")
+    declared_key = gate.comparable_value_key(declared)
+    if not declared_key:
+        return _bad("declared_empty")
+    if declared_key == raw_key or declared_key in raw_key:
+        return _ok("declared_text")
+    if fact_type in ("date", "datetime"):
+        for token in tokens:
+            if token.form != "date":
+                continue
+            value_key = str(token.value_key or "")
+            if declared_key == value_key.split(":", 1)[-1]:
+                return _ok("declared_date")
+    return _bad("declared_text")
+
+
+def replay_normalized(
+    raw_text: Any,
+    normalized_value: Any,
+    *,
+    fact_type: str | None = None,
+    currency: str | None = None,
+    unit: str | None = None,
+    normalization: Mapping[str, Any] | None = None,
+) -> ReplayResult:
+    """验证门②（E5.3）：``normalized`` 能否由 ``raw_text`` + **转换链**重放。
+
+    - 转换器未登记 / ``replayable: false`` ⇒ ``not_replayable``（**拒收**，绝不降级成
+      "unverifiable"——那会把伪造面留在 detail 里）；
+    - ``normalized`` 为 NULL ⇒ ``not_replayable``（"归一化不了就留 NULL"是**证据的**诚实，
+      但 NULL 不能被引用）；
+    - 能重放但与声明不符 ⇒ ``normalized_mismatch``。
+    """
+
+    meta = dict(normalization or {})
+    converter = str(meta.get("converter") or "")
+    spec = REPLAY_CONVERTERS.get(converter)
+    if spec is None:
+        return ReplayResult(ok=False, reason="not_replayable", converter=converter)
+    strategy, default_replayable = spec
+    # fail-closed：注册表说"不可重放"就**永远**不可重放（生产者写错 replayable 也救不回来）
+    replayable = bool(default_replayable) and bool(meta.get("replayable", default_replayable))
+    if not replayable:
+        return ReplayResult(
+            ok=False, reason="not_replayable", converter=converter, strategy=strategy
+        )
+    if normalized_value is None:
+        return ReplayResult(
+            ok=False, reason="not_replayable", converter=converter, strategy=strategy,
+            basis="normalized_null",
+        )
+    if strategy == REPLAY_STRATEGY_HUMAN:
+        return ReplayResult(
+            ok=True,
+            reason="ok",
+            converter=converter,
+            strategy=strategy,
+            basis="human",
+            replayed=normalized_value,
+            declared=normalized_value,
+        )
+    view = NeedView(
+        need_key="<replay>",
+        semantic_query="",
+        fact_type=fact_type,
+        currency=currency,
+        unit=unit,
+    )
+    if strategy == REPLAY_STRATEGY_SPLIT:
+        split = _split_value(raw_text, view)
+        if split.value is None:
+            return ReplayResult(
+                ok=False,
+                reason="not_replayable",
+                converter=converter,
+                strategy=strategy,
+                basis="split_empty",
+            )
+        same = gate.comparable_value_key(split.value) == gate.comparable_value_key(
+            normalized_value
+        )
+        return ReplayResult(
+            ok=same,
+            reason="ok" if same else "normalized_mismatch",
+            converter=converter,
+            strategy=strategy,
+            basis="split",
+            replayed=split.value,
+            declared=normalized_value,
+        )
+    return _replay_declared(
+        raw_text, normalized_value, fact_type=fact_type, converter=converter
+    )
 
 
 # ============================================================================
@@ -3057,9 +3305,15 @@ __all__ = [
     "LineRef",
     "NeedOutcome",
     "NeedView",
+    "REPLAY_CONVERTERS",
+    "REPLAY_REJECT_CODES",
+    "REPLAY_STRATEGY_DECLARED",
+    "REPLAY_STRATEGY_HUMAN",
+    "REPLAY_STRATEGY_SPLIT",
     "RecallOutcome",
     "RegionEvidence",
     "RegionOutcome",
+    "ReplayResult",
     "RetrievalCoverage",
     "SplitValue",
     "TaskOutcome",
@@ -3081,6 +3335,7 @@ __all__ = [
     "quality_result_from_stats",
     "read_regions",
     "recall_lines",
+    "replay_normalized",
     "resolve_retriever_mode",
     "runs_of_revision",
     "retrieve_for_need",

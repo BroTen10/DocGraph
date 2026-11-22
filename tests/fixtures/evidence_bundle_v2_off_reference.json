@@ -1,0 +1,71 @@
+{
+  "_note": "Task E5.3 `off` 档冻结参考（在 HEAD d2014e6 上生成）：四条 sha256 + detail/judge 键集 + summary（当时 15 键）+ 结果行。E5.3 新增的 4 个 summary 键不在本文件里：它们由测试断言为 off 档取值（v2_mode=off / v2_shadow={} / citations_truncated=0 / citation_contract_version=1）。",
+  "bundle_sha256": "e1451e9f165ecd792bd55c23a5c08974e300df9b7c100a3041b27e396334855a",
+  "citation_resolution": [
+    {
+      "cited_key": "报销金额",
+      "doc": "BX-2026-0312_费用报销单.docx",
+      "doc_type": "报销单",
+      "key": "报销金额",
+      "partial": false,
+      "resolved_via": null,
+      "value": 4860.0
+    }
+  ],
+  "citations": [
+    {
+      "doc": "BX-2026-0312_费用报销单.docx",
+      "key": "报销金额",
+      "value": 4860.0
+    }
+  ],
+  "detail_keys": [
+    "adjudicated_from",
+    "judge",
+    "judge_decision",
+    "operator",
+    "original_issue",
+    "reason",
+    "rule_id"
+  ],
+  "judge_keys": [
+    "checks",
+    "citation_resolution",
+    "citations",
+    "condition_met",
+    "confidence",
+    "intent_id",
+    "modeling_warnings",
+    "reason",
+    "verified"
+  ],
+  "payload_sha256": "a1b3b385fee818f0ef30805d2d472f607f68666ca6f1c5d0f23e8dac8bbfe08a",
+  "result": {
+    "deviation": null,
+    "issue_desc": "触发条件不成立，规则不适用（判定依据：报销金额 4860.0 元 < 5000 元，触发条件不成立，规则不适用。）",
+    "result": "pass",
+    "severity": null,
+    "source": "judge",
+    "status": "closed"
+  },
+  "summary": {
+    "bindings_dropped": 0,
+    "bindings_promoted": 0,
+    "bindings_recorded": 0,
+    "citation_errors": 0,
+    "created": 0,
+    "enabled": true,
+    "escalated": 0,
+    "items_sent": 1,
+    "items_skipped": 0,
+    "items_total": 1,
+    "llm_error": 0,
+    "overrides": 1,
+    "recompute_errors": 0,
+    "retried": 0,
+    "role_bindings": 0,
+    "verified": 1
+  },
+  "system_prompt_sha256": "f304b3bc04b594f0b72d0243fe0c7585a7ce3e34a682ed7369b7ebe18261b50b",
+  "user_prompt_sha256": "f52ea89381d60466e08a1259a76c82f014c06cf2e6fbc1772de0f6a558f3ff0e"
+}

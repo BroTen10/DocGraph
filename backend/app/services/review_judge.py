@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
 
@@ -36,16 +37,35 @@ from .field_binding_service import (
     record_bindings,
 )
 from .review_evidence import (
+    BUNDLE_MODE_OFF,
+    BUNDLE_MODE_SHADOW,
+    CHECK_RECOMPUTE_MISMATCH,
+    GRADE_VERBATIM,
+    MAX_CITATIONS_PER_VERDICT,
     build_evidence_bundle,
     bundle_payload,
+    bundle_payload_v2,
     candidate_keys,
     evaluate_check,
+    evaluate_check_v2,
+    load_case_evidence,
+    mode_is_shadow,
+    mode_is_v2,
+    project_citation,
+    recall_facts_v2,
+    resolve_bundle_mode,
     resolve_citation,
+    resolve_citation_v2,
 )
 from .review_intent import compile_intents, intent_payload
 from .settings_service import get_prompt, get_setting
 
 logger = logging.getLogger(__name__)
+
+#: V2 判定提示词键（**新键**：``off`` 档连提示词字节都不变）。
+JUDGE_SYSTEM_V2_KEY = "review.judge_system_v2"
+#: V1 判定提示词键（原样，不新增/不改写）。
+JUDGE_SYSTEM_V1_KEY = "review.judge_system"
 
 # 置信度护栏：与我们没有证据时的"猜"相比，"判不了"更诚实
 FAIL_CONFIDENCE_THRESHOLD = 0.8
@@ -79,6 +99,12 @@ class JudgeReport:
         self.bindings_promoted = 0
         self.bindings_dropped = 0
         self.role_bindings = 0
+        # Task E5.3：V2 档位与影子差异指标（**只进 summary**：影子档绝不改任何 ReviewResult 行）
+        self.v2_mode = BUNDLE_MODE_OFF
+        self.v2_shadow: dict = {}
+        self.citations_truncated = 0
+        self.citations_truncated_invalid = 0
+        self.citation_contract_version = 1
 
     def as_dict(self) -> dict:
         return {
@@ -98,6 +124,12 @@ class JudgeReport:
             "bindings_promoted": self.bindings_promoted,
             "bindings_dropped": self.bindings_dropped,
             "role_bindings": self.role_bindings,
+            # E5.3 新增（旧键值一字不改：off 档逐字节证明靠这一点）
+            "v2_mode": self.v2_mode,
+            "v2_shadow": dict(self.v2_shadow),
+            "citations_truncated": self.citations_truncated,
+            "citations_truncated_invalid": self.citations_truncated_invalid,
+            "citation_contract_version": self.citation_contract_version,
         }
 
 
@@ -190,22 +222,40 @@ def _apply_verdict(
     verdict: dict,
     *,
     citation_meta: list[dict],
+    citations: Optional[list[dict]] = None,
+    checks: Optional[list[dict]] = None,
+    contract_version: int = 1,
+    truncated: int = 0,
+    truncated_invalid: int = 0,
 ) -> None:
-    """把通过验证门的判定落到结果上。"""
+    """把通过验证门的判定落到结果上。
+
+    E5.3 只加**两个可选入参**：V2 档把**投影后的** citations / 带来源留痕的 checks 传进来
+    （``contract_version=2`` 进 ``detail["judge"]``，**不新增顶层 detail 键**）。
+    缺省入参下（off 档）行为与引入前逐字节相同。
+    """
     old = r.result
     new_result = verdict["verdict"]
     detail = dict(r.detail or {})
-    detail["judge"] = {
+    judge_detail = {
         "intent_id": intent.get("intent_id"),
         "verified": True,
         "confidence": verdict.get("confidence"),
         "reason": verdict.get("reason"),
-        "checks": verdict.get("checks") or [],
-        "citations": verdict.get("citations") or [],
+        "checks": verdict.get("checks") or [] if checks is None else checks,
+        "citations": verdict.get("citations") or [] if citations is None else citations,
         "citation_resolution": citation_meta,
         "condition_met": verdict.get("condition_met"),
         "modeling_warnings": intent.get("warnings") or [],
     }
+    if contract_version == 2:
+        # 消费方据此区分引用元素形状（**不新增顶层 detail 键**）
+        judge_detail["citation_contract_version"] = 2
+        if truncated:
+            judge_detail["citations_truncated"] = int(truncated)
+        if truncated_invalid:
+            judge_detail["citations_truncated_invalid"] = int(truncated_invalid)
+    detail["judge"] = judge_detail
     if old != new_result:
         change = {
             "from": old,
@@ -352,6 +402,248 @@ def verify_verdict(
     return (not errors), errors, citation_meta, dropped_bindings
 
 
+# ============ 验证门 V2（E5.3：引用 fact/span ID + 证据行重算） ============
+
+
+@dataclass
+class V2Verification:
+    """一条 V2 判定的验证结果（纯数据）。"""
+
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+    #: **投影后的**不可变引用（键闭集 7 必填 + 审计键）
+    citations: list[dict] = field(default_factory=list)
+    #: 逐条引用的校验留痕（键闭集，**没有 resolved_via**）
+    resolution: list[dict] = field(default_factory=list)
+    #: 带来源留痕的 checks（``source`` / ``canonical_fact_id``）
+    checks: list[dict] = field(default_factory=list)
+    dropped_bindings: list[dict] = field(default_factory=list)
+    #: 超出 ``MAX_CITATIONS_PER_VERDICT`` 被丢弃的条数（**不静默**）
+    truncated: int = 0
+    #: 被丢弃的条里**没能通过校验**的条数（错误已收集，这里只做量化）
+    truncated_invalid: int = 0
+
+
+def verify_verdict_v2(
+    evidence: Any,
+    intent: dict,
+    verdict: Any,
+) -> V2Verification:
+    """验证门①②③：引用必须是本案证据行、必须可重放、checks 必须按证据行重算。
+
+    与 V1 的三点结构性差别（这是 E5.3 的全部要害）：
+
+    1. **引用只有 ID**：模型提供的 ``fact_id`` / ``span_ids`` 由投影器补齐
+       ``page``/``bbox``/``raw``/``normalized``/``document_revision_id``；
+       模型自报的这些键一律忽略并记 ``payload_mismatch``；
+    2. **没有字段名消解**：V2 路径**永不**调用 ``resolve_citation``（含包含匹配）
+       ——字段名只用于召回（``recall_facts_v2``）；
+    3. **``fail`` 至少一条 ``verbatim`` 引用**：页/原文对齐的证据才允许支撑"不符合"。
+    """
+
+    errors: list[str] = []
+    entries: list[dict] = []
+    dropped_bindings: list[dict] = []
+    annotated_checks: list[dict] = []
+    truncated = 0
+    truncated_invalid = 0
+    if not isinstance(verdict, dict):
+        return V2Verification(False, ["verdict_not_object"])
+    result = str(verdict.get("verdict") or "").strip()
+    if result not in _VERDICTS:
+        return V2Verification(False, [f"verdict_invalid:{result or '-'}"])
+
+    confidence = verdict.get("confidence")
+    try:
+        confidence = float(confidence) if confidence is not None else None
+    except (TypeError, ValueError):
+        confidence = None
+    if result == "fail" and (confidence is None or confidence < FAIL_CONFIDENCE_THRESHOLD):
+        errors.append(f"fail_confidence_too_low:{confidence}")
+    if result == "pass" and (confidence is None or confidence < PASS_CONFIDENCE_THRESHOLD):
+        errors.append(f"pass_confidence_too_low:{confidence}")
+
+    condition_met = verdict.get("condition_met")
+    if condition_met is False and result != "pass":
+        errors.append("condition_not_met_but_verdict_not_pass")
+    if condition_met not in (True, False, None):
+        errors.append("condition_met_invalid")
+
+    # 1) citations：投影（模型说什么不算）→ 校验（属于本案 + 可重放）
+    raw_citations = verdict.get("citations") or []
+    if not isinstance(raw_citations, list):
+        errors.append("citations_not_list")
+        raw_citations = []
+    if result in ("pass", "fail") and not raw_citations:
+        errors.append("citations_required")
+    for item in raw_citations:
+        citation, code = project_citation(evidence, item)
+        if code:
+            fact_id = item.get("fact_id") if isinstance(item, dict) else None
+            entries.append(
+                {
+                    "ok": False,
+                    "citation": None,
+                    "resolution": {
+                        "fact_id": None if fact_id is None else str(fact_id),
+                        "reason": code,
+                    },
+                    "error": f"citation_invalid:{code}",
+                }
+            )
+            continue
+        outcome = resolve_citation_v2(evidence, citation)
+        if not outcome.get("ok"):
+            entries.append(
+                {
+                    "ok": False,
+                    "citation": citation,
+                    "resolution": {**citation, "reason": outcome.get("reason")},
+                    "error": f"citation_invalid:{outcome.get('reason')}",
+                }
+            )
+            continue
+        entries.append(
+            {
+                "ok": True,
+                "citation": citation,
+                "resolution": {**citation, "reason": "ok"},
+                "error": None,
+            }
+        )
+    # **先收集错误再截断**：超限被丢弃的引用不能把它的拒收原因一起"洗掉"
+    # （否则模型只要多塞引用就能把伪造引用藏进截断里）。
+    errors.extend(entry["error"] for entry in entries if entry["error"])
+    # 截断**必须记账**：丢 grade 最低者（verbatim 优先保留），保序
+    if len(entries) > MAX_CITATIONS_PER_VERDICT:
+        order = sorted(
+            range(len(entries)),
+            key=lambda index: (
+                0 if (entries[index]["citation"] or {}).get("evidence_grade") == GRADE_VERBATIM else 1,
+                index,
+            ),
+        )
+        keep = set(order[:MAX_CITATIONS_PER_VERDICT])
+        dropped = [entry for index, entry in enumerate(entries) if index not in keep]
+        truncated = len(dropped)
+        # 被砍掉且**本身有问题**的条数单独记账（消费方据此知道"截断里有坏条"）
+        truncated_invalid = sum(1 for entry in dropped if entry["error"])
+        entries = [entry for index, entry in enumerate(entries) if index in keep]
+    kept_citations = [entry["citation"] for entry in entries if entry["citation"] is not None]
+    resolution = [entry["resolution"] for entry in entries]
+    if result == "fail" and not any(
+        entry["ok"] and (entry["citation"] or {}).get("evidence_grade") == GRADE_VERBATIM
+        for entry in entries
+    ):
+        errors.append("fail_without_verbatim_citation")
+
+    # 2) checks：按证据行重算，并把来源写进 checks（Q5③）
+    checks = verdict.get("checks") or []
+    if not isinstance(checks, list):
+        errors.append("checks_not_list")
+        checks = []
+    failed_checks = 0
+    for check in checks:
+        outcome = evaluate_check_v2(evidence, check)
+        left_meta = outcome.get("left_meta") or {}
+        item = {**check} if isinstance(check, dict) else {"raw": check}
+        item["source"] = left_meta.get("source")
+        item["canonical_fact_id"] = left_meta.get("canonical_fact_id")
+        if outcome.get("left_meta") is not None:
+            item["left_meta"] = outcome.get("left_meta")
+        if outcome.get("right_meta") is not None:
+            item["right_meta"] = outcome.get("right_meta")
+        if not outcome.get("ok"):
+            errors.append(f"check_failed:{outcome.get('reason')}")
+        elif isinstance(check, dict) and check.get("ok") is False:
+            failed_checks += 1
+        annotated_checks.append(item)
+    if result == "fail" and annotated_checks and failed_checks == 0:
+        errors.append("fail_without_failing_check")
+    if result == "pass" and failed_checks:
+        errors.append("pass_with_failing_check")
+
+    # 3) bindings：只能绑定证据包里真实存在的单据字段
+    all_keys = {
+        str(fact.get("field_key"))
+        for doc in (evidence.bundle.get("docs") or [])
+        for fact in doc.get("facts") or []
+    }
+    for binding in verdict.get("bindings") or []:
+        if not isinstance(binding, dict):
+            dropped_bindings.append({"reason": "binding_not_object", "binding": binding})
+            continue
+        doc_key = str(binding.get("doc_key") or "").strip()
+        if not doc_key or doc_key not in all_keys:
+            dropped_bindings.append(
+                {"reason": f"binding_key_not_found:{doc_key or '-'}", "binding": binding}
+            )
+
+    # 4) 条款一致性：intent 必须是我们发出去的那条
+    if intent.get("rule_id") and verdict.get("rule_id"):
+        if str(verdict["rule_id"]) != str(intent["rule_id"]):
+            errors.append(f"rule_id_mismatch:{verdict['rule_id']}")
+    return V2Verification(
+        ok=not errors,
+        errors=errors,
+        citations=kept_citations,
+        resolution=resolution,
+        checks=annotated_checks,
+        dropped_bindings=dropped_bindings,
+        truncated=truncated,
+        truncated_invalid=truncated_invalid,
+    )
+
+
+def _shadow_probe_v2(
+    evidence: Any,
+    intent: dict,
+    verdict: dict,
+    citation_meta: list[dict],
+    report: JudgeReport,
+) -> None:
+    """``shadow`` 档的 dry-run：**只量化**"若切 V2 会怎样"，绝不改任何结果行。
+
+    量化面（R3 要求："canary 前用 ``v2_shadow`` 差异指标量化"）：
+    引用能否投影成 fact_id、能否过门①②、checks 能否按证据行重算、
+    以及 bundle 级的 ``legacy_only`` / ``replay_unavailable`` 计数。
+    """
+
+    if evidence is None:  # 防御：没有证据面就没有影子指标（调用点已把它压成 off）
+        return
+    counters = report.v2_shadow
+
+    def _bump(key: str) -> None:
+        counters[key] = int(counters.get(key) or 0) + 1
+
+    _bump("verdicts")
+    for meta in citation_meta or []:
+        _bump("v1_citations")
+        key = meta.get("cited_key") or meta.get("key")
+        recalled = recall_facts_v2(evidence, key, limit=3)
+        if not recalled:
+            _bump("fact_not_found")
+            continue
+        top = recalled[0]
+        citation, code = project_citation(
+            evidence, {"fact_id": top["fact_id"], "span_ids": top["span_ids"]}
+        )
+        if code:
+            _bump(code)
+            continue
+        outcome = resolve_citation_v2(evidence, citation)
+        if outcome.get("ok"):
+            _bump("projected")
+        else:
+            _bump(str(outcome.get("reason") or "unknown"))
+    for check in verdict.get("checks") or []:
+        _bump("v1_checks")
+        outcome = evaluate_check_v2(evidence, check)
+        if not outcome.get("ok"):
+            code = str(outcome.get("reason") or "unknown").split(":", 1)[0]
+            _bump(f"check_{code}")
+
+
 # ============ 主流程 ============
 
 def judge_system_prompt(db: Optional[Session], tenant_id: Optional[uuid.UUID], base_prompt: str) -> str:
@@ -387,12 +679,17 @@ def run_unified_judgement(
     *,
     graph_data: Optional[dict] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    contract: Any = None,
+    flags_snapshot: Any = None,
 ) -> JudgeReport:
     """统一判定入口。就地改写 prelim_results / 追加新结果并返回报告。
 
+    Task E5.3 只加**两个可选入参**（``contract`` / ``flags_snapshot``）：
+    档位来自任务启动快照的既有键 ``review.evidence_bundle_v2_mode``
+    （``off``=旧链路；``shadow``=旧链路权威 + V2 dry-run 只进 summary；
+    ``canary|on``=V2 权威）。``db`` / ``tenant_id`` / 合同任一缺失 ⇒ **强制 off**。
+
     progress_callback(batches_done, batches_total)：每处理完一批意图回调一次。
-    大规则集（数百条规则 = 数十批 LLM 调用）单批耗时数秒，逐批回报让调用方
-    能把"长时间停在某个百分比"拆成细粒度进度；回调异常不影响判定本身。
     """
     report = JudgeReport()
     if not docs or not rules:
@@ -407,7 +704,41 @@ def run_unified_judgement(
         logger.info("统一判定已关闭（review.judge_enabled=false），保留确定性结论")
         return report
 
-    bundle = build_evidence_bundle(docs)
+    contract_id = None if contract is None else getattr(contract, "id", None)
+    mode = resolve_bundle_mode(
+        flags_snapshot, db=db, tenant_id=tenant_id, contract_id=contract_id
+    )
+    report.v2_mode = mode
+    evidence = None
+    if mode != BUNDLE_MODE_OFF:
+        try:
+            evidence = load_case_evidence(
+                db, tenant_id=tenant_id, contract_id=contract_id, documents=docs
+            )
+        except Exception:  # noqa: BLE001 - V2 索引失败 ⇒ 如实退回旧链路（绝不静默）
+            logger.warning("V2 证据索引加载失败：本任务退回旧证据包", exc_info=True)
+            evidence = None
+            report.v2_shadow["error"] = "evidence_load_failed"
+    if evidence is None:
+        # 索引拿不到 ⇒ **无条件退回旧链路**（shadow 也不例外）：影子档同样需要证据面，
+        # 拿不到就只能退回"旧链路权威、零影子指标"，绝不把整段判定变成静默跳过。
+        mode = BUNDLE_MODE_OFF
+        report.v2_mode = mode
+    v2_authoritative = evidence is not None and mode_is_v2(mode)
+    if evidence is not None:
+        # bundle 级计数（观测面）：shadow 档是"差异指标"，V2 档是"本次证据面统计"
+        stats = evidence.bundle.get("stats") or {}
+        for key in (
+            "facts",
+            "facts_with_spans",
+            "legacy_only",
+            "replay_unavailable",
+            "stale_facts",
+            "canonicals",
+        ):
+            report.v2_shadow.setdefault(key, stats.get(key))
+    # V2 权威档**不构造旧证据包**（那会读旧投影列）；shadow 与 off 档照旧
+    bundle = {} if v2_authoritative else build_evidence_bundle(docs)
     intents = compile_intents(rules, graph_data, prelim_results)
     report.items_total = len(intents)
     if not intents:
@@ -448,10 +779,17 @@ def run_unified_judgement(
         except Exception:  # pragma: no cover - 进度回报失败不影响判定
             logger.debug("统一判定进度回调失败", exc_info=True)
 
-    payload_bundle = bundle_payload(bundle)
-    system_prompt = judge_system_prompt(
-        db, tenant_id, get_prompt(db, tenant_id, "review.judge_system")
-    )
+    if v2_authoritative:
+        payload_bundle = bundle_payload_v2(evidence.bundle)
+        system_prompt = judge_system_prompt(
+            db, tenant_id, get_prompt(db, tenant_id, JUDGE_SYSTEM_V2_KEY)
+        )
+    else:
+        # ``off`` 与 ``shadow`` 都用**旧提示词键**：off 档提示词字节与引入前完全相同
+        payload_bundle = bundle_payload(bundle)
+        system_prompt = judge_system_prompt(
+            db, tenant_id, get_prompt(db, tenant_id, JUDGE_SYSTEM_V1_KEY)
+        )
     _report_progress()
 
     pending = list(send)
@@ -464,12 +802,15 @@ def run_unified_judgement(
         failures: dict[str, list[str]] = {}
         for start_idx in range(0, len(pending), JUDGE_BATCH_SIZE):
             batch = pending[start_idx:start_idx + JUDGE_BATCH_SIZE]
+            # V2 档才多传证据索引：off/shadow 档的调用形状与引入前逐字节相同
+            call_kwargs = {"evidence": evidence} if v2_authoritative else {}
             raw = _call_judge(
                 system_prompt,
                 payload_bundle,
                 bundle,
                 batch,
                 last_failures if attempt else None,
+                **call_kwargs,
             )
             if raw is None:
                 for intent in batch:
@@ -487,9 +828,22 @@ def run_unified_judgement(
                 if intent is None:
                     continue
                 handled.add(intent_id)
-                ok, errors, citation_meta, dropped_bindings = verify_verdict(
-                    bundle, intent, item
-                )
+                verification: Optional[V2Verification] = None
+                if v2_authoritative:
+                    verification = verify_verdict_v2(evidence, intent, item)
+                    # 截断与坏条计数**在验证阶段就记账**：不依赖这条判定最终是否通过
+                    # （被拒收的判定同样"发生过截断"，不能让数字只统计幸运的那部分）
+                    report.citations_truncated += int(verification.truncated)
+                    report.citations_truncated_invalid += int(verification.truncated_invalid)
+                    ok, errors = verification.ok, verification.errors
+                    citation_meta, dropped_bindings = (
+                        verification.resolution,
+                        verification.dropped_bindings,
+                    )
+                else:
+                    ok, errors, citation_meta, dropped_bindings = verify_verdict(
+                        bundle, intent, item
+                    )
                 if dropped_bindings:
                     report.bindings_dropped += len(dropped_bindings)
                     # 只按"能取到 doc_key 的 dict 绑定"剔除；模型偶尔会把 bindings 写成
@@ -508,7 +862,7 @@ def run_unified_judgement(
                     ]}
                 if not ok:
                     for err in errors:
-                        if err.startswith("check_failed:check_recompute_mismatch"):
+                        if err.startswith(f"check_failed:{CHECK_RECOMPUTE_MISMATCH}"):
                             report.recompute_errors += 1
                         elif err.startswith("citation_invalid"):
                             report.citation_errors += 1
@@ -523,7 +877,24 @@ def run_unified_judgement(
                     continue
                 target = _materialize(prelim_index, prelim_results, intent)
                 old_result = target.result
-                _apply_verdict(target, intent, item, citation_meta=citation_meta)
+                if verification is not None:
+                    report.citation_contract_version = 2
+                    _apply_verdict(
+                        target,
+                        intent,
+                        item,
+                        citation_meta=citation_meta,
+                        citations=verification.citations,
+                        checks=verification.checks,
+                        contract_version=2,
+                        truncated=verification.truncated,
+                        truncated_invalid=verification.truncated_invalid,
+                    )
+                else:
+                    _apply_verdict(target, intent, item, citation_meta=citation_meta)
+                    if mode_is_shadow(mode):
+                        # 影子档：**只**往 summary 记差异指标，绝不改这一行的任何字段
+                        _shadow_probe_v2(evidence, intent, item, citation_meta, report)
                 if old_result != target.result and intent.get("prelim") is not None:
                     report.overrides += 1
                 if intent.get("prelim") is None:
@@ -589,19 +960,38 @@ def _call_judge(
     bundle: dict,
     batch: list[dict],
     previous_failures: Optional[dict[str, list[str]]],
+    *,
+    evidence: Any = None,
 ) -> Optional[list[dict]]:
-    """调用大模型判定一批意图。Returns results 列表或 None（调用失败）。"""
+    """调用大模型判定一批意图。Returns results 列表或 None（调用失败）。
+
+    ``evidence`` 非空 ⇒ V2 档：字段名提示来自 :func:`recall_facts_v2`（**召回**），
+    提示里给的是 ``fact_id``——模型引用时只能填 ID，不再"按字段名猜"。
+    """
     items = []
     for intent in batch:
         item = intent_payload(intent)
-        hints: dict[str, list[dict]] = {}
+        hints: dict[str, Any] = {}
         for need in intent.get("evidence_needed") or []:
             field = need.get("field")
             if not field:
                 continue
-            candidates = candidate_keys(bundle, str(field))
-            if candidates:
-                hints[str(field)] = candidates[:3]
+            if evidence is not None:
+                recalled = recall_facts_v2(evidence, str(field), limit=3)
+                if recalled:
+                    hints[str(field)] = [
+                        {
+                            "fact_id": row.get("fact_id"),
+                            "field_key": row.get("field_key"),
+                            "value": row.get("value"),
+                            "page": row.get("page"),
+                        }
+                        for row in recalled
+                    ]
+            else:
+                candidates = candidate_keys(bundle, str(field))
+                if candidates:
+                    hints[str(field)] = candidates[:3]
         if hints:
             item["field_hints"] = hints
         if previous_failures and intent.get("intent_id") in previous_failures:
@@ -609,9 +999,14 @@ def _call_judge(
             item["instruction"] = "上次提交的判定未通过机器验证，请按失败原因修正后重新判定"
         items.append(item)
 
+    pack_intro = (
+        "证据包（本案全部单据的**证据行**；citations 只能引用 fact_id 与 span_ids）：\n"
+        if evidence is not None
+        else "证据包（本案全部单据事实，citations 必须严格取自这里）：\n"
+    )
     user_prompt = (
-        "证据包（本案全部单据事实，citations 必须严格取自这里）：\n"
-        f"{json.dumps(payload_bundle, ensure_ascii=False, default=str)}\n\n"
+        pack_intro
+        + f"{json.dumps(payload_bundle, ensure_ascii=False, default=str)}\n\n"
         f"待判定项：\n{json.dumps(items, ensure_ascii=False, default=str)}\n\n"
         "请输出 JSON。"
     )
@@ -738,10 +1133,12 @@ def _sediment_bindings(
                 str(item.get("kind") or "alias"),
             )
     # 引用解析时发现的"规则字段名 → 单据字段名"等价，同样沉淀
-    # （模型写"报销金额"、证据包里实际命中"报销金额（元）"→ 这是一条可复用的绑定知识）
+    # （模型写"报销金额"、证据包里实际命中"报销金额（元）"→ 这是一条可复用的绑定知识）。
+    # V2 引用没有 ``cited_key``/``key``（它引用的是 fact_id），但模型可以在引用里带
+    # ``rule_field``：字段名等价同样沉淀成数据（红线 2 的学习环在 V2 不断）。
     for meta in citation_meta or []:
-        cited = str(meta.get("cited_key") or "").strip()
-        fact_key = str(meta.get("key") or "").strip()
+        cited = str(meta.get("cited_key") or meta.get("rule_field") or "").strip()
+        fact_key = str(meta.get("key") or meta.get("field_key") or "").strip()
         if cited and fact_key and cited != fact_key:
             _add(meta.get("doc_type"), cited, fact_key, "alias")
 
