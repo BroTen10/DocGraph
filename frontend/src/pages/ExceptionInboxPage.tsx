@@ -1,0 +1,1576 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  Collapse,
+  Descriptions,
+  Divider,
+  Drawer,
+  Empty,
+  Input,
+  List,
+  Modal,
+  Radio,
+  Select,
+  Space,
+  Spin,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import {
+  ExclamationCircleOutlined,
+  InfoCircleOutlined,
+  ReloadOutlined,
+  SafetyCertificateOutlined,
+  WarningOutlined,
+} from '@ant-design/icons'
+import {
+  exceptionsApi,
+  getApiErrorCode,
+  getApiErrorStatus,
+  getErrorDetail,
+  getErrorMessage,
+  ontologyCandidatesApi,
+} from '../api/client'
+import type {
+  ExceptionAuditHistoryResponse,
+  ExceptionCluster,
+  ExceptionRevalidateResponse,
+  ExceptionResolveResponse,
+  ExceptionSourceReport,
+  ExceptionWorkItem,
+} from '../types'
+import { useAuth } from '../auth/AuthContext'
+import PageHeader from '../components/PageHeader'
+import RuleFindingDiff, { formatDetailValue } from '../components/RuleFindingDiff'
+
+const { Text, Paragraph } = Typography
+
+/** 需求 ④ 的六个动作 → 中文（**只用于展示**；可选动作一律来自 `allowed_actions`）。 */
+const ACTION_LABELS: Record<string, string> = {
+  accept_auto_fix: '采纳自动修复',
+  manual_ast_patch: '人工改判（补丁）',
+  edit_source: '编辑原文',
+  provide_term: '提供术语解释',
+  waive: '风险豁免',
+  reject: '拒绝',
+}
+
+const REVIEW_SOURCES = [
+  'review_evidence_gap',
+  'review_manual_review',
+  'review_judge_challenged',
+]
+
+const ALL_SOURCES = [
+  'rule_finding',
+  'ontology_collision',
+  'field_binding_conflict',
+  'evidence_conflict',
+  'review_evidence_gap',
+  'review_manual_review',
+  'review_judge_challenged',
+  'knowledge_promotion_failure',
+]
+
+/** `bulk_blockers[]` 的**七个固定串** → 中文解释（后端闭集；前端不新增判据）。 */
+const BULK_BLOCKER_LABELS: Record<string, string> = {
+  source_write_channel_pending: '来源写通道尚未建立（归 E6.3 / E7.2-E7.3）',
+  cluster_size_lt_2: '簇内不足 2 条',
+  recommended_action_mismatch: '簇内推荐动作不一致',
+  risk_level_mismatch: '簇内风险等级不一致',
+  no_common_action: '簇内没有共同允许动作',
+  recommended_action_not_allowed: '推荐动作不在允许动作集合内',
+  row_bulkable_false: '该行被源数据标记为不可批量',
+}
+
+const SOURCE_STATUS_LABELS: Record<string, string> = {
+  ok: '有条目',
+  empty: '空集（读了，确实没有）',
+  unavailable: '读失败（该源降级）',
+  no_producer: '生产者不存在（0 不代表没问题）',
+}
+
+interface Filters {
+  source?: string
+  blocking: 'all' | 'yes' | 'no'
+}
+
+const DEFAULT_FILTERS: Filters = { blocking: 'all' }
+
+interface ReceiptRecord {
+  /** 处置前的条目快照（用于撤销判据与展示）。 */
+  item: ExceptionWorkItem
+  response: ExceptionResolveResponse
+}
+
+interface RevalidateRecord {
+  httpStatus: number
+  data: ExceptionRevalidateResponse
+}
+
+/**
+ * 自动重验分档（Q6）：③⑧ 不调用；① 只走 `deterministic`；
+ * ② 先 `deterministic`（无 run ⇒ 必然 409）再降级 `projection`；④ 与 ⑤⑥⑦ 走 `projection`。
+ */
+function revalidatePlan(
+  source: string,
+): { mode: 'deterministic' | 'projection'; fallback?: 'projection' } | null {
+  if (source === 'rule_finding') return { mode: 'deterministic' }
+  if (source === 'ontology_collision') return { mode: 'deterministic', fallback: 'projection' }
+  if (source === 'evidence_conflict') return { mode: 'projection' }
+  if (REVIEW_SOURCES.includes(source)) return { mode: 'projection' }
+  return null
+}
+
+/** 后端无 `response_model` ⇒ 缺失字段显示"—（后端未返回）"，**不拿 false 充数**。 */
+function rawField(value: unknown): string {
+  return value === undefined || value === null ? '—（后端未返回）' : String(value)
+}
+
+function rawBool(value: unknown): string {
+  return typeof value === 'boolean' ? String(value) : '—（后端未返回）'
+}
+
+/**
+ * `passed === false` 的横幅文案：**逐字段**读 `reopened` / `candidate_demoted` / `reopen_skipped`。
+ *
+ * 后端确实会产出多种组合（例如 `validation_status="not_applicable"` 时**没有** pending
+ * Resolution ⇒ `reopened` / `candidate_demoted` 根本不在响应里；`undo_resolution` 又可能
+ * `reopened=True` 而 `candidate_demoted=False`）⇒ 绝不用一句话覆盖三种情况。
+ */
+export function describeValidationFailure(data: ExceptionRevalidateResponse | undefined | null): {
+  message: string
+  reopen: string
+  demote: string
+} {
+  const value = data ?? {}
+  let reopen: string
+  if (value.reopen_skipped === 'finding_not_closed') {
+    reopen = '未打回（reopen_skipped=finding_not_closed：Finding 当时不在终态，后端未执行 reopen）'
+  } else if (value.reopened === true) {
+    reopen = 'Finding 已回到 open'
+  } else if (value.reopened === false) {
+    reopen = '未打回（后端返回 reopened=false）'
+  } else if (value.reopen_skipped) {
+    reopen = `未打回（reopen_skipped=${value.reopen_skipped}）`
+  } else {
+    reopen = `打回情况未返回（validation_status=${rawField(value.validation_status)}；后端无 response_model ⇒ 该字段可能缺失）`
+  }
+  let demote: string
+  if (value.candidate_demoted === true) {
+    demote = '候选已降级'
+  } else if (value.candidate_demoted === false) {
+    demote = '候选未降级（该候选当时未 accepted，无需退回）'
+  } else {
+    demote = '候选是否降级未返回'
+  }
+  return { message: '验证失败：未进入 accepted', reopen, demote }
+}
+
+/** 整簇处置被拒时的 `detail.details` 解析（`InboxError.as_detail()` = {error, message, details}）。 */
+export function bulkFailureDetails(error: unknown): {
+  items: Array<Record<string, unknown>>
+  atomic: unknown
+  committed: unknown
+} {
+  const detail = getErrorDetail(error)
+  const payload = detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : {}
+  const details =
+    payload.details && typeof payload.details === 'object'
+      ? (payload.details as Record<string, unknown>)
+      : payload
+  return {
+    items: Array.isArray(details.items) ? (details.items as Array<Record<string, unknown>>) : [],
+    atomic: details.atomic,
+    committed: details.committed_before_failure,
+  }
+}
+
+export default function ExceptionInboxPage() {
+  const { hasPermission } = useAuth()
+  const canManage = hasPermission('rules.manage')
+
+  const [items, setItems] = useState<ExceptionWorkItem[]>([])
+  const [clusters, setClusters] = useState<ExceptionCluster[]>([])
+  const [sources, setSources] = useState<ExceptionSourceReport[]>([])
+  const [notes, setNotes] = useState<string[]>([])
+  const [truncatedSources, setTruncatedSources] = useState<string[]>([])
+  const [countsExact, setCountsExact] = useState(false)
+  const [totalProjected, setTotalProjected] = useState(0)
+  const [mode, setMode] = useState<string>('on')
+  const [shadow, setShadow] = useState(false)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+
+  const [loading, setLoading] = useState(false)
+  const [offMessage, setOffMessage] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS)
+
+  const [receipts, setReceipts] = useState<Record<string, ReceiptRecord>>({})
+  const [revalidations, setRevalidations] = useState<Record<string, RevalidateRecord>>({})
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  const [detailItem, setDetailItem] = useState<ExceptionWorkItem | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [audit, setAudit] = useState<ExceptionAuditHistoryResponse | null>(null)
+  const [auditLoading, setAuditLoading] = useState(false)
+
+  const [resolveTarget, setResolveTarget] = useState<ExceptionWorkItem | null>(null)
+  const [resolveAction, setResolveAction] = useState<string | undefined>(undefined)
+  const [resolveRationale, setResolveRationale] = useState('')
+  const [resolveCanonical, setResolveCanonical] = useState('')
+  const [resolveVerdict, setResolveVerdict] = useState<string | undefined>(undefined)
+  const [resolveFields, setResolveFields] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  const [bulkCluster, setBulkCluster] = useState<ExceptionCluster | null>(null)
+  const [bulkSelected, setBulkSelected] = useState<string[]>([])
+  const [bulkAction, setBulkAction] = useState<string | undefined>(undefined)
+  const [bulkMode, setBulkMode] = useState<'all_or_nothing' | 'best_effort'>('all_or_nothing')
+  const [bulkRationale, setBulkRationale] = useState('')
+  const [bulkError, setBulkError] = useState<unknown>(null)
+
+  const fetchPage = useCallback(
+    async (activeFilters: Filters, cursor: string | null) => {
+      const params: {
+        source?: string
+        blocking?: boolean
+        limit: number
+        cursor?: string
+      } = { limit: 50 }
+      if (activeFilters.source) params.source = activeFilters.source
+      if (activeFilters.blocking !== 'all') params.blocking = activeFilters.blocking === 'yes'
+      // 游标**只走请求参数**（绝不写 localStorage / sessionStorage / URL）
+      if (cursor) params.cursor = cursor
+      return exceptionsApi.listInbox(params)
+    },
+    [],
+  )
+
+  const applyPage = useCallback(
+    (
+      data: Awaited<ReturnType<typeof exceptionsApi.listInbox>>,
+      append: boolean,
+    ) => {
+      setItems((previous) => (append ? [...previous, ...data.items] : data.items))
+      setClusters(data.clusters)
+      setSources(data.sources)
+      setNotes(data.notes || [])
+      setTruncatedSources(data.truncated_sources || [])
+      setCountsExact(Boolean(data.counts_exact))
+      setTotalProjected(Number(data.total_projected || 0))
+      setMode(String(data.mode || 'on'))
+      setShadow(Boolean(data.shadow))
+      setNextCursor(data.next_cursor ?? null)
+      setOffMessage(null)
+      setLoadError(null)
+    },
+    [],
+  )
+
+  const handleLoadFailure = useCallback((error: unknown) => {
+    const status = getApiErrorStatus(error)
+    const code = getApiErrorCode(error)
+    if (status === 503 || code === 'inbox_disabled') {
+      // off ⇒ 整页"未启用"态：**不渲染筛选器与表格**
+      setOffMessage(getErrorMessage(error, '收件箱未启用'))
+      setItems([])
+      setClusters([])
+      setSources([])
+      setNotes([])
+      setNextCursor(null)
+      return
+    }
+    setLoadError(getErrorMessage(error, '加载收件箱失败'))
+  }, [])
+
+  const loadPage = useCallback(
+    async (activeFilters: Filters, cursor: string | null, append = false) => {
+      setLoading(true)
+      try {
+        const data = await fetchPage(activeFilters, cursor)
+        applyPage(data, append)
+      } catch (error) {
+        if (cursor && getApiErrorCode(error) === 'cursor_invalid') {
+          // 口径升版：清空重拉第一页 + 明确提示，**不静默重试**
+          message.info('翻页口径已升版（v2），已从第一页重新加载')
+          setItems([])
+          setNextCursor(null)
+          try {
+            const fresh = await fetchPage(activeFilters, null)
+            applyPage(fresh, false)
+          } catch (second) {
+            handleLoadFailure(second)
+          }
+          return
+        }
+        handleLoadFailure(error)
+      } finally {
+        setLoading(false)
+      }
+    },
+    [applyPage, fetchPage, handleLoadFailure],
+  )
+
+  useEffect(() => {
+    void loadPage(DEFAULT_FILTERS, null, false)
+  }, [loadPage])
+
+  const changeFilters = (next: Filters) => {
+    setFilters(next)
+    // 改筛选**必须清空游标与 items**（游标是在过滤后的 items 上算出来的）
+    setItems([])
+    setNextCursor(null)
+    void loadPage(next, null, false)
+  }
+
+  const reloadCurrent = useCallback(
+    () => loadPage(filters, null, false),
+    [filters, loadPage],
+  )
+
+  const openDetail = (item: ExceptionWorkItem) => {
+    setDetailItem(item)
+    setAudit(null)
+    setDetailLoading(true)
+    setAuditLoading(true)
+    // 详情**只在抽屉打开时**单条拉取（严禁对每行调 detail）
+    void exceptionsApi
+      .get(item.work_item_id)
+      .then((data) => setDetailItem(data.item))
+      .catch((error) => message.error('加载详情失败：' + getErrorMessage(error)))
+      .finally(() => setDetailLoading(false))
+    void exceptionsApi
+      .auditHistory(item.work_item_id)
+      .then((data) => setAudit(data))
+      .catch((error) => message.error('加载审计历史失败：' + getErrorMessage(error)))
+      .finally(() => setAuditLoading(false))
+  }
+
+  const openResolve = (item: ExceptionWorkItem) => {
+    setResolveTarget(item)
+    // 推荐动作**只在它确实属于 allowed_actions 时**才预选；否则不预选（绝不映射成别的动作）
+    const recommended = item.recommended_action
+    setResolveAction(
+      recommended && item.allowed_actions.includes(recommended) ? recommended : undefined,
+    )
+    setResolveRationale('')
+    setResolveCanonical('')
+    setResolveVerdict(undefined)
+    setResolveFields('')
+    setActionError(null)
+  }
+
+  const runRevalidate = useCallback(
+    async (item: ExceptionWorkItem, mode: 'deterministic' | 'projection' | 'rerun') => {
+      const result = await exceptionsApi.revalidate(item.work_item_id, {
+        mode,
+        force: true,
+        reason: '处置后自动重验',
+      })
+      setRevalidations((previous) => ({ ...previous, [item.work_item_id]: result }))
+      return result
+    },
+    [],
+  )
+
+  const submitResolve = async () => {
+    if (!resolveTarget) return
+    const item = resolveTarget
+    if (!resolveAction) {
+      setActionError('请手动选择动作（可选集合 = 后端 allowed_actions）')
+      return
+    }
+    if (!resolveRationale.trim()) {
+      setActionError('请填写处置理由（人工结论必须留痕）')
+      return
+    }
+    if (item.allowed_actions.length === 0) {
+      setActionError('该来源的 allowed_actions 为空：写通道未建立，本页不提供动作')
+      return
+    }
+    const payload: Parameters<typeof exceptionsApi.resolve>[1] = {
+      action: resolveAction,
+      rationale: { summary: resolveRationale.trim() },
+    }
+    if (resolveAction === 'provide_term') payload.canonical = resolveCanonical.trim() || null
+    if (resolveAction === 'manual_ast_patch' && REVIEW_SOURCES.includes(String(item.source))) {
+      if (!resolveVerdict) {
+        setActionError('人工改判必须给出结论（pass / fail / unverifiable）')
+        return
+      }
+      payload.verdict = resolveVerdict as 'pass' | 'fail' | 'unverifiable'
+    }
+    if (resolveAction === 'edit_source') {
+      try {
+        const parsed = JSON.parse(resolveFields || '{}')
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('shape')
+        payload.fields = parsed as Record<string, unknown>
+      } catch {
+        setActionError('编辑原文需要一份完整的字段 JSON（对象）')
+        return
+      }
+    }
+    setSubmitting(true)
+    setActionError(null)
+    try {
+      const response = await exceptionsApi.resolve(item.work_item_id, payload)
+      setReceipts((previous) => ({ ...previous, [item.work_item_id]: { item, response } }))
+      message.success(`已处置：${ACTION_LABELS[resolveAction] || resolveAction}（status=${response.status}）`)
+      setResolveTarget(null)
+      // 处置后**自动重验**（分档），再刷新列表（已处置的条目会从投影里消失）
+      const plan = revalidatePlan(String(item.source))
+      if (plan) {
+        try {
+          await runRevalidate(item, plan.mode)
+        } catch (error) {
+          if (plan.fallback && getApiErrorStatus(error) === 409) {
+            try {
+              await runRevalidate(item, plan.fallback)
+            } catch (second) {
+              message.warning('重验未执行：' + getErrorMessage(second))
+            }
+          } else {
+            message.warning('重验未执行：' + getErrorMessage(error))
+          }
+        }
+      }
+      await reloadCurrent()
+    } catch (error) {
+      setActionError(getErrorMessage(error, '处置失败'))
+      const detail = getErrorDetail(error)
+      if (detail && typeof detail === 'object' && 'error' in detail) {
+        setActionError(`${String((detail as { error?: unknown }).error)}：${getErrorMessage(error)}`)
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const openBulk = (cluster: ExceptionCluster) => {
+    // 少数派**默认不勾选**（勾了后端会 409）
+    const minority = new Set(cluster.minority_work_item_ids)
+    setBulkCluster(cluster)
+    setBulkSelected(cluster.work_item_ids.filter((id) => !minority.has(id)))
+    setBulkAction(
+      cluster.recommended_action && cluster.common_actions.includes(cluster.recommended_action)
+        ? cluster.recommended_action
+        : undefined,
+    )
+    setBulkMode('all_or_nothing')
+    setBulkRationale('')
+    setBulkError(null)
+  }
+
+  const submitBulk = async () => {
+    if (!bulkCluster) return
+    if (!bulkAction) {
+      setBulkError('请手动选择动作（可选集合 = 簇内共同允许动作）')
+      return
+    }
+    if (!bulkSelected.length) {
+      setBulkError('至少勾选一条（排除个例后为空 ⇒ 不提交）')
+      return
+    }
+    if (!bulkRationale.trim()) {
+      setBulkError('请填写处置理由（人工结论必须留痕）')
+      return
+    }
+    setSubmitting(true)
+    setBulkError(null)
+    try {
+      const response = await exceptionsApi.bulkResolve({
+        work_item_ids: bulkSelected,
+        action: bulkAction,
+        rationale: { summary: bulkRationale.trim() },
+        bulk_mode: bulkMode,
+      })
+      message.success(
+        `整簇处置返回 status=${response.status}（成功 ${response.dispatched.length} 条，失败 ${response.failed.length} 条）`,
+      )
+      setBulkCluster(null)
+      await reloadCurrent()
+    } catch (error) {
+      setBulkError(error)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const submitRerun = async (item: ExceptionWorkItem) => {
+    try {
+      const result = await runRevalidate(item, 'rerun')
+      if (result.httpStatus === 202) {
+        message.info(
+          `已受理（202）：已建新审查任务 ${String(result.data.review_task_id ?? '')}，结果不在本请求内`,
+        )
+      } else {
+        message.info(`重跑返回 ${result.httpStatus}`)
+      }
+    } catch (error) {
+      message.warning('重跑未受理：' + getErrorMessage(error))
+    }
+  }
+
+  const undoOntology = async (record: ReceiptRecord) => {
+    const candidateId =
+      String(record.item.source_ref?.candidate_id ?? '') ||
+      String(
+        (record.response.dispatched.find((entry) => entry.candidate_id)?.candidate_id as
+          | string
+          | undefined) ?? '',
+      )
+    if (!candidateId) {
+      message.warning('回执里没有 candidate_id，无法走本体端点撤销')
+      return
+    }
+    try {
+      await ontologyCandidatesApi.resolve(candidateId, {
+        action: 'undo',
+        reason: '撤销刚下的处置（尚未发布）',
+      })
+      message.success('已通过本体裁决端点撤销')
+      setReceipts((previous) => {
+        const next = { ...previous }
+        delete next[record.item.work_item_id]
+        return next
+      })
+      await reloadCurrent()
+    } catch (error) {
+      message.error('撤销失败：' + getErrorMessage(error))
+    }
+  }
+
+  /** 需求 ⑦ 的撤销判据（**如实**：收件箱 `allowed_actions` 八个源一个都不含 `undo`）。 */
+  const undoGate = (record: ReceiptRecord): { enabled: boolean; reason: string } => {
+    if (String(record.item.source) !== 'ontology_collision') {
+      return {
+        enabled: false,
+        reason: '后端未暴露撤销：收件箱 `allowed_actions` 不含 `undo`（八个来源都不含）',
+      }
+    }
+    const latest = revalidations[record.item.work_item_id]?.data
+    const status = latest?.validation_status
+    // 计划要求 `validation_status === 'pending'` 才可撤销；但后端 HEAD 的 revalidate
+    // **不会**返回 `pending`（deterministic 只返回 passed/failed/not_applicable，
+    // projection/rerun 连该字段都没有）。若逐字实现，② 将永远不可用。
+    // 故判据取"该处置**尚未被验证消费**"：pending / not_applicable / 未重验 ⇒ 可撤销；
+    // 已经 passed/failed（= 已发布或已打回）⇒ 不走撤销，请走重验打回。
+    if (status === 'passed' || status === 'failed') {
+      return {
+        enabled: false,
+        reason: `该处置已被验证（validation_status=${status}）⇒ 撤销请走重验打回，不走本按钮`,
+      }
+    }
+    return {
+      enabled: true,
+      reason:
+        '走既有本体裁决端点 `/api/ontology-candidates/{id}/resolution {action:"undo"}`' +
+        '（收件箱本身没有 undo 动作）',
+    }
+  }
+
+  const clusterItems = useMemo(() => {
+    const grouped: Record<string, ExceptionWorkItem[]> = {}
+    items.forEach((item) => {
+      grouped[item.cluster_key] = [...(grouped[item.cluster_key] || []), item]
+    })
+    return grouped
+  }, [items])
+
+  const bulkBlocked = shadow || !canManage
+
+  const itemColumns: ColumnsType<ExceptionWorkItem> = [
+    {
+      title: '来源 / 原因码',
+      key: 'source',
+      render: (_value, item) => (
+        <Space direction="vertical" size={2}>
+          <Text strong style={{ fontSize: 12 }}>
+            {item.source}
+          </Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {item.reason_code}
+          </Text>
+        </Space>
+      ),
+    },
+    {
+      title: '风险 / 阻塞',
+      key: 'risk',
+      width: 150,
+      render: (_value, item) => (
+        <Space size={4} wrap>
+          {/* 三重编码：文字 + 图标 + 颜色 */}
+          <Tag color={item.risk_level === 'high' ? 'red' : item.risk_level === 'medium' ? 'orange' : 'default'}>
+            {item.risk_level ? `风险：${item.risk_level}` : '风险：—（取不到）'}
+          </Tag>
+          {item.blocking ? (
+            <Tag icon={<ExclamationCircleOutlined />} color="volcano">
+              阻塞发布
+            </Tag>
+          ) : (
+            <Tag>不阻塞</Tag>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: '推荐动作',
+      dataIndex: 'recommended_action',
+      key: 'recommended_action',
+      width: 160,
+      render: (value: unknown, item) => {
+        const action = value ? String(value) : ''
+        const allowed = action ? item.allowed_actions.includes(action) : true
+        if (!action) return <Text type="secondary">—（来源没有推荐）</Text>
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag color="blue">{action}</Tag>
+            {!allowed && (
+              <Text type="danger" style={{ fontSize: 12 }}>
+                不在允许集合内
+              </Text>
+            )}
+          </Space>
+        )
+      },
+    },
+    {
+      title: '已尝试次数',
+      key: 'attempt_count',
+      width: 120,
+      render: (_value, item) =>
+        item.attempt_count === null ? (
+          <Tooltip title={item.provenance?.attempt_count || '（无写者）'}>
+            <Text type="secondary">—（无写者）</Text>
+          </Tooltip>
+        ) : (
+          <Text>{item.attempt_count}</Text>
+        ),
+    },
+    {
+      title: '允许动作（后端逐字）',
+      key: 'allowed_actions',
+      render: (_value, item) =>
+        item.allowed_actions.length ? (
+          <Space size={4} wrap>
+            {item.allowed_actions.map((action) => (
+              <Tag key={action}>{ACTION_LABELS[action] || action}</Tag>
+            ))}
+          </Space>
+        ) : (
+          <Text type="secondary">写通道未建立（allowed_actions 为空）</Text>
+        ),
+    },
+    {
+      // **item 级**判据（后端值，只读）：簇级 bulk_ready 与 item 级判据不同，
+      // 提交前必须能看见，否则用户在整簇按钮上撞 409 才知道。
+      title: '批量（item 级，后端值）',
+      key: 'bulk_ready',
+      width: 260,
+      render: (_value, item) => (
+        <Space direction="vertical" size={2}>
+          {item.bulk_ready ? (
+            <Tag icon={<SafetyCertificateOutlined />} color="green">
+              bulk_ready
+            </Tag>
+          ) : (
+            <Tag icon={<WarningOutlined />} color="orange">
+              bulk_ready=false
+            </Tag>
+          )}
+          {item.bulk_blockers.map((blocker) => (
+            <Text key={blocker} type="secondary" style={{ fontSize: 12 }}>
+              {blocker} · {BULK_BLOCKER_LABELS[blocker] || '（未知阻塞码，原样展示）'}
+            </Text>
+          ))}
+        </Space>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 190,
+      render: (_value, item) => (
+        <Space>
+          <Button
+            size="small"
+            type="primary"
+            disabled={bulkBlocked || item.allowed_actions.length === 0}
+            onClick={() => openResolve(item)}
+          >
+            处置
+          </Button>
+          <Button size="small" onClick={() => openDetail(item)}>
+            详情
+          </Button>
+        </Space>
+      ),
+    },
+  ]
+
+  const sourceColumns: ColumnsType<ExceptionSourceReport> = [
+    { title: '来源', dataIndex: 'source', key: 'source' },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      key: 'status',
+      render: (value: unknown) => {
+        const status = String(value)
+        if (status === 'no_producer') {
+          return (
+            <Tag icon={<WarningOutlined />} color="red">
+              no_producer · {SOURCE_STATUS_LABELS[status]}
+            </Tag>
+          )
+        }
+        if (status === 'unavailable') {
+          return (
+            <Tag icon={<ExclamationCircleOutlined />} color="orange">
+              unavailable · {SOURCE_STATUS_LABELS[status]}
+            </Tag>
+          )
+        }
+        if (status === 'empty') return <Tag>empty · {SOURCE_STATUS_LABELS[status]}</Tag>
+        return (
+          <Tag icon={<SafetyCertificateOutlined />} color="green">
+            ok · {SOURCE_STATUS_LABELS.ok}
+          </Tag>
+        )
+      },
+    },
+    { title: '入箱条目', dataIndex: 'items', key: 'items', width: 90 },
+    { title: '扫过行数', dataIndex: 'scanned', key: 'scanned', width: 90 },
+    {
+      title: '截断',
+      dataIndex: 'truncated',
+      key: 'truncated',
+      width: 80,
+      render: (value: unknown) => (value ? <Tag color="orange">已截断</Tag> : <Tag>完整</Tag>),
+    },
+    {
+      title: '读失败 / 原因码',
+      key: 'error',
+      render: (_value, report) => (
+        <Text style={{ fontSize: 12 }} type={report.read_error ? 'danger' : undefined}>
+          {report.read_error || report.reason_code || '—'}
+        </Text>
+      ),
+    },
+    {
+      title: 'detail（原样）',
+      dataIndex: 'detail',
+      key: 'detail',
+      render: (value: unknown) => (
+        <Text style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{formatDetailValue(value)}</Text>
+      ),
+    },
+  ]
+
+  const off = offMessage !== null
+  const blockedSources = sources.filter(
+    (report) => report.status === 'no_producer' || report.status === 'unavailable',
+  )
+
+  // ---- off：整页"未启用"态（**不渲染筛选器 / 表格**） ----
+  if (off) {
+    return (
+      <div>
+        <PageHeader
+          title="例外收件箱"
+          subtitle="把「逐条看规则」改为「同类问题一次决策」"
+          icon={<WarningOutlined />}
+        />
+        <Card>
+          <Alert
+            type="warning"
+            showIcon
+            message="收件箱未启用（后端 503）"
+            description={
+              <Space direction="vertical" size={6}>
+                <Text>{offMessage}</Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  两种可能原因：① 运行参数 `exceptions.inbox_v2_mode` = `off`（默认值）；
+                  ② 该规则集不在服务端白名单内（服务端未传 `rule_set_id`）。
+                </Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  后端 503 目前不透出 `reason`（已登记）：本页只能原样展示 message + 列出两种可能。
+                </Text>
+              </Space>
+            }
+            action={
+              <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadPage(filters, null, false)}>
+                重试
+              </Button>
+            }
+          />
+        </Card>
+      </div>
+    )
+  }
+
+  return (
+    <div>
+      <PageHeader
+        title="例外收件箱"
+        subtitle="把「逐条看规则」改为「同类问题一次决策」；条目来自 E6.1 统一投影"
+        icon={<SafetyCertificateOutlined />}
+        extra={
+          <Space>
+            <Select
+              aria-label="按来源筛选"
+              style={{ width: 210 }}
+              value={filters.source ?? ''}
+              onChange={(value) => changeFilters({ ...filters, source: value || undefined })}
+              options={[
+                { value: '', label: '全部来源' },
+                ...ALL_SOURCES.map((source) => ({ value: source, label: source })),
+              ]}
+            />
+            <Select
+              aria-label="按阻塞筛选"
+              style={{ width: 150 }}
+              value={filters.blocking}
+              onChange={(value) => changeFilters({ ...filters, blocking: value })}
+              options={[
+                { value: 'all', label: '全部（阻塞与否）' },
+                { value: 'yes', label: '仅阻塞发布' },
+                { value: 'no', label: '仅不阻塞' },
+              ]}
+            />
+            <Button icon={<ReloadOutlined />} onClick={() => void reloadCurrent()} loading={loading}>
+              刷新
+            </Button>
+          </Space>
+        }
+      />
+
+      {shadow && (
+        <Alert
+          style={{ marginBottom: 12 }}
+          type="warning"
+          showIcon
+          message="影子档（shadow）：只读"
+          description="GET 正常、列表与详情照常渲染；**所有写操作会被后端 409 拒绝（零源写入）**。本页已禁用全部动作、批量勾选与撤销。"
+        />
+      )}
+
+      {/* ===== 置顶完整性横幅：必须在任何条目可见之前出现 ===== */}
+      <div data-testid="inbox-completeness-banner">
+        <Card size="small" style={{ marginBottom: 12 }} title="完整性横幅（未入箱 ≠ 没问题）">
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Space size={8} wrap>
+              {/* counts_exact=false 常驻徽标 */}
+              <Badge
+                count={countsExact ? '精确' : 'counts_exact=false'}
+                style={{ backgroundColor: countsExact ? '#52c41a' : '#fa8c16' }}
+              />
+              <Text type="secondary">
+                本次投影，非精确计数（每源 top-K=200）：跨源无法精确计数/分页。
+              </Text>
+            </Space>
+            {blockedSources.map((report) => (
+              <Alert
+                key={report.source}
+                type={report.status === 'no_producer' ? 'error' : 'warning'}
+                showIcon
+                message={`${report.source}：${report.status}（${SOURCE_STATUS_LABELS[report.status] || report.status}）`}
+                description={
+                  <Space direction="vertical" size={2}>
+                    <Text style={{ fontSize: 12 }}>
+                      {report.status === 'no_producer'
+                        ? '生产者根本不存在 ⇒ 0 不代表没问题，也不代表已自动处理。'
+                        : '该来源读取失败，只降级这一个来源；其余来源照常投影。'}
+                    </Text>
+                    {report.read_error && (
+                      <Text type="danger" style={{ fontSize: 12 }}>
+                        read_error：{report.read_error}
+                      </Text>
+                    )}
+                    <Text style={{ fontSize: 12 }}>detail：{formatDetailValue(report.detail)}</Text>
+                  </Space>
+                }
+              />
+            ))}
+            {truncatedSources.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`被截断的来源：${truncatedSources.join('、')}`}
+                description="每源 top-K=200：被截断意味着**可能还有未投影的条目**，收件箱不是「已清空」的证明。"
+              />
+            )}
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                notes[]（后端原文）
+              </Text>
+              <List
+                size="small"
+                dataSource={notes}
+                renderItem={(note) => (
+                  <List.Item>
+                    <Text style={{ fontSize: 12 }}>{note}</Text>
+                  </List.Item>
+                )}
+              />
+            </div>
+          </Space>
+        </Card>
+      </div>
+
+      {/* ===== 决策头部 ===== */}
+      <Card size="small" style={{ marginBottom: 12 }}>
+        <Space size={24} wrap>
+          <Space direction="vertical" size={2}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              需人决策（后端投影总数 total_projected）
+            </Text>
+            <Text strong style={{ fontSize: 20 }} data-testid="inbox-decision-total">
+              {totalProjected} 条
+            </Text>
+          </Space>
+          <Space direction="vertical" size={2}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              本页显示
+            </Text>
+            <Text strong style={{ fontSize: 20 }}>
+              {items.length} 条
+            </Text>
+          </Space>
+          <Space direction="vertical" size={2}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              模式
+            </Text>
+            <Text strong>{mode}</Text>
+          </Space>
+        </Space>
+        <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>
+          口径：**未入箱 ≠ 自动处理**。`sources[].items` 是各来源投影进收件箱的条目数，**不得求和**当总数；
+          `scanned` 与 `items` 的差额来自：① 与联动 Finding 合并（`consumed_by_ontology`）、
+          **或同槽位 / 同 need 折叠**（③ 按 `(doc_type, doc_key)` 分组、⑤ 按 `task|doc_type|need`
+          折叠成一条）、以及每源 top-K 截断；没有任何字段能支撑"系统已自动处理 N 条"这种说法
+          ⇒ 本页不显示该数字。
+        </Paragraph>
+        <Divider style={{ margin: '12px 0' }} />
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          自动处理摘要（后端 sources[] 原样表；不改写、不折算）
+        </Text>
+        <Table
+          size="small"
+          rowKey="source"
+          pagination={false}
+          columns={sourceColumns}
+          dataSource={sources}
+          scroll={{ x: 'max-content' }}
+          locale={{ emptyText: 'sources[] 为空（后端未上报来源；这不等于没有问题）' }}
+        />
+      </Card>
+
+      {loadError && (
+        <Alert
+          style={{ marginBottom: 12 }}
+          type="error"
+          showIcon
+          message="加载失败"
+          description={loadError}
+          action={
+            <Button size="small" onClick={() => void reloadCurrent()}>
+              重试
+            </Button>
+          }
+        />
+      )}
+
+      {/* ===== 最近处置与重验（含需求 ⑦ 的撤销入口） ===== */}
+      {Object.keys(receipts).length > 0 && (
+        <Card size="small" style={{ marginBottom: 12 }} title="最近处置回执与重验">
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            {Object.values(receipts).map((record) => {
+              const revalidation = revalidations[record.item.work_item_id]
+              const gate = undoGate(record)
+              const failed = revalidation?.data?.passed === false
+              const validationText = describeValidationFailure(revalidation?.data)
+              return (
+                <Card key={record.item.work_item_id} size="small" type="inner">
+                  <Descriptions size="small" column={1} bordered>
+                    <Descriptions.Item label="条目">
+                      <Text code style={{ fontSize: 12 }}>
+                        {record.item.work_item_id}
+                      </Text>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="动作 / 状态">
+                      <Tag color="blue">{record.response.action}</Tag>
+                      <Tag>{record.response.status}</Tag>
+                      {record.response.resolution_id && (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          resolution_id={record.response.resolution_id}
+                        </Text>
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="落点（dispatched）">
+                      <Text style={{ fontSize: 12 }}>{formatDetailValue(record.response.dispatched)}</Text>
+                    </Descriptions.Item>
+                  </Descriptions>
+                  {failed && (
+                    <Alert
+                      style={{ marginTop: 8 }}
+                      type="error"
+                      showIcon
+                      message={validationText.message}
+                      description={
+                        <Space direction="vertical" size={4}>
+                          {/* "未打回"与"未降级"分开说：两者都是后端字段的取值，绝不合并成一句断言 */}
+                          <Text style={{ fontSize: 12 }}>打回：{validationText.reopen}</Text>
+                          <Text style={{ fontSize: 12 }}>降级：{validationText.demote}</Text>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            validation_status={rawField(revalidation?.data?.validation_status)} ·
+                            finding_status={rawField(revalidation?.data?.finding_status)} ·
+                            reopened={rawBool(revalidation?.data?.reopened)} ·
+                            candidate_demoted={rawBool(revalidation?.data?.candidate_demoted)}
+                          </Text>
+                          {revalidation?.data?.reopen_skipped && (
+                            <Text type="warning" style={{ fontSize: 12 }}>
+                              reopen_skipped={revalidation.data.reopen_skipped}
+                            </Text>
+                          )}
+                          {Array.isArray(revalidation?.data?.failed_stages) &&
+                            revalidation.data.failed_stages.length > 0 && (
+                              <Table
+                                size="small"
+                                rowKey={(row) =>
+                                  `${row.stage}|${row.status}|${row.candidate_id}|${row.reason_code}`
+                                }
+                                pagination={false}
+                                dataSource={revalidation.data.failed_stages}
+                                columns={[
+                                  { title: '阶段', dataIndex: 'stage', key: 'stage' },
+                                  { title: '状态', dataIndex: 'status', key: 'status' },
+                                  { title: '候选', dataIndex: 'candidate_id', key: 'candidate_id' },
+                                  { title: '原因码', dataIndex: 'reason_code', key: 'reason_code' },
+                                ]}
+                              />
+                            )}
+                        </Space>
+                      }
+                    />
+                  )}
+                  {revalidation && !failed && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      重验：{String(revalidation.data.mode ?? '')} · {String(revalidation.data.status ?? '')}
+                      {revalidation.data.validation_status
+                        ? ` · validation_status=${revalidation.data.validation_status}`
+                        : ''}
+                    </Text>
+                  )}
+                  {REVIEW_SOURCES.includes(String(record.item.source)) && (
+                    <Button
+                      size="small"
+                      style={{ marginTop: 8 }}
+                      disabled={bulkBlocked}
+                      onClick={() => void submitRerun(record.item)}
+                    >
+                      重跑审查（异步建新任务）
+                    </Button>
+                  )}
+                  <Tooltip title={gate.reason}>
+                    <span>
+                      <Button
+                        size="small"
+                        danger
+                        style={{ marginTop: 8, marginLeft: 8 }}
+                        disabled={bulkBlocked || !gate.enabled}
+                        onClick={() => void undoOntology(record)}
+                      >
+                        撤销处置
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  {!gate.enabled && (
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        撤销不可用：{gate.reason}
+                      </Text>
+                    </div>
+                  )}
+                </Card>
+              )
+            })}
+          </Space>
+        </Card>
+      )}
+
+      {/* ===== 簇卡片：同类问题一次决策 ===== */}
+      {loading && items.length === 0 && (
+        <div style={{ textAlign: 'center', padding: 32 }}>
+          <Spin />
+        </div>
+      )}
+
+      {!loading && items.length === 0 && (
+        <Card size="small" style={{ marginBottom: 12 }}>
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="本次投影没有需要人决策的条目 —— 这不等于系统没问题（见上方来源表：no_producer / unavailable 都不是空集的同义词）"
+          />
+        </Card>
+      )}
+
+      {clusters.map((cluster) => {
+        const rows = clusterItems[cluster.cluster_key] || []
+        const recommendedNotAllowed =
+          cluster.recommended_action !== null &&
+          !cluster.common_actions.includes(String(cluster.recommended_action))
+        // item 级 bulk_ready=false 的**本页可见条目**（后端值，前端不自算）：
+        // 簇级 blockers（build_clusters）不含 recommended_action_not_allowed，item 级
+        // （attach_bulk_readiness）含 ⇒ 簇级 bulk_ready=true 时按钮仍会出现，提交才会 409。
+        const itemLevelBlocked = rows.filter((row) => !row.bulk_ready)
+        return (
+          <Card
+            key={cluster.cluster_key}
+            size="small"
+            style={{ marginBottom: 12 }}
+            title={
+              <Space size={8} wrap>
+                <Text strong>
+                  {cluster.size} 条同类，只需决策一次
+                </Text>
+                <Tag color="geekblue">簇 {cluster.cluster_key.slice(0, 8)}</Tag>
+                <Tag>来源：{cluster.sources.join('、')}</Tag>
+                <Tag>原因码：{cluster.reason_codes.join('、')}</Tag>
+                {cluster.doc_types.length > 0 && <Tag>文档类型：{cluster.doc_types.join('、')}</Tag>}
+                <Tag color={cluster.risk_level === 'high' ? 'red' : 'default'}>
+                  风险：{cluster.risk_level ?? '—（取不到）'}
+                </Tag>
+                <Tag color="volcano">阻塞 {cluster.blocking_count} 条</Tag>
+                {cluster.source_owned && <Tag color="green">簇键来自源数据行</Tag>}
+              </Space>
+            }
+            extra={
+              cluster.bulk_ready ? (
+                <Button
+                  type="primary"
+                  size="small"
+                  disabled={bulkBlocked}
+                  onClick={() => openBulk(cluster)}
+                >
+                  整簇处置（{cluster.work_item_ids.length} 条）
+                </Button>
+              ) : (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  后端判定：整簇处置不可用（bulk_ready=false；前端绝不自算）
+                </Text>
+              )
+            }
+          >
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              {cluster.bulk_blockers.length > 0 && (
+                <Space size={4} wrap>
+                  {cluster.bulk_blockers.map((blocker) => (
+                    <Tooltip key={blocker} title={BULK_BLOCKER_LABELS[blocker] || '后端闭集外的阻塞码'}>
+                      <Tag icon={<WarningOutlined />} color="orange">
+                        {blocker} · {BULK_BLOCKER_LABELS[blocker] || '（未知阻塞码，原样展示）'}
+                      </Tag>
+                    </Tooltip>
+                  ))}
+                </Space>
+              )}
+              {cluster.bulk_ready && itemLevelBlocked.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`簇级 bulk_ready=true，但本页 ${itemLevelBlocked.length} 条的 **item 级** bulk_ready=false`}
+                  description={
+                    <Space direction="vertical" size={4}>
+                      <Text style={{ fontSize: 12 }}>
+                        后端 item 级判据（attach_bulk_readiness）含 `recommended_action_not_allowed`，
+                        簇级判据（build_clusters）**不含** ⇒ 整簇按钮会出现，提交会在后端
+                        `bulk_ready_false` 处 **409 且零写入**。本页只展示后端值，绝不自算 bulk_ready。
+                      </Text>
+                      {itemLevelBlocked.map((row) => (
+                        <Text key={row.work_item_id} style={{ fontSize: 12 }}>
+                          · {row.work_item_id} → {row.bulk_blockers.join('、') || '（无 blockers 上报）'}
+                        </Text>
+                      ))}
+                    </Space>
+                  }
+                />
+              )}
+              {recommendedNotAllowed && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`推荐动作 ${String(cluster.recommended_action)} 不在允许集合内，请手动选择`}
+                  description={`后端允许的共同动作：${
+                    cluster.common_actions.length ? cluster.common_actions.join('、') : '（空：没有共同动作）'
+                  }。**本页绝不把它映射成别的动作**（例如 reject / manual_ast_patch）——
+                  "退回重编译"在后端动作词表里没有对应项（已登记）。`}
+                />
+              )}
+              {rows.length === 0 ? (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  本页没有该簇的条目（后端投影共 {cluster.size} 条）——翻页可加载。
+                </Text>
+              ) : (
+                <div data-testid="inbox-item-table">
+                  <Table
+                    size="small"
+                    rowKey="work_item_id"
+                    pagination={false}
+                    columns={itemColumns}
+                    dataSource={rows}
+                    scroll={{ x: 'max-content' }}
+                  />
+                </div>
+              )}
+            </Space>
+          </Card>
+        )
+      })}
+
+      {nextCursor && (
+        <div style={{ textAlign: 'center', marginBottom: 16 }}>
+          <Button onClick={() => void loadPage(filters, nextCursor, true)} loading={loading}>
+            加载下一页
+          </Button>
+        </div>
+      )}
+
+      {/* ===== 详情抽屉（差异 + 审计历史；仅打开时单条拉取） ===== */}
+      <Drawer
+        open={detailItem !== null}
+        width={860}
+        destroyOnClose
+        onClose={() => {
+          setDetailItem(null)
+          setAudit(null)
+        }}
+        title={
+          <Space>
+            <span>条目详情</span>
+            {detailItem && (
+              <Text code style={{ fontSize: 12 }}>
+                {detailItem.work_item_id}
+              </Text>
+            )}
+          </Space>
+        }
+      >
+        {detailItem && (
+          <Spin spinning={detailLoading}>
+            <RuleFindingDiff
+              item={detailItem}
+              revalidate={revalidations[detailItem.work_item_id]?.data ?? null}
+            />
+            <Divider />
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              <Space size={8} wrap>
+                <Text strong>审计历史</Text>
+                {/* 读后端值（当前恒 false），不再写死 */}
+                <Tag color={audit?.counts_exact === false ? 'orange' : 'default'}>
+                  counts_exact={audit ? String(audit.counts_exact) : '—（未加载）'}
+                </Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  审计历史计数口径（后端值）
+                </Text>
+                {audit && <Text type="secondary">unified_action_prefix：{audit.unified_action_prefix}</Text>}
+              </Space>
+              {auditLoading ? (
+                <Spin />
+              ) : (
+                <Table
+                  size="small"
+                  rowKey={(event) =>
+                    `${event.at}|${event.channel}|${event.action}|${event.target_id}`
+                  }
+                  pagination={false}
+                  dataSource={audit?.events || []}
+                  locale={{ emptyText: '没有审计事件（收件箱写入后会追加到既有 audit_logs）' }}
+                  columns={[
+                    { title: '时间', dataIndex: 'at', key: 'at', width: 180 },
+                    { title: '通道', dataIndex: 'channel', key: 'channel', width: 120 },
+                    { title: '动作', dataIndex: 'action', key: 'action' },
+                    { title: '执行者', dataIndex: 'actor_user_id', key: 'actor_user_id', width: 150 },
+                    { title: '结果', dataIndex: 'result', key: 'result', width: 90 },
+                  ]}
+                />
+              )}
+              {audit && (
+                <Collapse
+                  items={[
+                    {
+                      key: 'channels',
+                      label: '来源侧留痕（channels，取不到即 null）',
+                      children: (
+                        <pre style={{ margin: 0, fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                          {formatDetailValue(audit.channels)}
+                        </pre>
+                      ),
+                    },
+                  ]}
+                />
+              )}
+            </Space>
+          </Spin>
+        )}
+      </Drawer>
+
+      {/* ===== 单条处置弹窗：可选动作 = allowed_actions（逐字） ===== */}
+      <Modal
+        open={resolveTarget !== null}
+        title={resolveTarget ? `处置 · ${resolveTarget.source}` : '处置'}
+        onCancel={() => setResolveTarget(null)}
+        onOk={() => void submitResolve()}
+        okText="提交处置"
+        confirmLoading={submitting}
+        destroyOnClose
+      >
+        {resolveTarget && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              icon={<InfoCircleOutlined />}
+              message="动作只能从后端 allowed_actions 里选（不在集合内 ⇒ 后端 422）"
+              description={`后端允许：${
+                resolveTarget.allowed_actions.length
+                  ? resolveTarget.allowed_actions.join('、')
+                  : '（空：写通道未建立，本页不提供动作）'
+              }`}
+            />
+            {resolveTarget.recommended_action &&
+              !resolveTarget.allowed_actions.includes(resolveTarget.recommended_action) && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`推荐动作 ${resolveTarget.recommended_action} 不在允许集合内，请手动选择`}
+                  description={`推荐动作不在允许集合内时只有两条路：手动选一个后端允许的动作，或等后端补动作词表。
+                    本页**不会**把它映射成别的动作（例如 reject / manual_ast_patch）——
+                    「退回重编译」在后端 \`FINDING_ACTIONS\` 里没有对应项（已登记给 E6.3/E6.4）。`}
+                />
+              )}
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                动作
+              </Text>
+              <Select
+                aria-label="处置动作"
+                style={{ width: '100%' }}
+                placeholder="请手动选择动作"
+                value={resolveAction}
+                onChange={setResolveAction}
+                options={resolveTarget.allowed_actions.map((action) => ({
+                  value: action,
+                  label: `${ACTION_LABELS[action] || action}（${action}）`,
+                }))}
+              />
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                处置理由（人工结论留痕）
+              </Text>
+              <Input.TextArea
+                aria-label="处置理由"
+                rows={3}
+                value={resolveRationale}
+                onChange={(event) => setResolveRationale(event.target.value)}
+              />
+            </div>
+            {resolveAction === 'provide_term' && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  规范名（留空 ⇒ 后端按观察名建新概念；本页不传别名清单）
+                </Text>
+                <Input
+                  aria-label="规范名"
+                  value={resolveCanonical}
+                  onChange={(event) => setResolveCanonical(event.target.value)}
+                />
+              </div>
+            )}
+            {resolveAction === 'manual_ast_patch' && REVIEW_SOURCES.includes(String(resolveTarget.source)) && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  人工改判结论
+                </Text>
+                <Select
+                  aria-label="人工改判结论"
+                  style={{ width: '100%' }}
+                  value={resolveVerdict}
+                  onChange={setResolveVerdict}
+                  options={[
+                    { value: 'pass', label: 'pass' },
+                    { value: 'fail', label: 'fail' },
+                    { value: 'unverifiable', label: 'unverifiable' },
+                  ]}
+                />
+              </div>
+            )}
+            {resolveAction === 'edit_source' && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  完整字段 JSON（④ 的写通道是既有人工修正 OCR 字段入口）
+                </Text>
+                <Input.TextArea
+                  aria-label="字段 JSON"
+                  rows={4}
+                  value={resolveFields}
+                  onChange={(event) => setResolveFields(event.target.value)}
+                />
+              </div>
+            )}
+            {actionError && <Alert type="error" showIcon message={actionError} />}
+          </Space>
+        )}
+      </Modal>
+
+      {/* ===== 整簇处置弹窗 ===== */}
+      <Modal
+        open={bulkCluster !== null}
+        title={bulkCluster ? `整簇处置 · ${bulkCluster.cluster_key.slice(0, 8)}` : '整簇处置'}
+        onCancel={() => setBulkCluster(null)}
+        onOk={() => void submitBulk()}
+        okText="提交整簇处置"
+        confirmLoading={submitting}
+        width={720}
+        destroyOnClose
+      >
+        {bulkCluster && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message={`后端前置条件：同 cluster / 同推荐动作 / 同风险等级 / 动作合法 / 全部 bulk_ready；任一条不符 ⇒ 409 且零写入`}
+              description="提交成功后本页只刷新投影、**不逐条自动重验**（N 条会放大成 N 次写）：需要重验请用单条的「处置」（自带重验分档）或「重跑审查」。"
+            />
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                勾选要处置的条目（可排除个例；少数派默认不勾选）
+              </Text>
+              <Checkbox.Group
+                style={{ display: 'block' }}
+                value={bulkSelected}
+                onChange={(values) => setBulkSelected(values as string[])}
+              >
+                <Space direction="vertical" size={4}>
+                  {bulkCluster.work_item_ids.map((id) => {
+                    const minority = bulkCluster.minority_work_item_ids.includes(id)
+                    return (
+                      <Checkbox key={id} value={id}>
+                        <Text code style={{ fontSize: 12 }}>
+                          {id}
+                        </Text>
+                        {minority && (
+                          <>
+                            <Tag color="orange" style={{ marginLeft: 8 }}>
+                              少数派
+                            </Tag>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              勾选将导致后端 409（推荐动作/风险与簇众数不一致）
+                            </Text>
+                          </>
+                        )}
+                      </Checkbox>
+                    )
+                  })}
+                </Space>
+              </Checkbox.Group>
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                动作（簇内共同允许动作，逐字）
+              </Text>
+              <Select
+                aria-label="整簇动作"
+                style={{ width: '100%' }}
+                placeholder="请手动选择动作"
+                value={bulkAction}
+                onChange={setBulkAction}
+                options={bulkCluster.common_actions.map((action) => ({
+                  value: action,
+                  label: `${ACTION_LABELS[action] || action}（${action}）`,
+                }))}
+              />
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                事务口径（后端 bulk_mode）
+              </Text>
+              <Radio.Group value={bulkMode} onChange={(event) => setBulkMode(event.target.value)}>
+                <Space direction="vertical" size={4}>
+                  <Radio value="all_or_nothing">
+                    all_or_nothing（默认）：前置条件全过才逐条写；①② 是真·单事务，④⑤⑥⑦
+                    的既有写入口内部提交 ⇒ **atomic=false**，失败时前面已提交的条目**不可回滚**
+                  </Radio>
+                  <Radio value="best_effort">best_effort：逐条写，失败逐条上报（不中断）</Radio>
+                </Space>
+              </Radio.Group>
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                整簇处置理由
+              </Text>
+              <Input.TextArea
+                aria-label="整簇处置理由"
+                rows={2}
+                value={bulkRationale}
+                onChange={(event) => setBulkRationale(event.target.value)}
+              />
+            </div>
+            {bulkError !== null && <BulkErrorAlert error={bulkError} />}
+          </Space>
+        )}
+      </Modal>
+    </div>
+  )
+}
+
+/** 409 的 `detail.details.items[]` 逐条渲染；事务口径**按 `atomic` 分派**（绝不替后端加"不可回滚"）。 */
+function BulkErrorAlert({ error }: { error: unknown }) {
+  const { items, atomic, committed } = bulkFailureDetails(error)
+  return (
+    <Alert
+      type="error"
+      showIcon
+      message="整簇处置被拒（后端 409，未发生新的写入）"
+      description={
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Text style={{ fontSize: 12 }}>{getErrorMessage(error)}</Text>
+          {items.map((entry, index) => (
+            <Text key={index} style={{ fontSize: 12 }}>
+              · {String(entry.work_item_id ?? '（簇级）')} → {String(entry.reason ?? '')}
+              {Array.isArray(entry.blockers) ? `（blockers: ${entry.blockers.join(', ')}）` : ''}
+            </Text>
+          ))}
+          {atomic !== undefined && <Text style={{ fontSize: 12 }}>atomic={String(atomic)}</Text>}
+          {/* 事务口径由后端的 atomic 决定：原子源（①②）中途失败 ⇒ 后端 message 已说"已整体回滚"，
+              此处**不得**再加"不可回滚"（两句话会直接打架） */}
+          {committed !== undefined &&
+            (atomic === true ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                atomic=true：后端已整体回滚（success 0 条）——committed_before_failure=
+                {String(committed)}，与后端 message 一致
+              </Text>
+            ) : atomic === false ? (
+              <Text type="danger" style={{ fontSize: 12 }}>
+                atomic=false：此前已提交 {String(committed)} 条，不可回滚（后端原文；非原子来源的既有
+                写入口内部提交）
+              </Text>
+            ) : (
+              <Text type="warning" style={{ fontSize: 12 }}>
+                committed_before_failure={String(committed)}（后端未返回 atomic ⇒ 本页不判断能否回滚）
+              </Text>
+            ))}
+        </Space>
+      }
+    />
+  )
+}

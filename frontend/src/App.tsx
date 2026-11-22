@@ -6,6 +6,7 @@ import ReviewPage from './pages/ReviewPage'
 import ResultsPage from './pages/ResultsPage'
 import DocTypesPage from './pages/DocTypesPage'
 import CheckIntentsPage from './pages/CheckIntentsPage'
+import ExceptionInboxPage from './pages/ExceptionInboxPage'
 import SettingsPage from './pages/SettingsPage'
 import ForbiddenPage from './pages/ForbiddenPage'
 import LoginPage from './pages/auth/LoginPage'
@@ -66,6 +67,14 @@ export function AppRoutes() {
             <Route path="/graph" element={<GraphPage />} />
             <Route path="/review" element={<ReviewPage />} />
             <Route path="/results" element={<ResultsPage />} />
+            <Route
+              path="/exceptions"
+              element={(
+                <RequirePermission permission="rules.view">
+                  <ExceptionInboxPage />
+                </RequirePermission>
+              )}
+            />
             <Route
               path="/settings"
               element={(

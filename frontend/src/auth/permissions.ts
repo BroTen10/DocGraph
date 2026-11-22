@@ -8,6 +8,8 @@ const TENANT_MENU_KEYS = [
   '/graph',
   '/review',
   '/results',
+  // Task E6.2：**必须追加在末尾** —— `homePathForRole()` 取首项，插到前面会改掉首页
+  '/exceptions',
 ] as const
 
 const PLATFORM_MENU_KEYS = [

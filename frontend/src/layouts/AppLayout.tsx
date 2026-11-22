@@ -21,6 +21,7 @@ import {
   ApartmentOutlined,
   CheckCircleOutlined,
   CheckSquareOutlined,
+  FileExclamationOutlined,
   FileSearchOutlined,
   FileTextOutlined,
   LogoutOutlined,
@@ -52,6 +53,9 @@ export const ALL_MENU_ITEMS = [
   { key: '/review', icon: <FileSearchOutlined />, label: '审查执行' },
   { key: '/results', icon: <CheckCircleOutlined />, label: '结果展示' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
+  // Task E6.2：例外收件箱（同类问题一次决策）。展示顺序取本数组；首页取
+  // TENANT_MENU_KEYS 首项，与本项无关 ⇒ 新增项一律追加在末尾。
+  { key: '/exceptions', icon: <FileExclamationOutlined />, label: '例外收件箱' },
 ]
 
 const pageTitleMap = Object.fromEntries(
