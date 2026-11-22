@@ -894,7 +894,7 @@ cases:
         - atomic_ref: 'rule.expense.policy#atomic.expense.usd_note_required'
           verdict: fail
           reason_code: remarks_missing
-          citation: {required: true, source: src.expense.invoice, page: 1, span_text_contains: '备注：合计金额见明细清单', bbox: [48.0, 129.4, 180.0, 142.6], bbox_tolerance: 3.0, raw: '备注：合计金额见明细清单', normalized: {text: 备注：合计金额见明细清单}, fact_status: present}
+          citation: {required: true, source: src.expense.invoice, page: 1, span_text_contains: '备注：合计金额见明细清单', bbox: [48.0, 129.4, 180.0, 142.6], bbox_tolerance: 3.0, raw: '备注：合计金额见明细清单', normalized: {text: 备注:合计金额见明细清单}, fact_status: present}
       metrics: {unexpected_pass: 0, escalated_expected: 0, citation_resolvable_rate: 1.0}
 
   - id: review.trade.complete
