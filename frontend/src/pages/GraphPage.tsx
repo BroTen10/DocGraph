@@ -23,7 +23,7 @@ import {
   ThunderboltOutlined, FileTextOutlined, ClockCircleOutlined,
   BulbOutlined, NodeIndexOutlined, ApartmentOutlined,
 } from '@ant-design/icons'
-import { graphApi, getErrorMessage, isFormValidationError, rulesApi } from '../api/client'
+import { graphApi, getErrorDetail, getErrorMessage, isFormValidationError, rulesApi } from '../api/client'
 import type { BadgeProps } from 'antd'
 import type { GraphData, GraphEdge, GraphBuildTaskStatus, GraphNode, GraphOntology, Rule, RuleSnapshot } from '../types'
 import GraphView from '../components/GraphView'
@@ -59,6 +59,34 @@ function editableGraphProperties(
   )
 }
 
+/**
+ * E3.2：版本化（V2）图谱的 graph_id 前缀（`rule_graph_projector.graph_id_for_version`）。
+ * 这类图由 RuleSetVersion 纯函数派生 ⇒ 只读；修改必须回到 Finding / Resolution / 新版本。
+ */
+const VERSIONED_GRAPH_ID_PREFIX = 'rule_set_version:'
+
+/** 图谱是否只读（优先用后端字段，字段缺失时按 graph_id 前缀兜底） */
+export function isGraphReadOnly(graph: GraphData | null | undefined): boolean {
+  if (!graph) return false
+  if (typeof graph.graph_read_only === 'boolean') return graph.graph_read_only
+  return typeof graph.graph_id === 'string' && graph.graph_id.startsWith(VERSIONED_GRAPH_ID_PREFIX)
+}
+
+/**
+ * 编辑失败的文案：403 `v2_graph_readonly` 的 detail 带 `hint`（改图方向的指引），
+ * 必须原样透出，否则用户只看到"保存失败"而不知道下一步该做什么。
+ */
+export function graphEditErrorMessage(e: unknown, fallback: string): string {
+  const detail = getErrorDetail(e)
+  if (detail && typeof detail === 'object') {
+    const record = detail as { error?: unknown; hint?: unknown }
+    if (record.error === 'v2_graph_readonly' && typeof record.hint === 'string') {
+      return record.hint
+    }
+  }
+  return getErrorMessage(e, fallback)
+}
+
 /** 构建任务状态颜色（antd Badge 预设状态色） */
 const BUILD_STATUS_COLOR: Record<string, NonNullable<BadgeProps['status']>> = {
   running: 'processing',
@@ -80,6 +108,10 @@ export default function GraphPage() {
   const canManageGraph = hasPermission('graph.manage')
   // 图谱数据
   const [graph, setGraph] = useState<GraphData | null>(null)
+  // E3.2：版本化（V2）图谱只读——后端会以 403 `v2_graph_readonly` 兜底，
+  // 前端在这里先给出明确状态（禁用编辑入口 + 横幅说明），而不是让用户点了才失败。
+  const graphReadOnly = useMemo(() => isGraphReadOnly(graph), [graph])
+  const canEditGraph = canManageGraph && !graphReadOnly
   const [ontology, setOntology] = useState<GraphOntology | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -262,6 +294,10 @@ export default function GraphPage() {
   // ============ 图谱编辑（保留原有功能） ============
   const openEditNode = (nodeName: string) => {
     if (!canManageGraph) return
+    if (graphReadOnly) {
+      message.info('版本化图谱只读：修改规则请走 Finding / 处置 / 新版本发布')
+      return
+    }
     const node = graph?.nodes.find((n) => n.name === nodeName)
     if (!node) return
     setEditTarget({ kind: 'node', name: nodeName })
@@ -277,6 +313,10 @@ export default function GraphPage() {
 
   const openEditEdge = (source: string, target: string) => {
     if (!canManageGraph) return
+    if (graphReadOnly) {
+      message.info('版本化图谱只读：修改规则请走 Finding / 处置 / 新版本发布')
+      return
+    }
     const edge = graph?.edges.find((e) => e.source === source && e.target === target)
     if (!edge) return
     setSelectedEdge(edge)
@@ -292,7 +332,7 @@ export default function GraphPage() {
   }
 
   const saveEdit = async () => {
-    if (!canManageGraph) return
+    if (!canEditGraph) return
     if (!graph || !editTarget) return
     try {
       const values = await editForm.validateFields()
@@ -317,12 +357,12 @@ export default function GraphPage() {
       message.success('已更新并写入 Neo4j')
     } catch (e) {
       if (isFormValidationError(e)) return
-      message.error('保存失败: ' + getErrorMessage(e))
+      message.error('保存失败: ' + graphEditErrorMessage(e, '保存失败'))
     }
   }
 
   const deleteSelected = async () => {
-    if (!canManageGraph) return
+    if (!canEditGraph) return
     if (!graph) return
     try {
       const edits: any[] = []
@@ -335,18 +375,18 @@ export default function GraphPage() {
       setSelectedEdge(null)
       message.success('已删除')
     } catch (e) {
-      message.error('删除失败: ' + getErrorMessage(e))
+      message.error('删除失败: ' + graphEditErrorMessage(e, '删除失败'))
     }
   }
 
   const confirmGraph = async () => {
-    if (!canManageGraph) return
+    if (!canEditGraph) return
     if (!graph) return
     try {
       await graphApi.confirm(graph.graph_id, [])
       message.success('已确认生效')
     } catch (e) {
-      message.error('确认失败: ' + getErrorMessage(e))
+      message.error('确认失败: ' + graphEditErrorMessage(e, '确认失败'))
     }
   }
 
@@ -382,13 +422,43 @@ export default function GraphPage() {
               刷新图谱
             </Button>
             {canManageGraph && (
-              <Popconfirm title="确认将当前图谱写入 Neo4j 生效？" onConfirm={confirmGraph}>
-                <Button icon={<CheckCircleOutlined />}>确认生效</Button>
-              </Popconfirm>
+              <Tooltip
+                title={
+                  graphReadOnly
+                    ? '版本化图谱只读：由 RuleSetVersion 派生，修改请发布新版本'
+                    : undefined
+                }
+              >
+                <Popconfirm
+                  title="确认将当前图谱写入 Neo4j 生效？"
+                  onConfirm={confirmGraph}
+                  disabled={graphReadOnly}
+                >
+                  <Button icon={<CheckCircleOutlined />} disabled={graphReadOnly}>
+                    确认生效
+                  </Button>
+                </Popconfirm>
+              </Tooltip>
             )}
           </Space>
         }
       />
+
+      {graphReadOnly && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="版本化图谱（只读）"
+          description={
+            <span>
+              该图谱由某个 RuleSetVersion 派生（graph_id 以 <Text code>rule_set_version:</Text> 开头），
+              不接受人工编辑。修改规则请走 Finding / 处置 / 新版本发布，再对发布结果执行
+              reconcile 重放。
+            </span>
+          }
+        />
+      )}
 
       <Row gutter={16}>
         {/* 左侧：图谱可视化 */}
@@ -567,7 +637,7 @@ export default function GraphPage() {
                       onEditNode={() => selectedNodeName && openEditNode(selectedNodeName)}
                       onEditEdge={() => selectedEdge && openEditEdge(selectedEdge.source, selectedEdge.target)}
                       onDelete={deleteSelected}
-                      canEdit={canManageGraph}
+                      canEdit={canEditGraph}
                     />
                   ),
                 },

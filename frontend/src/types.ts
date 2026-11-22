@@ -427,6 +427,10 @@ export interface GraphData {
   edges: GraphEdge[]
   node_count: number
   edge_count: number
+  /** E3.2：版本化（V2）图谱只读——修改必须回到 Finding / Resolution / 新版本发布 */
+  graph_read_only?: boolean
+  /** E3.2：版本图所属的 RuleSetVersion（legacy 快照图为空） */
+  version_id?: string | null
 }
 
 /** 批次 10 Phase D：图谱本体层（文档类型/检查意图/规则） */
