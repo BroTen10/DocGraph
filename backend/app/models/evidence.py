@@ -213,6 +213,60 @@ CANDIDATE_ORIGINS: tuple[str, ...] = (
 #: 裁决主体（LLM 优先 / 人只处理 LLM 判不了的 / 系统做确定性收尾）。
 DECIDER_TYPES: tuple[str, ...] = ("llm", "human", "system")
 
+#: 质量门 anomaly 码的**单一词表**（Task E4.3）。
+#:
+#: 前四码 = 黄金集 ``expect.quality_anomalies`` 的四码（**一个不改**；
+#: ``tests/test_evidence_quality_gate.py`` 从 manifest **实测**它们的 severity，不手抄）；
+#: 后九码是**通用形态码**（绝不复用四码语义，也绝不含业务词表）：
+#:
+#: - ``page_missing`` / ``render_missing`` / ``render_geometry_unknown``：门① 页与渲染完整性；
+#: - ``blank_region`` / ``text_coverage_gap``：门② 空白与文本覆盖（相对同文档中位数）；
+#: - ``token_coverage_gap`` / ``token_value_mismatch``：门③ 本地 OCR 与 VLM 的关键 token 差异；
+#: - ``low_confidence_region``：门④ 低置信 span 占比；
+#: - ``same_page_value_conflict``：门⑤ 同页多值（多页异值用黄金码 ``multi_page_value_conflict``）。
+#:
+#: **未登记的码**由门一律降级为 ``info`` 且**只计数**（不进 ``anomalies[]``，决策强制
+#: ``awaiting_evidence``）⇒ 新码零改动生效（照 E2.3 先例；E4.5 / E5 可直接发新码）。
+QUALITY_ANOMALY_CODES: tuple[str, ...] = (
+    "truncated_region",
+    "unprocessed_region",
+    "low_legibility",
+    "multi_page_value_conflict",
+    "page_missing",
+    "render_missing",
+    "render_geometry_unknown",
+    "blank_region",
+    "text_coverage_gap",
+    "token_coverage_gap",
+    "token_value_mismatch",
+    "low_confidence_region",
+    "same_page_value_conflict",
+)
+
+#: 质量门**决策**三值。``ready`` 只在"门跑过 ∧ 基础数据齐 ∧ 无异常"时出现；
+#: 任何"缺失类"结论（缺页/缺图/几何未知/未处理/截断/token 无覆盖/未登记码）一律
+#: ``awaiting_evidence``（**"没查过"绝不报 ready**），冲突类走 ``attention`` 交 E5.4。
+QUALITY_DECISIONS: tuple[str, ...] = ("ready", "attention", "awaiting_evidence")
+
+#: 质量门"**基础数据不全**"原因码（唯一来源；任一存在 ⇒ ``gate_ran=False`` ⇒
+#: 决策强制 ``awaiting_evidence``）。它们描述的是"没查过 / 查不了"，不是"票面没有"。
+#:
+#: ``token_comparison_not_evaluated``（E4.3 修订）：本地页**存在关键 token** 却没有
+#: VLM 侧比较基线（既没由调用方传入、也无法从投影回填）⇒ 门③ 这一页**没查过**，
+#: 必须等证据，**绝不**因为"没报案"就回落 ``ready``。
+QUALITY_INCOMPLETE_REASONS: tuple[str, ...] = (
+    "page_count_unknown",
+    "run_not_terminal",
+    "pages_incomplete",
+    "image_unreadable",
+    "gate_error",
+    "token_comparison_not_evaluated",
+)
+
+#: ``token_gaps[].fact_state`` 允许的唯一取值：门③ 只能说"没查到"，
+#: **绝不能**说"票面没有"（``absent`` 是 E5 裁决的事，Q8）。
+QUALITY_TOKEN_GAP_FACT_STATE: str = "not_found"
+
 #: 版本来源（沿用 ``rule_lifecycle.VERSION_SOURCES`` 的口径）。
 REVISION_INGEST_SOURCES: tuple[str, ...] = (
     "native_text",
@@ -1737,6 +1791,10 @@ __all__ = [
     "PAGE_RENDER_KINDS",
     "PLAN_STATUSES",
     "PROJECTION_DRIFT_KEY_NORMALIZED",
+    "QUALITY_ANOMALY_CODES",
+    "QUALITY_DECISIONS",
+    "QUALITY_INCOMPLETE_REASONS",
+    "QUALITY_TOKEN_GAP_FACT_STATE",
     "REGISTERED_PROJECTION_WRITERS",
     "REVISION_INGEST_SOURCES",
     "RISK_LEVELS",

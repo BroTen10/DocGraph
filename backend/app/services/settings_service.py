@@ -562,6 +562,65 @@ KNOBS: dict[str, dict] = {
         "max": 100,
         "step": 1,
     },
+    # ===== Task E4.3：基础 OCR 覆盖与质量门（四个阈值，**不进幂等键**）=====
+    "evidence.quality_coverage_ratio": {
+        "label": "页文本覆盖率下限（相对同文档中位数）",
+        "group": "证据质量门",
+        "description": (
+            "页覆盖率 = span 包围盒并集面积 / 页面积。低于**同文档其它页覆盖率中位数**的"
+            "该倍数时产出一条 text_coverage_gap（warning）。判据是相对量：单页文档、"
+            "几何未知页（如 DOCX 无横向几何）直接跳过，绝不拿绝对值硬套。"
+            "只影响事后纯函数重算，不参与任何幂等键。"
+        ),
+        "kind": "number",
+        "default": 0.25,
+        "min": 0,
+        "max": 1,
+        "step": 0.05,
+    },
+    "evidence.quality_low_conf_span_ratio": {
+        "label": "低置信 span 占比阈值",
+        "group": "证据质量门",
+        "description": (
+            "一页里置信度低于 0.5 的 span 占**有置信度** span 的比例达到该值时产出"
+            " low_confidence_region（warning，还需同时满足最小条数）。置信度全为 NULL 的页"
+            "不参与统计（不知道就不判，绝不伪造低置信）。不参与任何幂等键。"
+        ),
+        "kind": "number",
+        "default": 0.30,
+        "min": 0,
+        "max": 1,
+        "step": 0.05,
+    },
+    "evidence.quality_low_conf_span_min": {
+        "label": "低置信 span 最小条数",
+        "group": "证据质量门",
+        "description": (
+            "低置信 span 少于一页内该条数时不报（避免一两条噪声触发告警）。"
+            "与占比阈值**同时**满足才产出 low_confidence_region。不参与任何幂等键。"
+        ),
+        "kind": "number",
+        "default": 3,
+        "min": 1,
+        "max": 10000,
+        "step": 1,
+    },
+    "evidence.quality_token_gap_min": {
+        "label": "关键 token 无覆盖最小条数",
+        "group": "证据质量门",
+        "description": (
+            "本地 OCR 在 raster / embedded_image 页上抽出的关键 token（日期、带小数/千分位/"
+            "币种邻接/百分号的数字、币种）中，VLM 原文与该页字段原文都没有覆盖的条数达到该值"
+            "时产出一条 token_coverage_gap（warning）⇒ 决策强制 awaiting_evidence，"
+            "**绝不**报 ready（目标是发现「本地 OCR 看到了、VLM 与字段都没返回」）。"
+            "不参与任何幂等键。"
+        ),
+        "kind": "number",
+        "default": 1,
+        "min": 1,
+        "max": 10000,
+        "step": 1,
+    },
     # ===== Task E0.3：实验特性（十个四态开关 + 横切配置 + 规则集名单） =====
     **MODE_KNOBS,
     **PIPELINE_KNOBS,
