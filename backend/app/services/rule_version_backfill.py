@@ -208,11 +208,15 @@ _METRIC_REASON_BY_STATE: dict[str, str] = {
 #: E3.4 追加第四项：``graph_projection_comparisons.rule_set_version_id``（复合外键
 #: ``NO ACTION DEFERRED`` 引用 ``rule_set_versions``）——双图对比结论按版本落库后，
 #: 已被对比的版本同样"被引用"，删除时必须报 409 而不是撞 FK 变 500。
+#: E4.1（R6，E3.4 遗留缺陷）：``extraction_plans.rule_set_version_id``（复合外键
+#: ``NO ACTION DEFERRED`` 引用 ``rule_set_versions``）——抽取计划是"某个版本 × 某个
+#: planner 版本"的可复现事实，被计划引用的版本同样不允许删除。
 REFERENCE_PROBES: tuple[tuple[str, str], ...] = (
     ("review_tasks", "rule_set_version_id"),
     ("review_tasks", "graph_projection_id"),
     ("rule_graph_projections", "rule_set_version_id"),
     ("graph_projection_comparisons", "rule_set_version_id"),
+    ("extraction_plans", "rule_set_version_id"),
 )
 
 #: E1.4 新增的 3 个审计动作（沿用 ``rule_lifecycle.<entity>.<verb>`` 命名，不新增枚举值域）。
@@ -424,6 +428,11 @@ class VersionReferenceReport:
     parent_of_version_ids: tuple[uuid.UUID, ...]
     superseded_by_version_ids: tuple[uuid.UUID, ...]
     graph_projection_ids: tuple[uuid.UUID, ...]
+    #: E3.4 遗留缺陷修复：两张**同样以 NO ACTION DEFERRED 引用版本**的表此前只探测
+    #: 不查询 ⇒ 被它们引用的版本会被判"未引用"，删除时撞 FK 变 500 而不是干净的 409。
+    graph_projection_comparison_ids: tuple[uuid.UUID, ...]
+    #: E4.1：``extraction_plans.rule_set_version_id``（计划是"版本 × planner"的可复现事实）
+    extraction_plan_ids: tuple[uuid.UUID, ...]
     probes: dict[str, bool]
     referenced: bool
 
@@ -1974,6 +1983,8 @@ def find_version_references(
     **诚实声明**：``probes`` 记录**探测到的事实**——E3.3 起 ``review_tasks`` 的两列与
     ``rule_graph_projections.rule_set_version_id`` 都存在，三个维度都参与引用判定；
     探测不到的维度仍如实记 ``False`` 并计 0（那是"未检查到"，**不是"检查通过"**）。
+    E4.1（R6）：补上 ``graph_projection_comparisons``（E3.4 有 probe 无 query 的遗留缺陷）
+    与 ``extraction_plans`` 两条查询——只探测不查询会让 409 退化成撞 FK 的 500。
     另有版本自引用 FK（``parent_version_id`` / ``superseded_by_version_id``，NO ACTION DEFERRED）。
     """
 
@@ -1997,6 +2008,22 @@ def find_version_references(
         graph_projection_ids = _rows_referencing_version(
             db, table="rule_graph_projections", tenant_id=tenant_id, version_id=version_id
         )
+    # E3.4 遗留缺陷：探测到了列却没查 ⇒ 仅被对比结论引用的版本被判"未引用"（删除时
+    # 撞复合外键变 500，而不是干净的 409 referenced_by_review_task）。
+    graph_projection_comparison_ids: tuple[uuid.UUID, ...] = ()
+    if probes.get("graph_projection_comparisons.rule_set_version_id"):
+        graph_projection_comparison_ids = _rows_referencing_version(
+            db,
+            table="graph_projection_comparisons",
+            tenant_id=tenant_id,
+            version_id=version_id,
+        )
+    # E4.1：同上，抽取计划按版本落库同样构成"被引用"。
+    extraction_plan_ids: tuple[uuid.UUID, ...] = ()
+    if probes.get("extraction_plans.rule_set_version_id"):
+        extraction_plan_ids = _rows_referencing_version(
+            db, table="extraction_plans", tenant_id=tenant_id, version_id=version_id
+        )
 
     parent_of = tuple(
         db.execute(
@@ -2018,7 +2045,14 @@ def find_version_references(
         .scalars()
         .all()
     )
-    referenced = bool(review_task_ids or graph_projection_ids or parent_of or superseded_by)
+    referenced = bool(
+        review_task_ids
+        or graph_projection_ids
+        or graph_projection_comparison_ids
+        or extraction_plan_ids
+        or parent_of
+        or superseded_by
+    )
     return VersionReferenceReport(
         version_id=version_id,
         status=version.status,
@@ -2028,6 +2062,8 @@ def find_version_references(
         parent_of_version_ids=parent_of,
         superseded_by_version_ids=superseded_by,
         graph_projection_ids=graph_projection_ids,
+        graph_projection_comparison_ids=graph_projection_comparison_ids,
+        extraction_plan_ids=extraction_plan_ids,
         probes=probes,
         referenced=referenced,
     )
@@ -2064,7 +2100,8 @@ def delete_backfill_version(
 
     拒绝条件：``source != "legacy_backfill"``（``source_mismatch``）；
     ``status in ('published','superseded')`` 且 ``include_published=False``（``version_frozen``）；
-    被其它版本 / 任务 / 图谱投影引用（``referenced_by_review_task``）。
+    被其它版本 / 任务 / 图谱投影 / 双图对比结论 / 抽取计划引用
+    （``referenced_by_review_task``）。
     """
 
     with rule_lifecycle_maintenance(db):
@@ -2104,6 +2141,12 @@ def delete_backfill_version(
                     ],
                     "graph_projection_ids": [
                         str(item) for item in report.graph_projection_ids
+                    ],
+                    "graph_projection_comparison_ids": [
+                        str(item) for item in report.graph_projection_comparison_ids
+                    ],
+                    "extraction_plan_ids": [
+                        str(item) for item in report.extraction_plan_ids
                     ],
                 },
             )

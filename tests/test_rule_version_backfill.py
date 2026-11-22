@@ -1396,11 +1396,124 @@ def test_g26_reference_probe_reports_schema_honestly(env: SimpleNamespace) -> No
     assert report.referenced == bool(
         report.review_task_ids
         or report.graph_projection_ids
+        or report.graph_projection_comparison_ids
+        or report.extraction_plan_ids
         or report.parent_of_version_ids
         or report.superseded_by_version_ids
     )
     assert report.status == "published" and report.published is True
     assert report.source == backfill.BACKFILL_SOURCE
+
+
+def test_g42_extraction_plan_reference_blocks_delete(env: SimpleNamespace) -> None:
+    """E4.1（R6）：只被 ``extraction_plans`` 引用的版本也必须给 409 语义，而不是撞 FK 的 500。
+
+    修复前 ``REFERENCE_PROBES`` 有这个探测、``_build_version_reference_report`` 却
+    **没有对应查询** ⇒ ``report.referenced`` 为假 ⇒ 删除走到真正 DELETE 时撞
+    ``fk_extraction_plans_version_tenant``（NO ACTION DEFERRED）→ 500。
+    """
+
+    from app.models import ExtractionPlan
+
+    with session_for(env.tenant_id) as db:
+        rule_set = new_rule_set(db, env.tenant_id, prefix="plan-ref")
+        seed_rules(db, rule_set)
+        db.commit()
+        rule_set_id = rule_set.id
+    unit = run_backfill(env.tenant_id, rule_set_id)
+
+    with session_for(env.tenant_id) as db:
+        plan = ExtractionPlan(
+            tenant_id=env.tenant_id,
+            rule_set_version_id=unit.version_id,
+            schema_version="1.0",
+            planner_version="evidence_planner/1",
+        )
+        db.add(plan)
+        db.commit()
+        plan_id = plan.id
+
+    with session_for(env.tenant_id) as db:
+        report = backfill.find_version_references(
+            db, tenant_id=env.tenant_id, version_id=unit.version_id
+        )
+        assert report.probes["extraction_plans.rule_set_version_id"] is True
+        assert report.extraction_plan_ids == (plan_id,)
+        assert report.referenced is True
+
+        with pytest.raises(lc.LifecycleValidationError) as excinfo:
+            backfill.delete_backfill_version(
+                db,
+                tenant_id=env.tenant_id,
+                version_id=unit.version_id,
+                include_published=True,  # 越过"已发布冻结"闸门，验证"被引用"闸门
+            )
+        assert excinfo.value.code == "referenced_by_review_task"  # 409 语义，不是 500
+        assert excinfo.value.details["extraction_plan_ids"] == [str(plan_id)]
+        db.rollback()
+
+    # 版本仍在（拒绝删除没有副作用）
+    assert rule_set_counts(env.tenant_id, rule_set_id)["versions"] == 1
+
+
+def test_g43_comparison_reference_blocks_delete(env: SimpleNamespace) -> None:
+    """E4.1（R6）：E3.4 遗留缺陷——``graph_projection_comparisons`` 有 probe 无 query。"""
+
+    from app.models import GraphProjectionComparison, RuleGraphProjection
+
+    with session_for(env.tenant_id) as db:
+        rule_set = new_rule_set(db, env.tenant_id, prefix="compare-ref")
+        seed_rules(db, rule_set)
+        db.commit()
+        rule_set_id = rule_set.id
+    unit = run_backfill(env.tenant_id, rule_set_id)
+
+    with session_for(env.tenant_id) as db:
+        graph_id = f"rule_set_version:{uuid.uuid4().hex}"
+        projection = RuleGraphProjection(
+            tenant_id=env.tenant_id,
+            rule_set_id=rule_set_id,
+            rule_set_version_id=unit.version_id,
+            graph_id=graph_id,
+            projector_version="rule_graph_projector/1",
+            content_hash=hashlib.sha256(str(uuid.uuid4()).encode()).hexdigest(),
+            projection_hash=hashlib.sha256(str(uuid.uuid4()).encode()).hexdigest(),
+            status="projected",
+        )
+        db.add(projection)
+        db.flush()
+        comparison = GraphProjectionComparison(
+            tenant_id=env.tenant_id,
+            rule_set_id=rule_set_id,
+            rule_set_version_id=unit.version_id,
+            graph_id=graph_id,
+            projector_version="rule_graph_projector/1",
+            gate_status="passed",
+            manifest_digest=hashlib.sha256(str(uuid.uuid4()).encode()).hexdigest(),
+            report_hash=hashlib.sha256(str(uuid.uuid4()).encode()).hexdigest(),
+        )
+        db.add(comparison)
+        db.commit()
+        comparison_id = comparison.id
+
+    with session_for(env.tenant_id) as db:
+        report = backfill.find_version_references(
+            db, tenant_id=env.tenant_id, version_id=unit.version_id
+        )
+        assert report.probes["graph_projection_comparisons.rule_set_version_id"] is True
+        assert comparison_id in report.graph_projection_comparison_ids
+        assert report.referenced is True
+
+        with pytest.raises(lc.LifecycleValidationError) as excinfo:
+            backfill.delete_backfill_version(
+                db,
+                tenant_id=env.tenant_id,
+                version_id=unit.version_id,
+                include_published=True,
+            )
+        assert excinfo.value.code == "referenced_by_review_task"
+        assert str(comparison_id) in excinfo.value.details["graph_projection_comparison_ids"]
+        db.rollback()
 
 
 def test_g27_delete_refuses_non_backfill_source(env: SimpleNamespace) -> None:
