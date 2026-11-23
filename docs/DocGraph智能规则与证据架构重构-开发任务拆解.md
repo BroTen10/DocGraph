@@ -2441,6 +2441,49 @@ intent 需要证据
 
 ---
 
+>
+> **完成记录（2026-11-23）**：commit `a70906c`（后端）、`9357a4b`（前端）。
+> 改 `exception_inbox_service.py`、`review_service.py`、`result_meta.py`、`schemas/review.py`、`schemas/exception_inbox.py`、
+> `routers/reviews.py`、`routers/exceptions.py`；新增 `tests/test_review_escalation_projection.py`（48）。
+> 前端新增 `components/ReviewEscalationCard.tsx` 与两个测试文件。
+> **零 schema 迁移、零新表/列/索引、零新 mode 键、零新提示词键、零新依赖**。
+> 全量：后端 **2163 passed / 15 skipped**（E6.5 前 2115/15，**+48 全部新增**）；前端 **283 tests**；`npm run build` 通过。
+> **`git diff --name-only -- tests` = 0 ⇒ 既有测试文件零改动**（本任务把它当成硬约束，从而保住了"off 逐键冻结"的可信度）。
+> 独立 Reviewer 结论：**有条件通过**（1 项阻塞已修）。
+>
+> **现状取证（含两处任务书口径更正 + 一个真 bug）**：① `_UNEXTRACTABLE_PATTERN` **在后端**不在前端；
+> ② 仓库**没有 `ResultStatusFlow` 类**；③ **"分轴"今天已经存在** —— `result` 与 `status` 是**两根独立列 + 两个独立 PATCH 参数**，
+> **缺的只是展示**；④ **五分类与 E6.1 收件箱三桶的实际归属是 ①=⑤、②③=⑦、④=⑥**。
+>
+> **关键设计**：**分类只有一份定义**（与 `review_signal` 同文件同词表）；**只做"同一投影的第二视图"**（写通道仍唯一一条，
+> **本页零新增关闭入口**）；**`pass` 也能入队**（`escalate_result` 保留确定性 `pass` 并标复核 ⇒ **这正是"需人复核"，不能一并过滤掉**）；
+> **不改存储词表**，**`acknowledged`/`verified_closed` 本轮不出现**（**没有可如实映射的数据，硬映射就是撒谎**，
+> 与 E6.4 否决 `exit_condition` 同一理由），**绝不把 `closed` 显示成"已验证关闭"**。
+> **④ 的 `applicability` 逐字放在纠正 context 最前** —— 因为 `judge_corrections_digest` **默认只取 60 字符**，
+> 放末尾会被截掉 ⇒ **那就是死数据**（审查者**独立证实**该截断）。
+>
+> **审查打回的 1 项阻塞 —— 正是我在 Q7/R7 里点名要防的乐观化场景**：
+> **`queue_size=0` 时 R7「未入队 ≠ 已自动处理」横幅整块消失**（早返回在横幅之前）⇒ 审查者探针实测
+> `queue_size=0 / unverifiable_not_queued=5` 时正文只有「本任务没有需要人决策的审查项」，
+> **而 legacy 缺件任务极常见**。已把横幅移到早返回之前，并让**默认轴在"有队列或有未入队 unverifiable"时也落在该轴**，
+> 补 `queue_size=0` 用例。
+> 另修 5 项：**拼错的 `applicabilty` 被静默忽略（200 且零写入）⇒ 请求体 `extra="forbid"` ⇒ 422**；
+> **删掉零消费者的 item 级 `escalation_class` 副本**；`unverifiable_not_queued` **计数口径与文案改为同义**；
+> **卡片不再做任何"类名 == …"判断**（只信后端 `writable`，**承重反证**：换成不认识的类名 + `writable=true` ⇒ 表单照样渲染）；
+> 用户可见文案里的**字面反引号与 `**`** 已去。
+> **顺手修一个真 bug（R10）**：局部 `const statusLabel` **遮蔽**模块级任务状态表 ⇒ **任务状态恒显示英文**；
+> 审查者给出修前/修后对照（`completed` → **已完成**），问题状态未被改坏。
+>
+> **如实登记**：两页"成员集合双向一致"**只在小数据下成立**（`_filter_results` 的去重/合并发生在**投影之前**
+> ⇒ 本页是**可见行**、收件箱是 **DB 行**，**同一行身份也会漏**；已在投影 docstring 注明前置过滤）；
+> **`MODE_BRANCH_ALLOWED` 守卫清单不完整**（`exception_inbox_service.py` **从 HEAD 起就不在该表内**，
+> 非绕过，但需补 ⇒ 登记 **E8/一次允许改既有测试的任务**）；
+> `applicability` 放最前**挤掉了规则摘要**（取舍正确：人的输入优先于模型上下文，建议 **E7.1** 评估独立一行或放大 `context_chars`）；
+> **R1 只完成一半**（API 已有 `applicability`，收件箱 `manual_ast_patch` 表单**尚未收集** ⇒ 从收件箱改判仍丢适用范围）；
+> `rulesConfirmSurface.test.ts` 里指向 **E6.5** 的退役登记**已过期**（E6.5 **正确地未执行**：Sunset `2026-12-31` 未到 + 默认 `off`）；
+> 前端全量存在**已知超时型 flake**（`OntologyAliasReadonly` 单跑 26.4s 通过，余量仅 12%；E6.3 已登记"改为一次性 change/paste"）。
+>
+> **本任务消除了一处本可登记的偏离**：前端原会"切任务重置轴"，实现者已改回 HEAD 行为（**只有用户从未点过轴时才由数据决定默认轴**）⇒ 无需登记。
 # Epic E7：修正知识生命周期
 
 ## Task E7.1：升级 Correction Event 数据模型
