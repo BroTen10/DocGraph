@@ -48,7 +48,7 @@ class RefactorMetricEvent(TenantOwnedMixin, Base):
         server_default=text("'legacy-v1'"),
         default="legacy-v1",
     )
-    # 阶段：import / graph / ocr / review / human
+    # 阶段：import / graph / ocr / review / human / learning（E7.2 增加 learning）
     stage: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
     # 事件类型：import_summary / graph_summary / ... （见 refactor_metrics.EVENT_TYPES）
     event_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)

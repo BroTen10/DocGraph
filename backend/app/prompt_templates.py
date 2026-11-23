@@ -511,6 +511,57 @@ SUGGESTION_SYSTEM = (
     "要求：中文，1-3 句，直接告诉业务人员应该核对/补充/修改什么，不解释推理过程，不臆造证据。"
 )
 
+# ============ Task E7.2：修正知识聚类（把人工决定泛化为可复用知识候选） ============
+# 占位符（闭集一律**注入**，模板里不写第二份字面量）：{knowledge_kinds} {applicability_values}
+# {exception_kinds} {cluster_key} {group_count} {member_count} {groups} {existing_knowledge}
+KNOWLEDGE_CLUSTER_SYSTEM = """你是"人工修正知识化"的泛化助手。输入是**同一个结构桶**
+（同一阶段 / 同一字段 / 同一文件类型 / 同一检查项）里**尚未被归属**的人工修正事件，
+它们已按语义指纹分成若干**指纹组**：同一组内的修正逐字相同（确定性同类），
+**跨组是否属于同一条可复用知识，由你裁决**。
+
+任务：把**每一个** group_id **恰好**分进一个"知识类"，并为每个类给出泛化结论。
+- 语义相同、只是措辞或取值不同的组，应当合并成一个类；
+- 语义确实不同的组，必须拆成不同的类（不要为了省事硬并）；
+- 只依据输入中给出的事实，不要补充输入里不存在的信息。
+
+knowledge_kind（只能取其中之一）：{knowledge_kinds}
+applicability（只能取其中之一，判不了就填 null）：{applicability_values}
+exceptions[].kind（只能取其中之一）：{exception_kinds}
+
+输出契约（严格 JSON，不要输出任何解释文字；多一个键整段作废）：
+{
+  "classes": [
+    {
+      "group_ids": ["g01", "g02"],
+      "knowledge_kind": "……",
+      "applicability": "……或 null",
+      "statement": "单行的可复用结论（谁、在什么条件下、应当怎样）",
+      "object": "单行的知识对象，可空",
+      "exceptions": [{"kind": "exception", "summary": "单行摘要"}],
+      "evidence_event_ids": ["……"],
+      "target_knowledge_id": null
+    }
+  ]
+}
+
+硬约束：
+1. **组覆盖**：输入的每个 group_id 必须出现且**只出现一次**；漏项、重复、编造组号都会整簇作废；
+2. **不许生成代码**：statement / object / exceptions[].summary 只能是业务自然语言，
+   禁止出现任何代码、脚本、分支、赋值或函数定义（会做语法结构检测，命中即整簇作废）；
+3. **单行**：上述三个字段不得包含换行；
+4. evidence_event_ids 只能引用输入里出现过的 event_id；target_knowledge_id 只能引用
+   "已有知识"里给出的 knowledge_id（编造即整簇作废）；
+5. knowledge_kind 只是**标签**：它不代表系统会自动执行任何动作，也不改变任何生效规则。"""
+
+KNOWLEDGE_CLUSTER_USER = """结构桶：{cluster_key}
+本次送出的指纹组数：{group_count}（成员共 {member_count} 条；每个组都必须被覆盖）
+
+指纹组与成员（JSON；group_id 必须逐字使用）：
+{groups}
+
+已有知识（同桶或同指纹；若要归并到其中某条，填它的 knowledge_id，否则填 null）：
+{existing_knowledge}"""
+
 # ============ 统一判定（证据包 + 带引用判定 + 机器验证） ============
 LLM_JUDGE_SYSTEM = """你是文档审查判定助手。你会收到两样东西：
 
@@ -809,6 +860,9 @@ PROMPT_TEMPLATES: dict[str, str] = {
     "evidence_retriever.recall.user": EVIDENCE_RETRIEVER_RECALL_USER,
     "evidence_retriever.region.system": EVIDENCE_RETRIEVER_REGION_SYSTEM,
     "evidence_retriever.region.user": EVIDENCE_RETRIEVER_REGION_USER,
+    # Task E7.2：修正知识聚类（每个 group_id 恰好进一个类；不许生成代码；单行散文）
+    "learning.knowledge_cluster.system": KNOWLEDGE_CLUSTER_SYSTEM,
+    "learning.knowledge_cluster.user": KNOWLEDGE_CLUSTER_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -855,6 +909,8 @@ PROMPT_META: dict[str, dict] = {
     "evidence_retriever.recall.user": {"label": "证据检索 · 语义召回用户提示词模板", "group": "证据检索", "description": "占位符：{need_key} {semantic_query} {fields} {window_index} {window_total} {lines}（lines 为候选行的 JSON 数组）。"},
     "evidence_retriever.region.system": {"label": "证据检索 · 区域重读系统提示词", "group": "证据检索", "description": "Task E5.2 ⑤：高分辨率区域 VLM **逐字转写**；闭键 found/text/bbox_hint，看不清就 found=false，拿不准的定位填 null。"},
     "evidence_retriever.region.user": {"label": "证据检索 · 区域重读用户提示词模板", "group": "证据检索", "description": "占位符：{need_key} {semantic_query} {fields} {page}。（裁剪图作为多模态附件随提示词一起发送。）"},
+    "learning.knowledge_cluster.system": {"label": "修正知识聚类 · 系统提示词", "group": "知识沉淀", "description": "Task E7.2：把同一结构桶内的人工修正事件（已按语义指纹分组）判同类、生成 applicability/例外/反例与 6 类知识标签。硬约束：每个 group_id 恰好进一个类、不许生成代码、三个散文字段单行。闭集由占位符注入：{knowledge_kinds} {applicability_values} {exception_kinds}。"},
+    "learning.knowledge_cluster.user": {"label": "修正知识聚类 · 用户提示词模板", "group": "知识沉淀", "description": "占位符：{cluster_key} {group_count} {member_count} {groups} {existing_knowledge}（groups 逐条渲染，送出的成员与提示词里的成员逐字对应）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

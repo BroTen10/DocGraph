@@ -21,7 +21,9 @@
 - graph：节点/关系/规则数、自动确认/待确认；
 - ocr：总数/完成/成功/失败；
 - review：pass/fail/unverifiable + 统一判定指标（items_sent / verified / retried / escalated…）；
-- human：人工改判事件（verdict_override）+ 修正账本聚合（每 100 条规则人工触达数）。
+- human：人工改判事件（verdict_override）+ 修正账本聚合（每 100 条规则人工触达数）；
+- learning（E7.2）：一次知识聚类运行的计数（planned/deferred/members/classes/knowledge/
+  memberships/llm_calls/failed）——**触顶是延后不是丢失**，失败也必须留痕。
 """
 
 from __future__ import annotations
@@ -48,7 +50,8 @@ from .rule_validation_engine import LEGACY_DEPENDENCY_KEYS
 logger = logging.getLogger(__name__)
 
 # ============ 可观测词汇（领域中立，不含任何业务分支） ============
-STAGES: tuple[str, ...] = ("import", "graph", "ocr", "review", "human")
+#: 六个阶段（E7.2 增加 ``learning``：人工修正 → 可复用知识候选的沉淀链路）。
+STAGES: tuple[str, ...] = ("import", "graph", "ocr", "review", "human", "learning")
 
 EVENT_TYPES: tuple[str, ...] = (
     "import_summary",
@@ -61,6 +64,9 @@ EVENT_TYPES: tuple[str, ...] = (
     "review_escalation",
     "human_decision",
     "human_summary",
+    # 知识沉淀（E7.2）：一次聚类运行的摘要 / 失败（失败也必须可观测，绝不静默）
+    "knowledge_cluster_summary",
+    "knowledge_cluster_failure",
 )
 
 REASON_CODES: tuple[str, ...] = (
@@ -102,6 +108,25 @@ REASON_CODES: tuple[str, ...] = (
     "status_transition",
     "manual_rejected",
     "manual_accepted",
+    # 知识沉淀（E7.2）：与 ``knowledge_candidate_service.CLUSTER_REASON_CODES`` 同词表
+    # （那边是集群运行的**完整**原因码；这里是被指标层接受的子集，永远同步）。
+    "clustered",
+    "deferred",
+    "no_unclustered_events",
+    "mode_off",
+    "llm_unavailable",
+    "llm_output_invalid",
+    "llm_output_truncated",
+    "llm_output_empty",
+    "knowledge_candidate_code_rejected",
+    "cluster_group_uncovered",
+    "cluster_group_duplicated",
+    "cluster_group_unknown",
+    "cluster_event_unknown",
+    "cluster_target_unknown",
+    "cluster_target_retired",
+    "cluster_write_failed",
+    "cluster_prompt_too_large",
 )
 
 # refs 白名单：只允许"能指向某个对象"的 ID 键
