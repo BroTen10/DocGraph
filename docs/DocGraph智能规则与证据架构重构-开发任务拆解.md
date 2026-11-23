@@ -2510,6 +2510,49 @@ intent 需要证据
 
 **要求**：旧 LlmCorrection 保留兼容读取，不直接迁移成 active knowledge。
 
+>
+> **完成记录（2026-11-23）**：commit `d448b26`（C1 三张表与迁移）、`869207d`（C2+C3 双写与 digest）。
+> 新增 `models/correction_knowledge.py`、`migrations/correction_knowledge_v2.py`、`tests/test_correction_knowledge_models.py`（67）；
+> 改 `models/__init__.py`、`database.py`、`services/result_meta.py`、`correction_ledger.py`、
+> `review_service.py`、`rule_service.py`、`graph_builder_service.py`。前端零改动。
+> 全量 `pytest tests -q` → **2230 passed / 15 skipped**（E7.1 前 2163/15，**+67 全部新增**）；
+> **`git diff --name-only -- tests` 除新文件外为空**（本任务验收硬指标）。独立 Reviewer 结论：**通过**（未发现阻塞问题）。
+>
+> **现状取证（"粗粒度合并"的确切位置）**：`_signature(scope, rule_set_id, field, before, after)` **只 hash 这 5 项**，
+> 不含 `doc_type`/`target_id`/`context`/`applicability`/人工理由；review_judge 路径 **`rule_set_id=None`**
+> ⇒ **完全不同的业务原因得到同一个 `654fcd62…`**（审查者用旧公式独立复算证实）；合并时**首写者胜** ⇒ **后续原因全部被丢弃**。
+> 另：context 126 字时 `_short(ctx,60)` 只留规则摘要**前 30 字**，**`模型原判：…` 100% 丢失**（比 E6.5 登记更重）。
+>
+> **关键设计**：三张表（事件不可变/知识状态机/成员归属）；**两个指纹绝不建唯一约束**（**唯一约束＝把粗粒度合并换个字段复活**，
+> 且 PG 唯一冲突会**毒化调用方事务**）；9 值 status **生成式 CHECK**；`applicability` **单一真源**移进模型（`result_meta` re-export，零读者改动）；
+> **`evaluation` 形状约束禁止"没有结论的评测"**；触发器含**语句级 `BEFORE TRUNCATE`**。
+>
+> **我计划里的一个真实错误（实现者发现、审查者独立验证）**：我写的 `'{}' OR jsonb_typeof(...)='string'`
+> **在三值逻辑下无效** —— 缺 `verdict` 键时求值为 **NULL**（不是 FALSE）⇒ **CHECK 放行**，`{"samples":3}` 可写入。
+> 审查者**精确界定边界**：漏洞是"**缺键**"而非"类型错"（`{"verdict":3}` 实测**被拒**）；修法实测四类非法**全拒**。
+>
+> **唯一真实地雷（已避开）**：既有测试会 **`DROP TABLE … rule_set_versions …` 且无 CASCADE**
+> ⇒ 新表**一律不建**指向生命周期表的外键（审查者做**敏感性反证**证明承重用例不空转）。
+>
+> **审查打回的四项（前两项是真回归/真变更）**：① **`corrections_digest` 事件路径完全丢弃 `rule_set_id`（真回归）**
+> ⇒ A 集修正在 B 集 20 条面前**被挤出**；已恢复"同规则集优先"。② **旧行被新事件遮蔽是按租户而非按行（真行为变更）**
+> ⇒ 某租户一旦有任意一条事件，其**全部**升级前旧行立刻停止回灌；已改为**按行并集**（旧行是真实发生过的修正，
+> **不该因为系统换了记账方式就再也不出现**）。③ 行级触发器对 `TRUNCATE` 不触发 ⇒ `CASCADE` 可绕过不可变；已加语句级守卫。
+> ④ 零 DML 扫描器抓不到 `TRUNCATE`/`CREATE TABLE … AS SELECT`/`COPY`，**后两者正是"把旧数据搬进新表"的结构性通道**；已补齐 + 9 条植入反证。
+>
+> **⚠️ 一条重要的环境事实（必须写进交接说明）**：**开发库 `doc_review` 现在有 E7.1 的 3 张空表 + 2 个触发器 + 1 个守卫函数**。
+> 根因已定位：仓库里跑着一个**常驻开发后端**（`backend/.venv/bin/python run.py`，周五启动，本轮实测 **PID 37394 仍在**），
+> `backend/.env` 的 `APP_DEBUG=true` ⇒ `reload=True` ⇒ **每改一次 `backend/app/**`，它自动重启并执行 `init_db()`**，
+> 于是 `create_all` 把新表建到了**开发库**。**验证**：本任务所有脚本均 `bind_test_database()` 并打印掩码 DSN ⇒ **DDL 不是脚本发的**；
+> 只读核对：开发库三张新表 **零数据行**、`llm_corrections` 仍 **0 行**、Neo4j 仍 **734** ⇒ **零数据改动**。
+> **处置：不删**（删是破坏性 DDL，且下次 reload 会重建；开发环境跑的就是新代码）。**但这条纪律必须改**：
+> 后续任务**在改后端源码前应先停开发后端或把 `APP_DEBUG` 置 false**，否则"零 DDL 触碰开发库"**无法靠脚本纪律保证**。
+>
+> **登记给后续 Task**：**E7.2** —— ORM `before_flush` 守卫随第一个写者落地；`subject_ref` 索引随真实查询形状定
+> （`@>` 走 GIN vs `->>` 走表达式索引；现在硬建有变冗余的风险，且加删索引都要再发迁移）；**必须挂 `learning.knowledge_promotion_v2_mode`**
+> （该键**早已在 `MODE_KEYS` 内**，本任务零 mode 分支）。**E7.3** 消费 `evaluation` 与 `exceptions`。**E8.4** 删旧表
+> （前置=晋升闭环 on + 影子期无回退 + 双写观测达标）。**如实清单**：**9 个状态零生产者、两张知识表零行、零写者列零写者**，
+> 已被测试钉住；**绝无为让表"看起来活"而写入任何知识行或状态行**。
 ## Task E7.2：LLM 聚类与知识候选生成
 
 **目标**：人工只作业务决定，LLM 把决定泛化为可复用知识候选。
