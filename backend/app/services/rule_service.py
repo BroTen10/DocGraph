@@ -526,6 +526,7 @@ def update_rule(
         setattr(rule, k, v)
     # 人工修正账本：把"人把 LLM 的产出改成了什么"记成数据，供解析/判定提示词回灌
     # （见 services/correction_ledger.py）。无实际变化不记账；记账失败不影响规则更新。
+    # Task E7.1：同时追加一行不可变"修正事件"（check_category 是语义指纹的一个维度）。
     try:
         correction_ledger.record_field_changes(
             db,
@@ -536,6 +537,7 @@ def update_rule(
             target_type="rule",
             target_id=rule.id,
             doc_type=rule.doc_type,
+            check_category=rule.check_category,
             context=rule.rule_text,
             by_user_id=by_user_id,
         )

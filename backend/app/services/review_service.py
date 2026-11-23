@@ -2223,6 +2223,10 @@ def update_result_status(
                     target_type="review_result",
                     target_id=result.id,
                     doc_type=result.doc_type,
+                    check_category=result.check_category,
+                    # Task E7.1 / Q4：适用范围**作为实参**传进账本（不解析 context 文本）；
+                    # 事件行把它落成**结构化列**（旧行 context 仍逐字保留，E6.5 承重不变）。
+                    applicability=applicability,
                     context=_judge_correction_context(result),
                     note=note,
                     by_user_id=by_user_id,

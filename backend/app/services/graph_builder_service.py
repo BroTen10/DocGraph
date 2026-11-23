@@ -1118,6 +1118,7 @@ def _write_back_rule_edit(
             target_type="rule",
             target_id=rule.id,
             doc_type=rule.doc_type,
+            check_category=rule.check_category,
             context=rule.rule_text,
             by_user_id=by_user_id,
         )
