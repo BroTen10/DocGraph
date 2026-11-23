@@ -549,10 +549,17 @@ export const reviewsApi = {
   /**
    * 问题状态流转与**人工纠正判定结论**（批次 9 + 修正闭环）。
    * 传 result 表示人工改判：改判会进人工修正账本并回灌判定提示词，同类问题不再判错。
+   * Task E6.5：`applicability` = 人工改判的**适用范围**（闭集五值，由后端
+   * `summary.escalation.applicability_values` 下发）；它逐字进纠正账本并被判定提示词读到。
    */
   updateResultStatus: (
     resultId: string,
-    payload: { status?: string; result?: 'pass' | 'fail' | 'unverifiable'; note?: string },
+    payload: {
+      status?: string
+      result?: 'pass' | 'fail' | 'unverifiable'
+      note?: string
+      applicability?: string
+    },
   ) => http.patch<ReviewResultItem>(`/reviews/results/${resultId}/status`, payload).then((r) => r.data),
 }
 

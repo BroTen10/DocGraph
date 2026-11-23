@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Card, Row, Col, Tabs, Table, Tag, Button, message, Typography,
   Empty, Statistic, Space, Tooltip, Collapse, Select, Alert,
@@ -12,11 +12,13 @@ import {
 } from '@ant-design/icons'
 import { reviewsApi, contractsApi, getErrorMessage } from '../api/client'
 import type { ReviewResultItem, ReviewResultByRule, ReviewResultByDoc, ReviewTaskListItem, DocumentBrief } from '../types'
-import { RESULT_COLOR, RESULT_LABEL, SEVERITY_COLOR, SEVERITY_LABEL } from '../types'
+import { ISSUE_STATUS_LABEL, RESULT_COLOR, RESULT_LABEL, SEVERITY_COLOR, SEVERITY_LABEL } from '../types'
 import PageHeader from '../components/PageHeader'
 import DocumentCompare from '../components/DocumentCompare'
 import DocNavButtons from '../components/DocNavButtons'
 import type { CompareNavDoc } from '../components/DocNavButtons'
+import ReviewEscalationCard from '../components/ReviewEscalationCard'
+import type { OverridePayload } from '../components/ReviewEscalationCard'
 import ErrorBoundary from '../components/ErrorBoundary'
 import { useRuleSet } from '../context/RuleSetContext'
 import { useAuth } from '../auth/AuthContext'
@@ -48,6 +50,18 @@ const formatDetailValue = (value: unknown): string => {
   }
 }
 
+/**
+ * Task E6.5 / R7：legacy 缺件的**如实**说明（后端只给机读标记
+ * `summary.escalation.ledger`；文案放在页面，因为后端 `exception_inbox_service`
+ * 的零业务词表守卫禁止模块级中文消息常量）。逐字固定，**绝不**改写成"没有问题"。
+ */
+export const LEGACY_MISSING_LEDGER_NOTE =
+  '缺口账本的机读状态：缺口账本尚无生产者，补材料/重跑要到收件箱、或按 E5.4/E8 的登记处理——本页只投影已入队项。'
+
+/** 后端给了不认识的账本码 ⇒ **逐字显示**，不解释成"没有问题"。 */
+const unknownLedgerNote = (ledger: string) =>
+  `未入队原因的账本状态是「${ledger}」（本页不认识这个码，逐字显示，不做解释）。`
+
 /** detail 字段名 → 友好中文标签 */
 const detailLabelMap: Record<string, string> = {
   skipped_rule_count: '被跳过规则数',
@@ -61,6 +75,7 @@ export default function ResultsPage() {
   const { hasPermission } = useAuth()
   const canEditResults = hasPermission('review.execute')
   const [searchParams, setSearchParams] = useSearchParams()
+  const navigate = useNavigate()
   const [tasks, setTasks] = useState<ReviewTaskListItem[]>([])
   const [tasksLoading, setTasksLoading] = useState(false)
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
@@ -230,6 +245,19 @@ export default function ResultsPage() {
     loadResult(id)
   }
 
+  /**
+   * Task E6.5：默认轴。
+   *
+   * 默认轴：`on` 且队列非空 ⇒ 「待人工决策」；**队列为空但仍有"未入队的 unverifiable 行"时
+   * 同样落在该轴**（`queue_size=0` 的旧任务恰恰最需要看到"未入队 ≠ 已自动处理"这句，
+   * 否则它只看到"没有需要决策的项" ⇒ 乐观化）；两者都为 0 的干净任务落在「按规则视图」。
+   * 用户点过别的轴就尊重用户的选择（**跨任务保留**，与 HEAD 的 `defaultActiveKey` 一致）。
+   * 实现刻意**不用** `defaultActiveKey`、也不用"在 effect 里读一次数据再 setState"：
+   * 后者会在 `selectedId` 变化与 `byRule` 到达之间赛跑（effect 先跑就把默认轴钉成
+   * 「按规则视图」）。这里让默认轴**由当前数据推导**。
+   */
+  const [userTab, setUserTab] = useState<string | null>(null)
+
   const resultTag = (r: string) => (
     <Tag color={RESULT_COLOR[r]}>{RESULT_LABEL[r] || r}</Tag>
   )
@@ -261,6 +289,25 @@ export default function ResultsPage() {
     }
   }
 
+  /**
+   * Task E6.5：④ 的人工改判 —— 复用**本页既有** PATCH（`review.execute`），
+   * 只多带一个必填的 `applicability`（适用范围）。
+   */
+  const submitEscalationOverride = async (record: ReviewResultItem, payload: OverridePayload) => {
+    try {
+      await reviewsApi.updateResultStatus(record.id, {
+        result: payload.result,
+        note: payload.note,
+        applicability: payload.applicability,
+      })
+      message.success('已改判：适用范围随修正一起回灌给模型')
+      if (selectedId) await loadResult(selectedId)
+    } catch (e) {
+      message.error('改判失败: ' + getErrorMessage(e))
+      throw e
+    }
+  }
+
   // 批次 9：严重度标签（high/medium/low）
   const severityTag = (s?: string | null) =>
     s && SEVERITY_COLOR[s] ? <Tag color={SEVERITY_COLOR[s]}>{SEVERITY_LABEL[s]}</Tag> : null
@@ -281,9 +328,12 @@ export default function ResultsPage() {
   }
 
   // 批次 9：问题状态标签（open/confirmed/fixed/closed）
-  const statusLabel: Record<string, string> = {
-    open: '打开', confirmed: '已确认', fixed: '已修复', closed: '已关闭',
-  }
+  //
+  // R10（Task E6.5）：这里原来是**局部** `const statusLabel`，它**遮蔽**了模块级的
+  // 任务状态标签（pending/running/completed/failed），于是第 882/897 行的**任务状态**
+  // 渲染恒回落成英文原文（"completed" 而不是"已完成"）。改名后模块级 statusLabel 复原；
+  // 问题状态词表统一到 `types.ISSUE_STATUS_LABEL`（与卡片共用一份，Q4 的 1:1 标签）。
+  const issueStatusLabel = ISSUE_STATUS_LABEL
 
   // 一条审查结果可能涉及多个文档。优先使用后端解析好的 related_docs，
   // 兼容旧数据只有单一 doc_id 的情况。
@@ -573,8 +623,8 @@ export default function ResultsPage() {
             {resultTag(item.result)}
             {severityTag(item.severity)}
             {sourceTag(item.source, item.confidence)}
-            {item.status && statusLabel[item.status] ? (
-              <Tag>{statusLabel[item.status]}</Tag>
+            {item.status && issueStatusLabel[item.status] ? (
+              <Tag>{issueStatusLabel[item.status]}</Tag>
             ) : null}
             <span style={{ fontWeight: 600 }}>{item.check_category || '检查项'}</span>
           </Space>
@@ -853,6 +903,84 @@ export default function ResultsPage() {
     )
   }
 
+  // ============ Task E6.5：待人工决策轴（同一投影的第二视图） ============
+
+  /**
+   * 队列成员**只**由后端分类决定（`item.escalation != null`）；条数用后端
+   * `summary.escalation.queue_size` 逐字，前端**绝不用 result/severity 自算**。
+   * `summary.escalation` 不存在（`inbox_v2_mode=off`）⇒ 本轴整块不渲染。
+   */
+  const escalationSummary = byRule?.summary?.escalation
+  const queueItems = useMemo(
+    () => (escalationSummary ? (byRule?.results || []).filter((r) => r.escalation != null) : []),
+    [byRule, escalationSummary],
+  )
+
+  const renderEscalationView = () => {
+    if (!escalationSummary) return null
+    return (
+      <div>
+        {/* R7 / R2：未入队 ≠ 自动处理；口径写死，绝不写成"没有问题"。
+            **本横幅先于任何早返回**：`queue_size=0` 的旧任务恰恰最需要这句话
+            （早返回会让 legacy 缺件任务只看到"没有需要决策的项" ⇒ 乐观化）。 */}
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={`未入队 ≠ 已自动处理（本页队列 ${escalationSummary.queue_size} 条）`}
+          description={
+            <Space direction="vertical" size={2}>
+              <Text style={{ fontSize: 12 }} data-testid="escalation-ledger-note">
+                {escalationSummary.ledger === 'absent_no_producer'
+                  ? LEGACY_MISSING_LEDGER_NOTE
+                  : unknownLedgerNote(escalationSummary.ledger)}
+              </Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                账本状态（后端逐字）：{escalationSummary.ledger}
+              </Text>
+              <Text type="secondary" style={{ fontSize: 12 }} data-testid="escalation-not-queued-count">
+                本任务未入队的 unverifiable 行：{escalationSummary.unverifiable_not_queued}
+                （含已受理/已关闭/已改判，或没有任何升级信号的行）。
+              </Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                口径：本页 = 本任务全部结果行；收件箱为每源 top-K 投影，条数不可比。
+              </Text>
+            </Space>
+          }
+        />
+        {escalationSummary.mode === 'shadow' && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="exceptions.inbox_v2_mode=shadow：本轴只读"
+            description={
+              <Text style={{ fontSize: 12 }}>
+                影子档只投影分类、不允许从卡片写入（与 off 档的写行为一致）；表格内的「改判」旧链路不变。
+              </Text>
+            }
+          />
+        )}
+        {queueItems.length === 0 && (
+          <Empty description="本任务没有需要人决策的审查项 —— 未入队 ≠ 已自动处理，见上方说明" />
+        )}
+        {queueItems.map((record) => (
+          <ReviewEscalationCard
+            key={record.id}
+            item={record}
+            escalation={record.escalation!}
+            mode={escalationSummary.mode}
+            applicabilityValues={escalationSummary.applicability_values || []}
+            canEdit={canEditResults}
+            onSubmitOverride={(payload) => submitEscalationOverride(record, payload)}
+            onOpenInbox={() => navigate('/exceptions')}
+            onOpenDetail={() => openDetailDrawer(record)}
+          />
+        ))}
+      </div>
+    )
+  }
+
   // ============ 渲染 ============
 
   const summary = byRule?.summary || {}
@@ -927,11 +1055,31 @@ export default function ResultsPage() {
             </Row>
           </Card>
 
-          {/* 结果 Tabs */}
+          {/* 结果 Tabs：`off` 档仍是**恰好 2 个**（既有的按规则 / 按文档），零新 Tag */}
           <Card>
                 <Tabs
-                  defaultActiveKey="rule"
+                  activeKey={(() => {
+                    const keys = [...(escalationSummary ? ['escalation'] : []), 'rule', 'doc']
+                    const needsAttention = Boolean(
+                      escalationSummary &&
+                        (escalationSummary.queue_size > 0 ||
+                          escalationSummary.unverifiable_not_queued > 0),
+                    )
+                    const preferred = userTab ?? (needsAttention ? 'escalation' : 'rule')
+                    return keys.includes(preferred) ? preferred : 'rule'
+                  })()}
+                  onChange={setUserTab}
                   items={[
+                    ...(escalationSummary
+                      ? [
+                          {
+                            key: 'escalation',
+                            // N **逐字**取后端 `summary.escalation.queue_size`（前端不自算）
+                            label: `待人工决策 (${escalationSummary.queue_size})`,
+                            children: renderEscalationView(),
+                          },
+                        ]
+                      : []),
                     {
                       key: 'rule',
                       label: `按规则视图 (${byRule.results.length})`,

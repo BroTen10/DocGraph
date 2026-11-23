@@ -693,7 +693,19 @@ export interface ReviewResultItem {
   result: 'pass' | 'fail' | 'unverifiable'
   /** 批次 9：问题状态机（open/confirmed/fixed/closed）、严重度（high/medium/low）、偏离度、图谱实体关联 */
   status?: string
-  status_history?: Array<{ status: string; at: string; by?: string | null; note?: string | null }>
+  status_history?: Array<{
+    status: string
+    at: string
+    by?: string | null
+    /** 后端自批次 9 起就写入的操作者显示名（此前前端类型缺这一项，补齐为**已存在**的事实）。 */
+    by_name?: string | null
+    note?: string | null
+    /**
+     * Task E6.5：调用方的动作串（收件箱动作名）**逐字**写入 `status_history` 末条。
+     * 缺失 = 关闭路径未记录（前端**不做** action → 文案映射）。
+     */
+    action?: string | null
+  }>
   severity?: 'high' | 'medium' | 'low' | null
   deviation?: { kind: 'percent' | 'days'; value?: number | null; abs?: number; src?: unknown; tgt?: unknown } | null
   graph_source?: string | null
@@ -704,12 +716,61 @@ export interface ReviewResultItem {
   issue_desc: string | null
   detail: Record<string, unknown>
   suggestion: string | null
+  /**
+   * Task E6.5：后端给出的人工决策分类。
+   * **只在 `exceptions.inbox_v2_mode != off` 时存在**（`off` ⇒ 键不存在，不是 `null`）；
+   * `null` = 本条**不进人工队列**。前端**只**按它入队，绝不用 `result`/`severity` 自算。
+   */
+  escalation?: ReviewEscalation | null
+}
+
+/** Task E6.5：四类"需要人决策"的审查项（第五类 = 不入队，即 `null`）。 */
+export type ReviewEscalationClass =
+  | 'awaiting_evidence'
+  | 'evidence_conflict'
+  | 'judge_verification_failed'
+  | 'human_override_required'
+
+/** 一条结果行的人工决策分类（`class`/`source`/`reason_code` 均逐字来自后端）。 */
+export interface ReviewEscalation {
+  class: ReviewEscalationClass | string
+  /** 收件箱的 8 值 source 之一（⑤⑥⑦）——两页同一身份空间。 */
+  source: string
+  reason_code: string
+  /** 后端唯一判据：本档位下本条**是否允许**从本页改判（`false` ⇒ 只读）。 */
+  writable: boolean
+}
+
+/** 队列计数与档位（后端 `summary.escalation`；前端**不自算**队列）。 */
+export interface ReviewEscalationSummary {
+  mode: string
+  queue_size: number
+  classes: Record<string, number>
+  /** 适用范围可选项（值由后端下发，前端不维护第二份词表）。 */
+  applicability_values: string[]
+  /**
+   * R7：legacy 缺件的账本**机读标记**（`absent_no_producer`）；页面据此渲染
+   * "未入队 ≠ 已自动处理"的逐字说明（文案在前端：后端该模块的零业务词表守卫
+   * 禁止模块级中文消息常量）。
+   */
+  ledger: string
+  /** 未入队且 `result=unverifiable` 的行数（如实计数：未入队 ≠ 已自动处理）。 */
+  unverifiable_not_queued: number
+}
+
+/** 审查结果汇总（既有四键 + Task E6.5 的队列计数，`off` 档无后者）。 */
+export interface ReviewResultSummary {
+  total?: number
+  pass?: number
+  fail?: number
+  unverifiable?: number
+  escalation?: ReviewEscalationSummary
 }
 
 export interface ReviewResultByRule {
   task_id: string
   results: ReviewResultItem[]
-  summary: Record<string, number>
+  summary: ReviewResultSummary
 }
 
 export interface ReviewResultByDoc {
@@ -720,7 +781,7 @@ export interface ReviewResultByDoc {
     doc_type: string | null
     results: ReviewResultItem[]
   }>
-  summary: Record<string, number>
+  summary: ReviewResultSummary
 }
 
 export interface DocTypeMeta {
@@ -800,6 +861,21 @@ export const RESULT_LABEL: Record<string, string> = {
   pass: '通过',
   fail: '不通过',
   unverifiable: '无法核验',
+}
+
+/**
+ * 批次 9：**业务问题状态**轴（存储词表 open/confirmed/fixed/closed）的中文标签。
+ *
+ * Task E6.5 / Q4 的裁决：**不改存储词表**、零迁移，展示层做 1:1 标签
+ * （`confirmed → 已受理`、`closed → 已关闭`）。需求书的 `acknowledged` /
+ * `verified_closed` **本轮不出现**——没有可如实映射的数据，硬映射就是撒谎；
+ * 尤其**绝不**把 `closed` 显示成"已验证关闭"（`closed` 无法区分 pass 默认关闭与 waive）。
+ */
+export const ISSUE_STATUS_LABEL: Record<string, string> = {
+  open: '打开',
+  confirmed: '已受理',
+  fixed: '已修复',
+  closed: '已关闭',
 }
 
 /** 批次 9：问题严重度颜色与文案。 */
