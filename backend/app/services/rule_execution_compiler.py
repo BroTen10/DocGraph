@@ -5,6 +5,18 @@
 注册表**决定，不看任何检查类别、客户、单据类型。新增算子只需改 ``rule_ir`` 的注册表与
 本模块的**数据表**（映射表 / 别名表 / Finding 表），不改分支。
 
+**E8.2 / ⑤ 判定（本模块零逻辑改动，只登记口径）**：新发布版本的执行链
+（``canonical_ast`` → 本编译器 → :mod:`app.services.rule_graph_projector` →
+:mod:`app.services.versioned_graph_service`）对 ``check_category`` **一次也不读取**——
+它只出现在本说明文字里；判据是"名称 / 属性**读取**为 0"，不是"字面量出现为 0"
+（说明性文字、注释与 :data:`LEGACY_ADVISORY_REASONS` 里的 ``check_category_omitted``
+原因码都**不算**读取）。见 ``tests/test_rule_pipeline_no_check_category.py``。
+``RuleRevision`` / ``RuleSetVersionItem`` **没有**该列；``check_category_omitted`` 是
+advisory，**不阻断**门禁。**诚实边界**：旧图的
+``graph_builder_service.build_graph`` 四条 category-driven 分派**原地保留**
+（旧版本只读兼容，hit 计数见 ``legacy_branch_probe`` 的四条 ``graph_build_dispatch_*`` 键，
+E8.1 登记、E8.4 才谈退役）⇒ ⑤ 的 DoD 只是"**新版本不用**"，**不是**"零命中"。
+
 **纯库**（由 ``tests/test_rule_execution_compiler.py`` 的源码级守卫钉住）：
 只 import ``__future__ / hashlib / collections.abc / dataclasses / typing / decimal``
 与 ``app.rule_ir``；**无** DB / LLM / ``uuid`` / ``datetime`` / ``random`` / ``os`` / ``re``，
