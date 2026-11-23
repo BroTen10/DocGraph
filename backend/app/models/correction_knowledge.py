@@ -258,16 +258,22 @@ KNOWLEDGE_TABLE_WRITERS: dict[str, tuple[str, ...]] = {
 #: ``models/correction_knowledge_guards.py`` 由 ``database.py`` import 即注册）。
 IMMUTABLE_ORM_GUARD_REGISTERED_FOR: str = "E7.2"
 
-#: ``subject_ref`` 索引的**顺延登记**（Lead Q8② 裁决 + E7.3 Q8 裁决：**再次顺延**）。
-#: 本任务（E7.3）的查询形状全部落在**既有索引**上，**没有**按 ``subject_ref`` 过滤的查询：
-#: ``knowledge_id``（``ix_correction_knowledge_events_knowledge``）、``status``
-#: （``ix_correction_knowledge_status``）、``knowledge_fingerprint``/``created_at``
-#: （顺序扫描 + 分组，量级为"每租户未评测候选数"）；E7.4 的"按实例展示知识生命周期"
-#: 才是唯一可能的消费者 ⇒ **顺延到 E7.4**，并且**仍然断言该索引不存在**（本任务零新索引）。
-#: 将来的选择判据：
-#: - 同时给 ``target_type`` + ``target_id`` ⇒ GIN ``jsonb_path_ops``（走 ``@>`` 包含查询）；
-#: - 只给 ``target_id`` ⇒ 表达式索引 ``(tenant_id, (subject_ref->>'target_id'))``（走 ``->>``）。
-SUBJECT_REF_INDEX_REGISTERED_FOR: str = "E7.4"
+#: ``subject_ref`` 索引**本次真的建了**（E7.1/E7.2/E7.3 三次顺延，E7.4 落地）。
+#:
+#: 查询形状（选择判据的落地依据）：E7.4 的 ④"所有修正显示知识生命周期"按**实例**读
+#: ``correction_events``，过滤条件是 ``tenant_id = :t AND subject_ref->>'target_id' = :id``。
+#: ``subject_ref`` 是 JSONB，事件表**没有** ``target_id`` 列 ⇒ 只能走 ``->>`` 表达式；
+#: 且只给 ``target_id``（不给 ``target_type``）⇒ 表达式索引而非 GIN ``jsonb_path_ops``
+#: （GIN 走 ``@>`` 包含查询，对 ``->>`` 等值用不上）。两项合起来即
+#: ``(tenant_id, (subject_ref->>'target_id'))`` —— 见 :data:`SUBJECT_REF_INDEX_NAME`。
+#:
+#: **常量改名（不是新增）**：``SUBJECT_REF_INDEX_REGISTERED_FOR``（"登记给谁"）
+#: 在 E7.4 变成"**建在哪个版本**"，名字与语义一起改：``SUBJECT_REF_INDEX_BUILT_IN``。
+#: 索引名是**单一真源**：``__table_args__`` 与迁移 ``CREATE INDEX IF NOT EXISTS``
+#: 都用 :data:`SUBJECT_REF_INDEX_NAME`，绝不出现第二处字面量。
+SUBJECT_REF_INDEX_NAME: str = "ix_correction_events_subject_target_id"
+#: 该索引的落地版本（测试钉住；改动 = 必须发新迁移）。
+SUBJECT_REF_INDEX_BUILT_IN: str = "E7.4"
 
 # ============================================================================
 # 表名常量
@@ -550,6 +556,13 @@ class CorrectionEvent(TenantOwnedMixin, Base):
             name="ck_correction_events_evidence_refs_array",
         ),
         Index("ix_correction_events_scope_field", "scope", "field"),
+        # E7.4：按**实例**读修正事件（④ 的知识生命周期读面）走的表达式索引。
+        # ``subject_ref`` 是 JSONB、事件表无 ``target_id`` 列 ⇒ 必须是 ``->>`` 表达式索引。
+        Index(
+            SUBJECT_REF_INDEX_NAME,
+            "tenant_id",
+            text("(subject_ref ->> 'target_id')"),
+        ),
         Index("ix_correction_events_semantic", "tenant_id", "semantic_fingerprint"),
         Index("ix_correction_events_event_fp", "tenant_id", "event_fingerprint"),
         Index("ix_correction_events_occurred_at", "occurred_at"),
@@ -830,7 +843,8 @@ __all__ = [
     "KNOWLEDGE_ZERO_PRODUCER_STATUSES",
     "KNOWLEDGE_ZERO_WRITER_COLUMNS",
     "SEMANTIC_FINGERPRINT_VERSION",
-    "SUBJECT_REF_INDEX_REGISTERED_FOR",
+    "SUBJECT_REF_INDEX_BUILT_IN",
+    "SUBJECT_REF_INDEX_NAME",
     "CorrectionEvent",
     "CorrectionKnowledge",
     "CorrectionKnowledgeEvent",

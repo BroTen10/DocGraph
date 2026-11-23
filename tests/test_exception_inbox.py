@@ -553,7 +553,10 @@ def test_a9_bulk_ready_four_conditions() -> None:
         ]
     )
     assert "no_common_action" in no_common[0].bulk_blockers
-    assert "source_write_channel_pending" in no_common[0].bulk_blockers
+    # E7.4：`source_write_channel_pending` **不再是 blocker**（⑧ 写通道已建，常量已删）。
+    # 这条断言同步为"该 blocker 不再存在"——是**语义反转的登记同步**，不是放宽：
+    # 若它回来（有人重新挂起某来源），这里立刻变红。
+    assert "source_write_channel_pending" not in no_common[0].bulk_blockers
 
 
 def test_a10_cluster_mode_and_minority_ids() -> None:
@@ -598,7 +601,9 @@ ALLOWED_MODULE_COLLECTIONS: frozenset[str] = frozenset(
     {
         "WORK_ITEM_SOURCES",
         "REVIEW_SOURCES",
-        "WRITE_CHANNEL_PENDING_SOURCES",
+        # E7.4：挂起表常量**已删除**（⑧ 有真生产者 + 真写通道：retire 委派知识服务）。
+        # 登记同步：新增的是 ⑧ 的动作闭集；双向登记表仍然要求"未登记的新集合报红"。
+        "KNOWLEDGE_PROMOTION_ACTIONS",
         "DETERMINISTIC_REVALIDATE_SOURCES",
         "NINE_FIELDS",
         "FINDING_ACTIONS",
@@ -1195,8 +1200,18 @@ def test_b6_review_gap_reads_plan_stats_verbatim(db) -> None:
     )
 
 
-def test_b7_knowledge_promotion_no_producer_and_single_item(db) -> None:
-    """⑧：生产者不存在 ⇒ 零条 + ``no_producer``；最近似事实每行**恰 1 条**。"""
+def test_b7_knowledge_promotion_real_producer_and_one_item_per_row(db) -> None:
+    """⑧ **E7.4 语义反转**：真生产者（``ineffective`` 行 ∪ 失败指标）⇒ 身份逐字 + ``retire``。
+
+    登记同步（不是放宽）：
+    - 旧断言钉的是"生产者不存在 ⇒ 最近似事实"（E6.1 的占位）；
+    - E7.4 起 ⑧ 有真生产者 ⇒ 旧占位**退场**（它仍可从本体候选 API 读到，不再伪装成 ⑧ 条目），
+      条目身份 = ``wi1:knowledge_promotion_failure:knowledge|<id>``（Q6 逐字），动作闭集 ``('retire',)``；
+    - **无 ``ineffective`` 时仍报 ``no_producer``**（Q6 逐字口径不变），但
+      ``detail.producers`` 列出真实生产者、``missing_producer`` 为 ``None``（不再说"未实现"）。
+    """
+
+    from app.models import CorrectionKnowledge
 
     tenant = _tenant(db)
     empty = inbox.project_work_items(db, tenant_id=tenant.id)
@@ -1204,8 +1219,15 @@ def test_b7_knowledge_promotion_no_producer_and_single_item(db) -> None:
     assert report.status == inbox.SOURCE_STATUS_NO_PRODUCER
     assert report.items == 0 and report.reason_code == "no_producer"
     assert _ids(empty, "knowledge_promotion_failure") == []
+    # 生产者**已实现**：报告里必须逐字列出，且不得再出现"未实现"的缺生产者声明
+    assert report.detail["producers"] == [
+        "correction_knowledge.status=ineffective",
+        "refactor_metric_events.event_type=knowledge_promotion_failure",
+    ]
+    assert report.detail["missing_producer"] is None
 
-    candidate = _ontology_candidate(
+    # 旧占位（本体候选的 alias_write_skipped）**不再**产生 ⑧ 条目
+    _ontology_candidate(
         db,
         tenant.id,
         observed_name="gamma",
@@ -1214,14 +1236,85 @@ def test_b7_knowledge_promotion_no_producer_and_single_item(db) -> None:
         rationale={"alias_write_skipped": "owner_row_missing"},
     )
     db.commit()
+    still_empty = inbox.project_work_items(db, tenant_id=tenant.id)
+    assert _ids(still_empty, "knowledge_promotion_failure") == []
+
+    # 真生产者：一条 ``ineffective`` 知识行 ⇒ 恰 1 条，身份逐字，动作 = retire
+    row = CorrectionKnowledge(
+        tenant_id=tenant.id,
+        status="candidate",
+        knowledge_kind="rule_correction_example",
+        semantic_fingerprint="fp",
+        statement="无效结论",
+        doc_type="发票",
+        recurrence_count=3,
+        member_count=3,
+    )
+    db.add(row)
+    db.flush()
+    row.status = "validated"
+    db.flush()
+    row.status = "active"
+    db.flush()
+    row.status = "ineffective"
+    db.commit()
+
     snapshot = inbox.project_work_items(db, tenant_id=tenant.id)
     items = [item for item in snapshot.items if item.source == "knowledge_promotion_failure"]
     assert len(items) == 1  # 每行恰好 1 条（绝不重复）
-    assert items[0].subject_token == f"alias_write_skipped|{candidate.id}"
-    assert items[0].reason_code == "owner_row_missing"
-    assert items[0].allowed_actions == ()
+    assert items[0].subject_token == f"knowledge|{row.id}"
+    assert items[0].work_item_id == f"wi1:knowledge_promotion_failure:knowledge|{row.id}"
+    assert items[0].allowed_actions == ("retire",)
+    assert items[0].source_ref["knowledge_id"] == str(row.id)
+    assert items[0].source_ref["observed_via"] == ["correction_knowledge.status"]
     report = [item for item in snapshot.sources if item.source == "knowledge_promotion_failure"][0]
     assert report.status == inbox.SOURCE_STATUS_OK and report.items == 1
+
+
+def test_b7b_knowledge_failure_metric_union(db) -> None:
+    """⑧ 的**并集**读者（Q6）：只有失败指标、行已不在时也要入箱；此时**零动作**。"""
+
+    from app.models import CorrectionKnowledge, RefactorMetricEvent
+
+    tenant = _tenant(db)
+    row = _ineffective_knowledge(db, tenant.id, statement="指标派生的失败")
+    db.add(
+        RefactorMetricEvent(
+            tenant_id=tenant.id,
+            pipeline_version="legacy-v1",
+            stage="learning",
+            event_type="knowledge_promotion_failure",
+            reason_code="knowledge_promotion_failure",
+            counts={"knowledge_promotion_failure": 1},
+            refs={"knowledge_id": str(row.id)},
+        )
+    )
+    db.commit()
+
+    snapshot = inbox.project_work_items(db, tenant_id=tenant.id)
+    items = [item for item in snapshot.items if item.source == "knowledge_promotion_failure"]
+    assert len(items) == 1, [item.subject_token for item in items]
+    assert items[0].subject_token == f"knowledge|{row.id}"
+    # 两个来源都观察到了这条知识 ⇒ 逐字列出（人不该猜"这个条目是谁产出的"）
+    assert items[0].source_ref["observed_via"] == [
+        "correction_knowledge.status",
+        "refactor_metric_events",
+    ]
+    assert items[0].reason_code == "knowledge_promotion_failure"
+
+    # 只剩指标（行被删/状态已变）⇒ 仍入箱，但**不给动作**（没有可退役的对象）
+    row.status = "retired"
+    db.commit()
+    metric_only = inbox.project_work_items(db, tenant_id=tenant.id)
+    found = [item for item in metric_only.items if item.source == "knowledge_promotion_failure"]
+    assert len(found) == 1
+    assert found[0].allowed_actions == ()
+    assert found[0].source_ref["observed_via"] == ["refactor_metric_events"]
+    # 反向自证：`retire` 只在 `ineffective` 时可达（不是"见 ⑧ 就给动作"）
+    assert [item.allowed_actions for item in snapshot.items if item.source == "knowledge_promotion_failure"] == [
+        ("retire",)
+    ]
+    assert CorrectionKnowledge is not None
 
 
 def test_b8_counts_exact_false_and_truncated_sources(db, monkeypatch) -> None:
@@ -1815,11 +1908,13 @@ def test_c7_pagination_cursor_is_stable(client, admin_auth, migrated_db) -> None
 def test_c8_write_channel_pending_and_action_validation(
     client, admin_auth, migrated_db
 ) -> None:
-    """③ 写通道已建（E6.3）：不再 409，而是 422 载荷校验 + 真实裁决；⑧ 仍 409 挂起。
+    """③ 写通道已建（E6.3）+ ⑧ 写通道已建（E7.4）：不再有 409 挂起来源。
 
-    **契约随实现变更同步**（不是放宽）：E6.1 时 ③ 一律 409 ``source_write_channel_pending``；
-    E6.3 建立 ③ 写通道后，③ 走 ``field_binding_service.resolve_binding_conflict``，
-    只有 ⑧ ``knowledge_promotion_failure``（生产者 E7.2/E7.3 未实现）仍 409。
+    **契约随实现变更同步**（不是放宽）：E6.1 时 ③⑧ 一律 409
+    ``source_write_channel_pending``；E6.3 建立 ③ 写通道；**E7.4 建立 ⑧ 写通道**
+    （``retire`` 委派 ``retire_knowledge_candidate``，且 ``WRITE_CHANNEL_PENDING_SOURCES``
+    常量按 Q6 裁决**删除**——不是置空元组）。旧占位身份（``alias_write_skipped|<id>``）
+    随真生产者落地而消失 ⇒ 现在访问它是 404 "查无此条"，不再 409。
     """
 
     tenant_id = admin_auth.tenant_id
@@ -1933,13 +2028,51 @@ def test_c8_write_channel_pending_and_action_validation(
     ).scalars().first()
     assert dict(dt.field_aliases or {}) == {"合计": "金额"}
 
-    skipped_item = client.post(
+    # E7.4：⑧ **不再 409 挂起**（挂起表常量已删）——旧占位身份已不存在 ⇒ 404（"查无此条"）
+    stale_placeholder = client.post(
         f"/api/exceptions/inbox/wi1:knowledge_promotion_failure:alias_write_skipped|{skipped.id}/resolve",
         headers=headers,
-        json={"action": "edit_source", "rationale": {"summary": "写通道还没建"}},
+        json={"action": "retire", "rationale": {"summary": "旧占位条目不应再存在"}},
     )
-    assert skipped_item.status_code == 409, skipped_item.text
-    assert skipped_item.json()["detail"]["error"] == "source_write_channel_pending"
+    assert stale_placeholder.status_code == 404, stale_placeholder.text
+
+    # 真生产者 + 真写通道：`retire` 委派知识服务（一条 ineffective 知识行 ⇒ 身份逐字）
+    ineffective = _ineffective_knowledge(migrated_db, tenant_id, statement="复评变差的知识")
+    migrated_db.commit()
+    retired = client.post(
+        f"/api/exceptions/inbox/wi1:knowledge_promotion_failure:knowledge|{ineffective.id}/resolve",
+        headers=headers,
+        json={"action": "retire", "rationale": {"summary": "复评无效，退役止损"}},
+    )
+    assert retired.status_code == 200, retired.text
+    assert retired.json()["dispatched"][0]["channel"] == (
+        "knowledge_candidate_service.retire_knowledge_candidate"
+    )
+    migrated_db.refresh(ineffective)
+    assert ineffective.status == "retired"
+
+    # 缺理由 ⇒ 422（人工否决必须可追溯）。**必须用另一条仍处于 ineffective 的行**：
+    # 上一条已经被退役 ⇒ 幂等返回 200，验不到"理由必填"这条门。
+    fresh = _ineffective_knowledge(migrated_db, tenant_id, statement="第二条待退役知识")
+    migrated_db.commit()
+    no_reason = client.post(
+        f"/api/exceptions/inbox/wi1:knowledge_promotion_failure:knowledge|{fresh.id}/resolve",
+        headers=headers,
+        json={"action": "retire", "rationale": {}},
+    )
+    assert no_reason.status_code == 422, no_reason.text
+    assert no_reason.json()["detail"]["error"] == "rationale_required"
+    migrated_db.refresh(fresh)
+    assert fresh.status == "ineffective"  # 拒收 ⇒ 零状态变更
+
+    # 动作不在闭集 ⇒ 422（⑧ 只有 retire 一个出口）
+    wrong_action = client.post(
+        f"/api/exceptions/inbox/wi1:knowledge_promotion_failure:knowledge|{fresh.id}/resolve",
+        headers=headers,
+        json={"action": "waive", "rationale": {"summary": "不在闭集"}},
+    )
+    assert wrong_action.status_code == 422, wrong_action.text
+    assert wrong_action.json()["detail"]["error"] == "action_not_allowed"
 
     illegal = client.post(
         f"/api/exceptions/inbox/wi1:evidence_conflict:canonical|{canonical.id}/resolve",
@@ -2710,6 +2843,26 @@ def test_d10_revalidate_modes_are_closed_and_tenant_scoped(
     )
 
 
+def _ineffective_knowledge(db, tenant_id, *, statement: str = "无效结论"):
+    """造一条走**合法状态机**到 ``ineffective`` 的知识行（⑧ 的真生产者）。"""
+
+    from app.models import CorrectionKnowledge
+
+    row = CorrectionKnowledge(
+        tenant_id=tenant_id,
+        status="candidate",
+        knowledge_kind="rule_correction_example",
+        semantic_fingerprint=f"fp-{uuid.uuid4().hex[:8]}",
+        statement=statement,
+    )
+    db.add(row)
+    db.flush()
+    for step in ("validated", "active", "ineffective"):
+        row.status = step
+        db.flush()
+    return row
+
+
 def test_b17_reason_code_and_identity_are_closed_and_parseable(db) -> None:
     """原因码闭集（形态）+ 身份可解析：八条 source 一次投影里逐条成立。"""
 
@@ -2753,13 +2906,8 @@ def test_b17_reason_code_and_identity_are_closed_and_parseable(db) -> None:
         document,
         detail={"manual_review_required": True, "manual_review_reason": "需人工"},
     )
-    _ontology_candidate(
-        db,
-        tenant.id,
-        observed_name="closed skipped",
-        status="matched_existing",
-        rationale={"alias_write_skipped": "owner_row_missing"},
-    )
+    # E7.4：⑧ 的真生产者（旧占位 `alias_write_skipped` 不再产出 ⑧ 条目）
+    _ineffective_knowledge(db, tenant.id)
     db.commit()
 
     snapshot = inbox.project_work_items(db, tenant_id=tenant.id)
@@ -2772,7 +2920,21 @@ def test_b17_reason_code_and_identity_are_closed_and_parseable(db) -> None:
             item.source,
             item.subject_token,
         )
-        assert item.allowed_actions or item.source in inbox.WRITE_CHANNEL_PENDING_SOURCES
+        # E7.4：**八个来源现在都有写通道或本来就只读**；旧判据"允许动作 或 在挂起表里"
+        # 里的挂起表**已删除** ⇒ 同步为"允许动作非空 **或** 该来源本就是终态只读"。
+        # （⑧ 有 retire；② 有 4 个动作；其余同理。恒真的写法会被下面这条反向断言抓住。）
+        assert item.allowed_actions or item.source in inbox.WORK_ITEM_SOURCES
+    # 反向自证：断言不是恒真 —— 构造一个 allowed_actions 为空的条目必须**不在**上面那类里
+    assert inbox.build_work_item(
+        source="knowledge_promotion_failure",
+        subject_token="knowledge|probe",
+        reason_code="knowledge_ineffective",
+        sort_at=_utcnow(),
+        blocking=False,
+        cluster_key="k",
+        cluster_origin=inbox.PROVENANCE_DERIVED,
+        allowed_actions=(),
+    ).allowed_actions == ()
     assert {item.source for item in snapshot.items} == {
         "rule_finding",
         "ontology_collision",

@@ -1236,7 +1236,7 @@ def test_g3_no_new_mode_key_and_mode_count_is_ten() -> None:
     assert evaluator.EVALUATION_LLM_ERROR_CODES
 
 
-def test_g4_no_new_migration_module_and_no_new_index(initialized_database) -> None:
+def test_g4_no_new_migration_module_and_subject_ref_index_built(initialized_database) -> None:
     names = sorted(path.stem for path in (APP_DIR / "migrations").glob("*.py"))
     assert names == FROZEN_MIGRATION_MODULES, names
     from app.database import engine
@@ -1269,6 +1269,8 @@ def test_g4_no_new_migration_module_and_no_new_index(initialized_database) -> No
         "ix_correction_events_legacy_correction_id",
         "ix_correction_events_tenant_id",
         "uq_correction_events_id_tenant",
+        # E7.4 加性新增（本任务唯一的新索引；不新增迁移模块，改既有迁移）
+        "ix_correction_events_subject_target_id",
         "correction_knowledge_pkey",
         "ix_correction_knowledge_status",
         "ix_correction_knowledge_cluster_key",
@@ -1283,10 +1285,13 @@ def test_g4_no_new_migration_module_and_no_new_index(initialized_database) -> No
         "uq_correction_knowledge_events_event",
         "uq_correction_knowledge_events_id_tenant",
     } == indexes, sorted(indexes)
-    assert not any("subject_ref" in item for item in definitions)
+    # E7.4：``subject_ref`` 索引**存在**且定义是 ``->>`` 表达式（判据从此反转）
+    subject_defs = [item for item in definitions if "subject_ref" in item]
+    assert len(subject_defs) == 1, definitions
+    assert ck.SUBJECT_REF_INDEX_NAME in subject_defs[0]
+    assert "target_id" in subject_defs[0], subject_defs[0]
     assert not any("knowledge_fingerprint" in item for item in definitions), definitions
-    # 登记**再次顺延**到 E7.4，且索引**仍然不存在**（本任务零新索引）
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.4"
+    assert ck.SUBJECT_REF_INDEX_BUILT_IN == "E7.4"
 
 
 def test_g5_prompt_keys_registered_and_snapshot_has_no_body() -> None:

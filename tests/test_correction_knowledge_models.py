@@ -324,10 +324,17 @@ def test_a3_seven_frozen_assertions_unchanged_and_new_tables_outside() -> None:
     assert "learning.knowledge_promotion_v2_mode" in MODE_KEYS
 
 
-def test_a14_subject_ref_index_registered_not_built(initialized_database) -> None:
-    """审查登记项：``subject_ref`` **刻意不建**表达式/GIN 索引（E7.3 实测仍无此查询 ⇒ 再顺延 E7.4）。"""
+def test_a14_subject_ref_index_built_and_definition_matches_read_shape(
+    initialized_database,
+) -> None:
+    """E7.4：``subject_ref`` 表达式索引**真的建了**（三次顺延 → 本次落地）。
 
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.4"
+    改名同步：旧名 ``SUBJECT_REF_INDEX_REGISTERED_FOR``（"登记给谁"）→
+    ``SUBJECT_REF_INDEX_BUILT_IN``（"建在哪个版本"）+ ``SUBJECT_REF_INDEX_NAME``（单一真源）。
+    判据从"索引**不存在**"反转为"索引**存在**且定义就是读面用的形状"。
+    """
+
+    assert ck.SUBJECT_REF_INDEX_BUILT_IN == "E7.4"
     with engine.connect() as conn:
         definitions = [
             row[0]
@@ -336,7 +343,11 @@ def test_a14_subject_ref_index_registered_not_built(initialized_database) -> Non
                 {"t": ck.CORRECTION_EVENT_TABLE},
             ).all()
         ]
-    assert not any("subject_ref" in definition for definition in definitions), definitions
+    hit = [item for item in definitions if ck.SUBJECT_REF_INDEX_NAME in item]
+    assert len(hit) == 1, definitions
+    # 定义必须含 ``subject_ref`` 与 ``target_id``（``->>`` 表达式，不是别的列上的同名索引）
+    assert "subject_ref" in hit[0] and "target_id" in hit[0], hit[0]
+    assert "tenant_id" in hit[0], hit[0]
 
 
 def test_a4_new_models_do_not_inherit_rule_lifecycle_marker() -> None:

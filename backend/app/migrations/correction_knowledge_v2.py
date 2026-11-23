@@ -30,8 +30,10 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
 from ..models.correction_knowledge import (
+    CORRECTION_EVENT_TABLE,
     CORRECTION_KNOWLEDGE_TABLES,
     CORRECTION_MAINTENANCE_SETTING as MAINTENANCE_SETTING,
+    SUBJECT_REF_INDEX_NAME,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +110,53 @@ $correction_event_immutable$;
 TRIGGER_FUNCTION_SQL: tuple[tuple[str, str], ...] = (
     (IMMUTABLE_GUARD_FUNCTION, _IMMUTABLE_GUARD_SQL),
 )
+
+
+# ============================================================================
+# E7.4：``subject_ref`` 表达式索引（**对既有库补建**，新库由 ``__table_args__`` 建）
+# ============================================================================
+
+#: 索引定义按**单一真源** ``SUBJECT_REF_INDEX_NAME`` 与 ``models`` 逐个字对齐：
+#: ``(tenant_id, (subject_ref ->> 'target_id'))``。``->>`` 而不是 ``->``：读面按
+#: **文本等值**过滤 ``target_id``（``->`` 得到 ``jsonb``，等值比较用不上 btree）。
+SUBJECT_REF_INDEX_SQL: str = (
+    f"CREATE INDEX IF NOT EXISTS {SUBJECT_REF_INDEX_NAME} "
+    f"ON {CORRECTION_EVENT_TABLE} (tenant_id, (subject_ref ->> 'target_id'))"
+)
+
+
+def ensure_subject_ref_index(conn: Connection) -> None:
+    """幂等补建 ``subject_ref`` 表达式索引（``IF NOT EXISTS`` ⇒ 可重复执行、含 down 安全）。
+
+    回滚 = ``DROP INDEX IF EXISTS``（纯读投影的**唯一**结构依赖；索引缺失只降速，
+    不会让任何写入失败）。
+    """
+
+    conn.execute(text(SUBJECT_REF_INDEX_SQL))
+
+
+def subject_ref_index_exists(conn: Connection, schema: str | None = None) -> bool:
+    """索引是否已存在（装后自检 + 测试共用；**按 schema 收敛**，不靠 search_path 猜）。"""
+
+    resolved_schema = schema or conn.execute(text("SELECT current_schema()")).scalar_one()
+    return bool(
+        conn.execute(
+            text(
+                """
+                SELECT 1
+                FROM pg_indexes
+                WHERE schemaname = :schema_name
+                  AND tablename = :table_name
+                  AND indexname = :index_name
+                """
+            ),
+            {
+                "schema_name": resolved_schema,
+                "table_name": CORRECTION_EVENT_TABLE,
+                "index_name": SUBJECT_REF_INDEX_NAME,
+            },
+        ).scalar()
+    )
 
 
 # ============================================================================
@@ -194,6 +243,8 @@ def apply_correction_knowledge_v2_migration(engine: Engine) -> None:
 
     ensure_correction_knowledge_tables(engine)
     with engine.begin() as conn:
+        # E7.4：新库索引随 create_all 落地；既有库靠这一句补建（幂等，含 down 安全）。
+        ensure_subject_ref_index(conn)
         install_correction_knowledge_triggers(conn)
         missing_tables = [
             name
@@ -205,13 +256,14 @@ def apply_correction_knowledge_v2_migration(engine: Engine) -> None:
             for table, trigger, _function, _events in ALL_TRIGGER_SPECS
             if not correction_knowledge_trigger_installed(conn, table, trigger)
         ]
-        if missing_tables or missing_triggers:
-            # 缺表 = 修正事件无处落地（记账静默丢失）；缺触发器 = 不可变性执法残缺。
-            # 两者都不能静默：宁可启动失败。
+        if missing_tables or missing_triggers or not subject_ref_index_exists(conn):
+            # 缺表 = 修正事件无处落地（记账静默丢失）；缺触发器 = 不可变性执法残缺；
+            # 缺索引 = ④ 的按实例读面退化成全表扫描。三者都不能静默：宁可启动失败。
             raise RuntimeError(
                 "修正知识层迁移 v2 失败："
-                f"缺表 {missing_tables}，缺触发器 {missing_triggers}"
-                f"（应装 {len(ALL_TRIGGER_SPECS)} 个）"
+                f"缺表 {missing_tables}，缺触发器 {missing_triggers}，"
+                f"缺索引 {SUBJECT_REF_INDEX_NAME}"
+                f"（应装 {len(ALL_TRIGGER_SPECS)} 个触发器 + 1 个索引）"
             )
     logger.info(
         "修正知识层迁移 v2 完成：%d 张表 + %d 个触发器",
@@ -224,11 +276,14 @@ __all__ = [
     "ALL_TRIGGER_SPECS",
     "IMMUTABLE_GUARD_FUNCTION",
     "MAINTENANCE_SETTING",
+    "SUBJECT_REF_INDEX_SQL",
     "TRIGGER_FUNCTION_SQL",
     "TRIGGER_SPECS",
     "TRUNCATE_TRIGGER_SPECS",
     "apply_correction_knowledge_v2_migration",
     "correction_knowledge_trigger_installed",
     "ensure_correction_knowledge_tables",
+    "ensure_subject_ref_index",
     "install_correction_knowledge_triggers",
+    "subject_ref_index_exists",
 ]

@@ -2132,7 +2132,9 @@ REGISTERED_STRING_COLLECTIONS: dict[str, set[str]] = {
         "RISK_LEVELS",
         "RISK_RANK",
         "WORK_ITEM_SOURCES",
-        "WRITE_CHANNEL_PENDING_SOURCES",
+        # E7.4 登记同步：挂起表常量删除（⑧ 有真生产者）⇒ 换成 ⑧ 的动作闭集。
+        # 双向登记表仍然要求"未登记的新集合报红"（判据没有放宽）。
+        "KNOWLEDGE_PROMOTION_ACTIONS",
     },
     "routers/rule_versions.py": set(),
 }

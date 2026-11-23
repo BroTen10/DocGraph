@@ -1448,8 +1448,11 @@ def test_contract_actions_closed_set_matches_service(db) -> None:
     assert actions == {"undo", "provide_term", "new_provisional", "reject", "request_sample"}
     assert set(inbox.ONTOLOGY_ACTIONS) <= actions
     assert set(inbox.FIELD_BINDING_ACTIONS) <= actions
-    assert "field_binding_conflict" not in inbox.WRITE_CHANNEL_PENDING_SOURCES
-    assert "knowledge_promotion_failure" in inbox.WRITE_CHANNEL_PENDING_SOURCES
+    # E7.4 登记同步（**不是放宽**）：`WRITE_CHANNEL_PENDING_SOURCES` 常量已按 Q6 裁决
+    # **删除**（⑧ 有真生产者 + 真写通道 `retire`）。原来的两条断言钉的是"谁还挂着"，
+    # 现在钉的是"挂起表这个概念已经不存在，且 ⑧ 的动作闭集就是 retire"。
+    assert not hasattr(inbox, "WRITE_CHANNEL_PENDING_SOURCES")
+    assert inbox.KNOWLEDGE_PROMOTION_ACTIONS == ("retire",)
 
     from app.services.rule_lifecycle_service import LifecycleValidationError
 

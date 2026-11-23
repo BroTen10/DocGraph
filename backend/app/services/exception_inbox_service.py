@@ -19,9 +19,14 @@
 ⑤     ``review_evidence_gap``    ``review_results.detail["evidence_gap"]``（按同 need 折叠）
 ⑥     ``review_manual_review``   ``review_results.detail["manual_review_required"]``
 ⑦     ``review_judge_challenged`` ``detail["judge_challenged"]`` / ``detail["judge_errors"]``
-⑧     ``knowledge_promotion_failure`` 生产者**不存在**（E7.2/E7.3 未实现）⇒ 零条目 +
-                                  ``no_producer``；最近似事实 ``ontology_candidates``
-                                  上的 ``rationale["alias_write_skipped"]``（每行 1 条）
+⑧     ``knowledge_promotion_failure`` **E7.4 起有真生产者**（读者 = ``status='ineffective'``
+      的知识行 ∪ ``knowledge_promotion_failure`` 失败指标）⇒ 条目身份
+      ``wi1:knowledge_promotion_failure:knowledge|<id>``，动作闭集 ``('retire',)``；
+      无 ``ineffective`` 行时零条目 + ``no_producer``（**口径不变**，但
+      ``detail.producers`` 列出真实生产者、``missing_producer`` 为 ``null``）。
+      ⚠️ **E7.4 退场的占位**：旧"最近似事实"（``ontology_candidates.rationale`` 上的
+      ``alias_write_skipped``，每行 1 条）**不再作为 ⑧ 条目**——⑧ 现在只讲"知识晋升失败"。
+      该事实本身仍可读（本体候选 API 的 ``rationale``），不再伪装成 ⑧ 的产物。
 ===== ========================== ==================================================
 
 三类不变量（本模块是这些不变量的**单一实现**）：
@@ -33,7 +38,10 @@
 2. **只委派、不构造源行（Q6 / 红线 2）**：本模块**绝不**构造 ``FindingResolution`` /
    ``ReviewResult`` / ``CanonicalFact`` / ``FieldBinding`` 行（AST 守卫断言）。resolve 与
    revalidate 一律调用既有入口；E6.3 起 ③ 走 ``field_binding_service``（仍只委派），
-   只有 ⑧（``knowledge_promotion_failure``，E7.2/E7.3 未实现）仍 ``409 source_write_channel_pending``。
+   ⑧（``knowledge_promotion_failure``）**E7.4 起有写通道**：``retire`` 委派
+   ``knowledge_candidate_service.retire_knowledge_candidate``（``WRITE_CHANNEL_PENDING_SOURCES``
+   常量已**删除**——"移出挂起表"的正确做法是删常量，不是置空元组：空集合会被
+   ``module_string_collections`` 扫描跳过 ⇒ 双向登记表失效）。
 3. **取不到 = ``null``，绝不编造（Q4 / 红线 1）**：九字段逐字段给出 ``provenance``
    （逐字来自源数据的码才算 ``row``；② 仅候选 / ③ / ④ / ⑥⑦ 的**合成码**一律
    ``derived:<判据>``）。``recommended_action`` **绝不来自"原因码 → 动作"映射表**
@@ -126,10 +134,21 @@ REVIEW_SOURCES: tuple[str, ...] = (
     "review_judge_challenged",
 )
 
-#: 写通道挂起（归 E7.3）：resolve 一律 409，**绝不新建写通道**。
-#: E6.3 起 ③ ``field_binding_conflict`` **已建立**写通道（``field_binding_service``）⇒ 移出本表；
-#: 仅 ⑧ ``knowledge_promotion_failure`` 仍挂起（生产者 E7.2/E7.3 未实现）。
-WRITE_CHANNEL_PENDING_SOURCES: tuple[str, ...] = ("knowledge_promotion_failure",)
+#: ⑧ ``knowledge_promotion_failure`` 的**动作闭集**（Task E7.4，Q9）：
+#: 唯一人类出口 = **退役**（``knowledge_candidate_service.retire_knowledge_candidate``，
+#: 委派而不是重实现）。**没有**第二个动作：淘汰一条已判定无效的知识只该有一个出口。
+KNOWLEDGE_PROMOTION_ACTIONS: tuple[str, ...] = ("retire",)
+
+#: ⑧ 的读者（Q6 裁决，**两个来源的并集**）：
+#: ① ``correction_knowledge WHERE status='ineffective'``（行级事实）；
+#: ② ``refactor_metric_events WHERE event_type='knowledge_promotion_failure'``
+#: （指标级事实；用来兜住"行已被删/状态又变了"的失败，且带原因码）。
+KNOWLEDGE_INEFFECTIVE_STATUS: str = "ineffective"
+KNOWLEDGE_FAILURE_EVENT_TYPE: str = "knowledge_promotion_failure"
+KNOWLEDGE_TABLE: str = "correction_knowledge"
+
+#: ⑧ 条目的 ``subject_token`` 前缀（身份逐字 = ``wi1:knowledge_promotion_failure:knowledge|<id>``）。
+KNOWLEDGE_SUBJECT_PREFIX: str = "knowledge|"
 
 #: 确定性 revalidate 只覆盖 ①②（Q7）。
 DETERMINISTIC_REVALIDATE_SOURCES: tuple[str, ...] = ("rule_finding", "ontology_collision")
@@ -738,8 +757,6 @@ def attach_bulk_readiness(items: Sequence[WorkItem]) -> tuple[WorkItem, ...]:
     for item in items:
         peers = by_cluster.get(item.cluster_key, [])
         blockers: list[str] = []
-        if item.source in WRITE_CHANNEL_PENDING_SOURCES:
-            blockers.append("source_write_channel_pending")
         if len(peers) < 2:
             blockers.append("cluster_size_lt_2")
         if len({peer.recommended_action for peer in peers}) > 1:
@@ -791,8 +808,6 @@ def build_clusters(items: Sequence[WorkItem]) -> tuple[ClusterGroup, ...]:
             actions = set(item.allowed_actions)
             common = actions if common is None else (common & actions)
         blockers: set[str] = set()
-        if any(item.source in WRITE_CHANNEL_PENDING_SOURCES for item in members):
-            blockers.add("source_write_channel_pending")
         if len(members) < 2:
             blockers.add("cluster_size_lt_2")
         if len({item.recommended_action for item in members}) > 1:
@@ -891,7 +906,9 @@ def _load_rule_findings(
 def _load_ontology_candidates(
     db: Session, *, tenant_id: uuid.UUID, snapshot_at: datetime, cap: int
 ) -> tuple[list[OntologyCandidate], bool]:
-    """② ``escalated_collision`` + ⑧ 最近似事实（``rationale.alias_write_skipped``）。"""
+    """② ``escalated_collision``（**E7.4 起 ⑧ 不再读本表**：它改读 ``correction_knowledge``
+    与失败指标 —— "最近似事实"占位随真生产者落地而退场，原因码与条数如实登记在 ⑧ 的
+    ``source_ref``/``source report`` 上）。"""
 
     stmt = (
         select(OntologyCandidate)
@@ -1336,43 +1353,130 @@ def _ontology_reason_code(candidate: OntologyCandidate) -> str:
     return "ontology_collision_unattributed"
 
 
-def _alias_write_skipped_item(candidate: OntologyCandidate) -> WorkItem:
-    """⑧ 最近似事实：``rationale["alias_write_skipped"]``（每行恰好 1 条）。"""
+def _load_knowledge_failure_facts(
+    db: Session, *, tenant_id: uuid.UUID, snapshot_at: datetime, cap: int
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """⑧ 的两个事实来源（Q6 逐字）：``ineffective`` 知识行 ∪ ``knowledge_promotion_failure`` 指标。
 
-    rationale = dict(candidate.rationale or {})
-    skipped = str(rationale.get("alias_write_skipped") or "").strip()
+    返回 ``{knowledge_id: 事实}``（**按知识行合并**，原因码取指标里的那个，取不到则用
+    ``knowledge_ineffective``）。两个来源各自带自己的上限，合并后由调用方再截断。
+
+    **为什么是并集**（而不是只读状态列）：复评 ``worsened ⇒ ineffective`` 时同时发
+    ``knowledge_promotion_failure`` 指标（E7.3）。只读状态列会漏掉"已经被人退役/又变了状态"
+    的历史失败；只读指标会漏掉"指标写入失败但仍处于 ineffective"的行。两个都读，
+    并且**如实标注每条来自哪个来源**（``source_ref.observed_via``）。
+    """
+
+    from ..models import CorrectionKnowledge
+    from ..models import RefactorMetricEvent
+
+    facts: dict[str, dict[str, Any]] = {}
+    # ``snapshot_at`` 可为 ``None``（无上界）⇒ 不能把 ``None`` 塞进比较算子
+    # （SQLAlchemy 会拒收：`Only '=', '!=', ... operators can be used with None`）。
+    rows_stmt = (
+        select(CorrectionKnowledge)
+        .where(
+            CorrectionKnowledge.tenant_id == tenant_id,
+            CorrectionKnowledge.status == KNOWLEDGE_INEFFECTIVE_STATUS,
+        )
+        .order_by(CorrectionKnowledge.updated_at.desc(), CorrectionKnowledge.id.asc())
+        .limit(int(cap) + 1)
+    )
+    if snapshot_at is not None:
+        rows_stmt = rows_stmt.where(CorrectionKnowledge.updated_at <= snapshot_at)
+    rows = list(db.execute(rows_stmt).scalars().all())
+    row_truncated = len(rows) > cap
+    for row in rows[:cap]:
+        facts[str(row.id)] = {
+            "knowledge_id": str(row.id),
+            "status": str(row.status),
+            "knowledge_kind": row.knowledge_kind,
+            "applicability": row.applicability,
+            "doc_type": row.doc_type,
+            "statement_present": bool((row.statement or "").strip()),
+            "recurrence_count": int(row.recurrence_count or 0),
+            "member_count": int(row.member_count or 0),
+            "evaluation_mode": (
+                str((row.evaluation or {}).get("mode"))
+                if isinstance(row.evaluation, dict) and (row.evaluation or {}).get("mode")
+                else None
+            ),
+            "observed_via": ["correction_knowledge.status"],
+        }
+
+    metrics_stmt = (
+        select(RefactorMetricEvent)
+        .where(
+            RefactorMetricEvent.tenant_id == tenant_id,
+            RefactorMetricEvent.event_type == KNOWLEDGE_FAILURE_EVENT_TYPE,
+        )
+        .order_by(RefactorMetricEvent.created_at.desc(), RefactorMetricEvent.id.asc())
+        .limit(int(cap) + 1)
+    )
+    if snapshot_at is not None:
+        metrics_stmt = metrics_stmt.where(RefactorMetricEvent.created_at <= snapshot_at)
+    metrics = list(db.execute(metrics_stmt).scalars().all())
+    metric_truncated = len(metrics) > cap
+    for metric in metrics[:cap]:
+        refs = dict(metric.refs or {})
+        knowledge_id = str(refs.get("knowledge_id") or "").strip()
+        if not knowledge_id:
+            continue
+        fact = facts.setdefault(
+            knowledge_id,
+            {
+                "knowledge_id": knowledge_id,
+                "status": None,
+                "observed_via": [],
+            },
+        )
+        fact["observed_via"] = [*fact.get("observed_via", []), "refactor_metric_events"]
+        fact.setdefault("reason_code", str(metric.reason_code or "") or None)
+        fact["metric_counts"] = dict(metric.counts or {})
+        fact["metric_at"] = _as_dt(metric.created_at)
+    return facts, bool(row_truncated or metric_truncated)
+
+
+def _knowledge_promotion_failure_item(fact: Mapping[str, Any]) -> WorkItem:
+    """⑧ 一条条目：**一条知识行恰好一条**（身份 ``knowledge|<id>``，逐字）。"""
+
+    knowledge_id = str(fact["knowledge_id"])
+    reason_code = str(fact.get("reason_code") or "knowledge_ineffective")
+    status = fact.get("status")
+    # 动作闭集：**只有行还在、且状态允许退役**时才给 ``retire``。
+    # 只剩指标（行已不在）⇒ 没有可退役的对象 ⇒ 零动作（前端不会出现死按钮）。
+    actions = KNOWLEDGE_PROMOTION_ACTIONS if status == KNOWLEDGE_INEFFECTIVE_STATUS else ()
+    doc_types = [str(fact["doc_type"])] if fact.get("doc_type") else []
     return build_work_item(
         source="knowledge_promotion_failure",
-        subject_token=f"alias_write_skipped|{candidate.id}",
-        reason_code=skipped or "alias_write_skipped",
-        sort_at=_as_dt(candidate.updated_at),
+        subject_token=f"{KNOWLEDGE_SUBJECT_PREFIX}{knowledge_id}",
+        reason_code=reason_code,
+        sort_at=fact.get("metric_at") or datetime.now(),
         blocking=False,
         cluster_key=cluster_key_for_item(
             source="knowledge_promotion_failure",
-            reason_code=skipped or "alias_write_skipped",
-            doc_types=_ontology_doc_types(candidate),
+            reason_code=reason_code,
+            doc_types=doc_types,
             row_cluster_key=None,
         )[0],
         cluster_origin=PROVENANCE_DERIVED,
-        allowed_actions=(),  # 写通道挂起（归 E7.2/E7.3）
+        allowed_actions=actions,
         source_ref={
-            "candidate_id": str(candidate.id),
-            "ontology_kind": candidate.kind,
-            "ontology_status": candidate.status,
-            "observed_name": candidate.observed_name,
-            "owner_name": candidate.owner_name,
-            "matched_canonical": candidate.matched_canonical,
-            "alias_written": bool(candidate.alias_written),
-            "rationale_keys": sorted(rationale),
-            "producer": "ontology_resolver.resolve_batch",
-            "nearest_fact": True,
+            "knowledge_id": knowledge_id,
+            "knowledge_status": status,
+            "knowledge_kind": fact.get("knowledge_kind"),
+            "applicability": fact.get("applicability"),
+            "statement_present": fact.get("statement_present"),
+            "observed_via": sorted(set(fact.get("observed_via") or [])),
+            "metric_counts": dict(fact.get("metric_counts") or {}),
+            "producer": "knowledge_promotion.run_promotion",
         },
         candidates=(),
-        doc_types=_ontology_doc_types(candidate),
-        recommended_action=None,
-        recommended_action_provenance=UNAVAILABLE_NO_SOURCE,
-        risk_level=None,
-        risk_level_provenance=UNAVAILABLE_NO_SOURCE,
+        doc_types=doc_types,
+        recommended_action=(actions[0] if actions else None),
+        recommended_action_provenance=(PROVENANCE_DERIVED if actions else UNAVAILABLE_NO_SOURCE),
+        risk_level="medium" if actions else None,
+        risk_level_provenance=(PROVENANCE_DERIVED if actions else UNAVAILABLE_NO_SOURCE),
         attempt_count=None,
         attempt_count_provenance=UNAVAILABLE_NO_SOURCE,
     )
@@ -2047,7 +2151,18 @@ def project_work_items(
             )
         return policy_cache[key]
     escalated = [row for row in candidates if row.status == "escalated_collision"]
-    skipped_alias = [row for row in candidates if "alias_write_skipped" in dict(row.rationale or {})]
+    #: ⑧ 的两个事实来源（Q6）：``ineffective`` 知识行 ∪ 失败指标。
+    #: **读失败只降级 ⑧**（下面的 try/except 写 ``unavailable`` 报告），绝不连累其它源。
+    knowledge_facts: dict[str, Any] = {}
+    knowledge_truncated = False
+    try:
+        knowledge_facts, knowledge_truncated = _load_knowledge_failure_facts(
+            db, tenant_id=tenant_id, snapshot_at=bound, cap=cap
+        )
+    except Exception as exc:  # noqa: BLE001
+        message = f"{type(exc).__name__}: {exc}"[:200]
+        logger.warning("收件箱来源读取失败（降级该源）: knowledge_promotion_failure", exc_info=True)
+        reports.append(_report(KNOWLEDGE_FAILURE_EVENT_TYPE, items=0, error=message))
     linked_findings: dict[str, RuleFinding] = {}
     for candidate in escalated:
         for finding in findings:
@@ -2073,8 +2188,10 @@ def project_work_items(
             if linked is not None
             else _ontology_only_item(candidate)
         )
-    for candidate in skipped_alias:
-        collected["knowledge_promotion_failure"].append(_alias_write_skipped_item(candidate))
+    for fact in sorted(knowledge_facts.values(), key=lambda item: str(item["knowledge_id"])):
+        collected[KNOWLEDGE_FAILURE_EVENT_TYPE].append(
+            _knowledge_promotion_failure_item(fact)
+        )
 
     if "rule_finding" not in {report.source for report in reports}:
         leftover = [row for row in findings if str(row.id) not in consumed_findings]
@@ -2107,17 +2224,33 @@ def project_work_items(
                 },
             )
         )
+    if KNOWLEDGE_FAILURE_EVENT_TYPE not in {report.source for report in reports}:
+        produced = len(collected[KNOWLEDGE_FAILURE_EVENT_TYPE])
         reports.append(
             _report(
-                "knowledge_promotion_failure",
-                items=len(collected["knowledge_promotion_failure"]),
-                scanned=len(skipped_alias),
-                truncated=candidates_truncated,
-                reason_code=None if skipped_alias else "no_producer",
+                KNOWLEDGE_FAILURE_EVENT_TYPE,
+                items=produced,
+                scanned=len(knowledge_facts),
+                truncated=knowledge_truncated,
+                # **无 ``ineffective`` 时仍 ``no_producer``**（Q6 逐字；既有渲染口径不变）：
+                # 这里说的是"本档没有产出条目"，不是"生产者不存在" —— 生产者在
+                # ``detail.producers`` 里逐字列出（见 ``missing_producer: null``）。
+                reason_code=None if produced else "no_producer",
                 no_producer=True,
                 detail={
-                    "producers": ["ontology_candidate.rationale.alias_write_skipped"],
-                    "missing_producer": "knowledge_promotion_v2:E7.2/E7.3_not_implemented",
+                    "producers": [
+                        f"{KNOWLEDGE_TABLE}.status={KNOWLEDGE_INEFFECTIVE_STATUS}",
+                        "refactor_metric_events.event_type=" + KNOWLEDGE_FAILURE_EVENT_TYPE,
+                    ],
+                    # E7.4：生产者**已实现** ⇒ 这里不再有"未实现"的缺生产者声明。
+                    "missing_producer": None,
+                    "observed_via": sorted(
+                        {
+                            source
+                            for fact in knowledge_facts.values()
+                            for source in (fact.get("observed_via") or [])
+                        }
+                    ),
                 },
             )
         )
@@ -2495,14 +2628,6 @@ def resolve_work_item(
         db, tenant_id=tenant_id, work_item_id_value=work_item_id_value, mode=mode
     )
     verify_source_ref(item, body.get("source_ref"))
-    # 写通道挂起**先于**动作/主体校验：③⑧ 一律 409（任务书口径），绝不因动作非法改判 422
-    if item.source in WRITE_CHANNEL_PENDING_SOURCES:
-        raise InboxError(
-            "source_write_channel_pending",
-            f"{item.source} 的写通道尚未建立（归 E6.3/E7.3），本收件箱只读不写",
-            status_code=409,
-            details={"source": item.source, "work_item_id": item.work_item_id},
-        )
     if resolver_type not in ("llm", "human", "system"):
         raise InboxError(
             "resolver_type_invalid",
@@ -2568,6 +2693,17 @@ def resolve_work_item(
             resolver_id=resolver_id,
             resolver_type=resolver_type,
         )
+    elif item.source == KNOWLEDGE_FAILURE_EVENT_TYPE:
+        outcome = _dispatch_knowledge_promotion(
+            db,
+            tenant_id=tenant_id,
+            item=item,
+            action=normalized,
+            body=body,
+            actor_user_id=actor_user_id,
+            resolver_id=resolver_id,
+            resolver_type=resolver_type,
+        )
     elif item.source in REVIEW_SOURCES:
         outcome = _dispatch_review(
             db,
@@ -2579,7 +2715,7 @@ def resolve_work_item(
             resolver_id=resolver_id,
             resolver_type=resolver_type,
         )
-    else:  # pragma: no cover - 闭集穷尽
+    else:  # pragma: no cover - 闭集穷尽（八个来源都已覆盖；这里是"不可达"的保险）
         raise InboxError(
             "source_write_channel_pending",
             f"{item.source} 暂无写通道",
@@ -2956,6 +3092,78 @@ def _dispatch_evidence(
     )
 
 
+def _dispatch_knowledge_promotion(
+    db: Session,
+    *,
+    tenant_id: uuid.UUID,
+    item: WorkItem,
+    action: str,
+    body: Mapping[str, Any],
+    actor_user_id: uuid.UUID | None,
+    resolver_id: str,
+    resolver_type: str = "human",
+) -> ResolveOutcome:
+    """⑧ ``retire`` ⇒ **委派** ``knowledge_candidate_service.retire_knowledge_candidate``。
+
+    与 ④ 同一条纪律（红线 2 / Q6）：收件箱**只做身份校验 + 委派**，绝不构造知识行、
+    绝不自己写状态（``can_retrieve`` / 状态机判据只在知识服务里）。理由从
+    ``rationale`` 里取（与其它源同一形状：``rationale["summary"]`` 优先，其次
+    ``rationale["reason"]``）；**取不到就拒收**（人工否决必须可追溯）。
+    """
+
+    from . import knowledge_candidate_service as candidates
+
+    if action != "retire":
+        raise InboxError(
+            "action_not_allowed",
+            f"⑧ 只接受 retire，收到 {action!r}",
+            status_code=422,
+            details={"allowed_actions": list(KNOWLEDGE_PROMOTION_ACTIONS)},
+        )
+    rationale = body.get("rationale")
+    reason = ""
+    if isinstance(rationale, Mapping):
+        reason = str(rationale.get("summary") or rationale.get("reason") or "").strip()
+    elif isinstance(rationale, str):
+        reason = rationale.strip()
+    if not reason:
+        raise InboxError(
+            "rationale_required",
+            "retire 需要理由（rationale.summary）；人工否决必须可追溯",
+            status_code=422,
+        )
+    knowledge_id = str(item.source_ref.get("knowledge_id") or "").strip()
+    if not knowledge_id:
+        raise InboxError(
+            "work_item_stale", "条目不含 knowledge_id", status_code=404
+        )
+    row = candidates.retire_knowledge_candidate(
+        db,
+        tenant_id,
+        uuid.UUID(knowledge_id),
+        reason=reason,
+        retired_by=actor_user_id if resolver_type == "human" else None,
+    )
+    if row is None:
+        raise InboxError(
+            "work_item_stale", "知识行已不存在（绝不半应用）", status_code=404
+        )
+    return ResolveOutcome(
+        work_item_id=item.work_item_id,
+        source=item.source,
+        action=action,
+        status="retired",
+        dispatched=(
+            {
+                "channel": "knowledge_candidate_service.retire_knowledge_candidate",
+                "knowledge_id": str(row.id),
+                "knowledge_status": str(row.status),
+            },
+        ),
+        detail={"knowledge_id": str(row.id), "retired_reason": row.retire_reason},
+    )
+
+
 def _active_slot_status(
     db: Session, *, tenant_id: uuid.UUID, document_id: uuid.UUID
 ) -> dict[str, str]:
@@ -3155,10 +3363,6 @@ def bulk_resolve_work_items(
     if len(risks) != 1:
         violations.append({"reason": "risk_level_mismatch"})
     for item in items:
-        if item.source in WRITE_CHANNEL_PENDING_SOURCES:
-            violations.append(
-                {"work_item_id": item.work_item_id, "reason": "source_write_channel_pending"}
-            )
         if action not in item.allowed_actions:
             violations.append(
                 {"work_item_id": item.work_item_id, "reason": "action_not_allowed"}
@@ -4089,7 +4293,11 @@ __all__ = [
     "WORK_ITEM_ID_PREFIX",
     "WORK_ITEM_SCHEMA_VERSION",
     "WORK_ITEM_SOURCES",
-    "WRITE_CHANNEL_PENDING_SOURCES",
+    "KNOWLEDGE_FAILURE_EVENT_TYPE",
+    "KNOWLEDGE_INEFFECTIVE_STATUS",
+    "KNOWLEDGE_PROMOTION_ACTIONS",
+    "KNOWLEDGE_SUBJECT_PREFIX",
+    "KNOWLEDGE_TABLE",
     "ClusterGroup",
     "InboxError",
     "InboxSnapshot",

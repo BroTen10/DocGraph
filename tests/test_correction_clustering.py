@@ -1619,8 +1619,10 @@ def test_f5_chain_of_thought_keys_rejected_on_six_columns(db, default_tenant_id)
         db.rollback()
 
 
-def test_f6_subject_ref_index_deferred_to_e73_and_absent(initialized_database) -> None:
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.4"
+def test_f6_subject_ref_index_built_for_e74_read_shape(initialized_database) -> None:
+    """E7.4：``subject_ref`` 索引**已建**（前三次顺延的理由是"没有该查询形状"；E7.4 有了）。"""
+
+    assert ck.SUBJECT_REF_INDEX_BUILT_IN == "E7.4"
     with engine.connect() as conn:
         definitions = [
             row[0]
@@ -1629,7 +1631,7 @@ def test_f6_subject_ref_index_deferred_to_e73_and_absent(initialized_database) -
                 {"t": ck.CORRECTION_EVENT_TABLE},
             ).all()
         ]
-    assert not any("subject_ref" in definition for definition in definitions)
+    assert any(ck.SUBJECT_REF_INDEX_NAME in item for item in definitions), definitions
 
 
 def test_f7_writer_and_producer_registries_are_honest() -> None:
