@@ -70,6 +70,7 @@ def init_db() -> None:
         auth_session,   # noqa: F401
         check_intent,   # noqa: F401
         contract,       # noqa: F401
+        correction_knowledge,  # noqa: F401  (E7.1：修正事件 3 张表)
         document,       # noqa: F401
         document_type,  # noqa: F401
         identity,       # noqa: F401
@@ -158,6 +159,13 @@ def init_db() -> None:
     from .migrations.evidence_v2 import apply_evidence_v2_migration
 
     apply_evidence_v2_migration(engine)
+    # 修正知识层 v2（Task E7.1 / C1，Q3c）：3 张表幂等 create_all + 1 个不可变性触发器；
+    # **零存量迁移**（旧 llm_corrections 零 DDL，且旧数据不得被搬成 active knowledge，Q7②）。
+    from .migrations.correction_knowledge_v2 import (
+        apply_correction_knowledge_v2_migration,
+    )
+
+    apply_correction_knowledge_v2_migration(engine)
     # 规则流水号回填与存量提示清洗
     _migrate_rule_numbering()
     # 方案 A：存量已确认规则的缺陷标记为"已处理"（确认即认可）

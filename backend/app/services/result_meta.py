@@ -7,6 +7,20 @@ from typing import Optional
 
 from ..constants import CHECK_COMPLETENESS
 
+#: 人工改判时填写的**适用范围**（Task E6.5 / Q5；闭集五值逐字来自任务书 E7.1 的字段建议）。
+#: **不是**机读门：本轮的 applicability 只是"提示级"数据——进 ``detail.human_override``、
+#: 逐字进纠正账本 context（既有消费者 ``correction_ledger.judge_corrections_digest`` 会读到，
+#: 回灌给判定提示词）+ 进 UI；**按适用范围过滤回灌归 E7.2**。
+#: 也**不复用** ③ 的 ``scope`` 字段与词表（Q5/R11：避免两个 scope 语义），
+#: 更不是 ``finding_resolutions.applicability``（那是 waiver 的 JSONB spec，另一个概念）。
+#:
+#: Task E7.1 / Q4：**单一真源已移进** ``models.correction_knowledge``（同名字面量只在那里），
+#: 这里只做 re-export ⇒ **零读者改动**（``schemas.review`` / ``review_service`` /
+#: ``exception_inbox_service`` 仍按原名引用，且与模型侧**对象同一**）。**不做两处定义**。
+from ..models.correction_knowledge import (  # noqa: E402
+    CORRECTION_APPLICABILITY_VALUES as REVIEW_APPLICABILITY_VALUES,
+)
+
 # 问题状态机（C1，Violation Situation Pattern）：open(打开) → confirmed(确认) → fixed(修复) → closed(关闭)
 # 任意状态可回退 open（误判纠正）；closed 也可重开。
 RESULT_STATUS_FLOW: dict[str, set[str]] = {
@@ -20,20 +34,6 @@ VALID_RESULT_STATUSES: set[str] = set(RESULT_STATUS_FLOW)
 SEVERITY_HIGH = "high"
 SEVERITY_MEDIUM = "medium"
 SEVERITY_LOW = "low"
-
-#: 人工改判时填写的**适用范围**（Task E6.5 / Q5；闭集五值逐字来自任务书 E7.1 的字段建议）。
-#: **不是**机读门：本轮的 applicability 只是"提示级"数据——进 ``detail.human_override``、
-#: 逐字进纠正账本 context（既有消费者 ``correction_ledger.judge_corrections_digest`` 会读到，
-#: 回灌给判定提示词）+ 进 UI；**按适用范围过滤回灌归 E7.2**。
-#: 也**不复用** ③ 的 ``scope`` 字段与词表（Q5/R11：避免两个 scope 语义），
-#: 更不是 ``finding_resolutions.applicability``（那是 waiver 的 JSONB spec，另一个概念）。
-REVIEW_APPLICABILITY_VALUES: tuple[str, ...] = (
-    "this_result",
-    "this_rule",
-    "this_doc_type",
-    "this_semantic_cluster",
-    "tenant",
-)
 
 
 def default_status(result: str) -> str:
