@@ -41,6 +41,8 @@ from .tenant_scope import bind_tenant, tenant_get, tenant_select  # noqa: E402,F
 # 导入即注册规则生命周期不可变守卫（Task E1.1）。必须在 Base/engine/SessionLocal
 # 定义**之后**导入：守卫模块会 import models，而 models 依赖 database.Base。
 from .models import rule_lifecycle_guards as _rule_lifecycle_guards  # noqa: E402,F401
+# 导入即注册修正知识族守卫（Task E7.2 / Q8①：事件不可变 + 状态机 + 成员身份 + 思维链）。
+from .models import correction_knowledge_guards as _correction_knowledge_guards  # noqa: E402,F401
 
 
 def get_db() -> Generator[Session, None, None]:

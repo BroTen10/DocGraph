@@ -325,9 +325,9 @@ def test_a3_seven_frozen_assertions_unchanged_and_new_tables_outside() -> None:
 
 
 def test_a14_subject_ref_index_registered_not_built(initialized_database) -> None:
-    """审查登记项：``subject_ref`` **刻意不建**表达式/GIN 索引（随 E7.2 的查询形状落地）。"""
+    """审查登记项：``subject_ref`` **刻意不建**表达式/GIN 索引（E7.2 实测无此查询 ⇒ 顺延 E7.3）。"""
 
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.2"
+    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.3"
     with engine.connect() as conn:
         definitions = [
             row[0]
@@ -1323,15 +1323,26 @@ def test_e3_writer_registry_is_bidirectional() -> None:
     assert ck.KNOWLEDGE_TABLE_WRITERS["correction_events"] == (
         "app.services.correction_ledger",
     )
-    assert ck.KNOWLEDGE_TABLE_WRITERS["correction_knowledge"] == ()
-    assert ck.KNOWLEDGE_TABLE_WRITERS["correction_knowledge_events"] == ()
+    assert ck.KNOWLEDGE_TABLE_WRITERS["correction_knowledge"] == (
+        "app.services.knowledge_candidate_service",
+    )
+    assert ck.KNOWLEDGE_TABLE_WRITERS["correction_knowledge_events"] == (
+        "app.services.knowledge_candidate_service",
+    )
 
 
 def test_e4_zero_producer_statuses_listed_and_state_machine() -> None:
-    """Q6 诚实清单：9 个状态**零生产者**（被测试钉住），状态机含终态。"""
+    """Q6 诚实清单：E7.2 起 ``candidate``（INSERT）与 ``retired``（人工否决流转）有生产者，
+    其余 **7 项**仍零生产者；状态机含终态。"""
 
-    assert ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES == ck.CORRECTION_KNOWLEDGE_STATUSES
-    assert len(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == 9
+    assert ck.KNOWLEDGE_PRODUCER_STATUSES == ("candidate", "retired")
+    assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) & set(
+        ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES
+    ) == set()
+    assert len(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == 7
+    assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) | set(
+        ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES
+    ) == set(ck.CORRECTION_KNOWLEDGE_STATUSES)
     assert ck.can_transition_knowledge(None, "captured") is True
     assert ck.can_transition_knowledge("captured", "captured") is True
     assert ck.can_transition_knowledge("captured", "clustered") is True
@@ -1351,30 +1362,35 @@ def test_e4_zero_producer_statuses_listed_and_state_machine() -> None:
 
 
 def test_e5_zero_writer_columns_registered_and_unwritten() -> None:
-    """Q6 诚实清单第 3 条：零写者列**完整登记**，且拥有它们的表**没有任何写者**。
+    """Q6 诚实清单第 3 条：零写者列**完整登记**，且知识表的写者**恰是候选服务**。
 
-    "零写者"由机制保证：写者登记表（``KNOWLEDGE_TABLE_WRITERS``）里两张知识表都是空元组，
-    且 :func:`_writers_of` 的源码扫描为双向断言（``test_e3``）⇒ 没有任何模块能写这些列。
+    "零写者"由机制保证：写者登记表（``KNOWLEDGE_TABLE_WRITERS``）双向（``test_e3``）⇒
+    E7.1 之后只有 ``knowledge_candidate_service`` 能写这两张表，而它**只写**登记为非零写者的列。
     本用例再钉一条**完整性**：知识表的每一列都必须在"零写者清单"或"允许的非零写者集合"里
     —— 将来新增列而不登记就会红。
     """
 
-    allowed = ck.KNOWLEDGE_STRUCTURAL_COLUMNS
+    structural = ck.KNOWLEDGE_STRUCTURAL_COLUMNS
     for table, model in (
         (ck.CORRECTION_KNOWLEDGE_TABLE, CorrectionKnowledge),
         (ck.CORRECTION_KNOWLEDGE_EVENT_TABLE, CorrectionKnowledgeEvent),
     ):
-        registered = {
+        zero_writer = {
             column for name, column in ck.KNOWLEDGE_ZERO_WRITER_COLUMNS if name == table
         }
+        written = set(ck.KNOWLEDGE_WRITER_COLUMNS[table])
         columns = {column.name for column in model.__table__.columns}
-        assert registered <= columns, (table, sorted(registered - columns))
-        assert columns == registered | set(allowed[table]), (
+        assert zero_writer <= columns, (table, sorted(zero_writer - columns))
+        # 三向穷尽且互不相交：结构列 ∪ 有写者列 ∪ 零写者列 == 全部列
+        assert zero_writer.isdisjoint(written), (table, sorted(zero_writer & written))
+        assert columns == zero_writer | written | set(structural[table]), (
             table,
-            sorted(columns ^ (registered | set(allowed[table]))),
+            sorted(columns ^ (zero_writer | written | set(structural[table]))),
         )
-        assert ck.KNOWLEDGE_TABLE_WRITERS[table] == ()
-        assert _writers_of(table) == set()
+        assert ck.KNOWLEDGE_TABLE_WRITERS[table] == (
+            "app.services.knowledge_candidate_service",
+        )
+        assert _writers_of(table) == {"app.services.knowledge_candidate_service"}
 
 
 def _business_registry() -> set[str]:
