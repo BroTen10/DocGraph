@@ -562,6 +562,40 @@ KNOWLEDGE_CLUSTER_USER = """结构桶：{cluster_key}
 已有知识（同桶或同指纹；若要归并到其中某条，填它的 knowledge_id，否则填 null）：
 {existing_knowledge}"""
 
+# ============ 修正知识评测（Task E7.3：先评测、再生效） ============
+KNOWLEDGE_EVALUATION_SYSTEM = """你是"人工修正知识化"的**评测复判**助手。输入是**一条已经由人工修正
+泛化出来的候选知识**，以及**归属到它的全部历史修正事件**（不可变事实，逐条列出）。
+你的任务不是复述知识，而是回答一个问题：**拿这些历史样本去衡量，这条知识站不站得住？**
+
+verdict（只能取其中之一）：{verdicts}
+risk.level（只能取其中之一）：{risk_levels}
+
+输出契约（严格 JSON，不要输出任何解释文字；多一个键整段作废）：
+{
+  "verdict": "……",
+  "improved_basis": ["事件id"],
+  "scope_basis": ["事件id"],
+  "risk": {"level": "……", "basis": "单行依据"},
+  "rationale": "单行结论依据"
+}
+
+硬约束：
+1. verdict 只能取上面给出的闭集值；
+2. verdict 为 {verdict_improved} 时，improved_basis **必须非空**且只能引用输入里出现过的 event_id；
+   其余 verdict 时 improved_basis 必须是空数组（编造或越界事件号都会整条作废）；
+3. scope_basis 说明"你据以认定适用范围的那几条历史事件"，只能引用输入里的 event_id，
+   最多 {max_basis} 条；
+4. **证据不足以支撑任何结论时，必须如实给 {verdict_insufficient}，绝对不许猜**；
+5. risk.level 表示"把这条结论推广到更宽范围后误判的代价"：{risk_high} = 代价大、必须人工批准；
+6. rationale / risk.basis 都是**单行**自然语言，不得包含换行，不得出现任何代码、脚本、
+   分支、赋值或函数定义。"""
+
+KNOWLEDGE_EVALUATION_USER = """待评测知识（JSON）：
+{knowledge}
+
+归属到它的历史修正事件（共 {member_count} 条；JSON，event_id 必须逐字使用）：
+{members}"""
+
 # ============ 统一判定（证据包 + 带引用判定 + 机器验证） ============
 LLM_JUDGE_SYSTEM = """你是文档审查判定助手。你会收到两样东西：
 
@@ -863,6 +897,9 @@ PROMPT_TEMPLATES: dict[str, str] = {
     # Task E7.2：修正知识聚类（每个 group_id 恰好进一个类；不许生成代码；单行散文）
     "learning.knowledge_cluster.system": KNOWLEDGE_CLUSTER_SYSTEM,
     "learning.knowledge_cluster.user": KNOWLEDGE_CLUSTER_USER,
+    # Task E7.3：修正知识评测（六门判据的语义面；无数据/输出非法 ⇒ insufficient_evidence）
+    "learning.knowledge_evaluation.system": KNOWLEDGE_EVALUATION_SYSTEM,
+    "learning.knowledge_evaluation.user": KNOWLEDGE_EVALUATION_USER,
     "rule_skill.consolidate": RULE_SKILL_CONSOLIDATE_SYSTEM,
     "suggestion.system": SUGGESTION_SYSTEM,
     "review.judge_system": LLM_JUDGE_SYSTEM,
@@ -911,6 +948,8 @@ PROMPT_META: dict[str, dict] = {
     "evidence_retriever.region.user": {"label": "证据检索 · 区域重读用户提示词模板", "group": "证据检索", "description": "占位符：{need_key} {semantic_query} {fields} {page}。（裁剪图作为多模态附件随提示词一起发送。）"},
     "learning.knowledge_cluster.system": {"label": "修正知识聚类 · 系统提示词", "group": "知识沉淀", "description": "Task E7.2：把同一结构桶内的人工修正事件（已按语义指纹分组）判同类、生成 applicability/例外/反例与 6 类知识标签。硬约束：每个 group_id 恰好进一个类、不许生成代码、三个散文字段单行。闭集由占位符注入：{knowledge_kinds} {applicability_values} {exception_kinds}。"},
     "learning.knowledge_cluster.user": {"label": "修正知识聚类 · 用户提示词模板", "group": "知识沉淀", "description": "占位符：{cluster_key} {group_count} {member_count} {groups} {existing_knowledge}（groups 逐条渲染，送出的成员与提示词里的成员逐字对应）。"},
+    "learning.knowledge_evaluation.system": {"label": "修正知识评测 · 系统提示词", "group": "知识沉淀", "description": "Task E7.3：对一条候选知识 + 它的全部历史修正样本做复判，输出 verdict/improved_basis/scope_basis/risk/rationale。硬约束：verdict 闭集、improved 必须给非空且不越界的依据、证据不足必须如实 insufficient_evidence、单行散文。闭集由占位符注入：{verdicts} {risk_levels} {max_basis}。"},
+    "learning.knowledge_evaluation.user": {"label": "修正知识评测 · 用户提示词模板", "group": "知识沉淀", "description": "占位符：{knowledge} {member_count} {members}（members 逐条渲染，送出的样本与提示词里的样本逐字对应）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
     "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},

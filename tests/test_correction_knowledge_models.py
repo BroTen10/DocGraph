@@ -325,9 +325,9 @@ def test_a3_seven_frozen_assertions_unchanged_and_new_tables_outside() -> None:
 
 
 def test_a14_subject_ref_index_registered_not_built(initialized_database) -> None:
-    """审查登记项：``subject_ref`` **刻意不建**表达式/GIN 索引（E7.2 实测无此查询 ⇒ 顺延 E7.3）。"""
+    """审查登记项：``subject_ref`` **刻意不建**表达式/GIN 索引（E7.3 实测仍无此查询 ⇒ 再顺延 E7.4）。"""
 
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.3"
+    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.4"
     with engine.connect() as conn:
         definitions = [
             row[0]
@@ -1333,13 +1333,23 @@ def test_e3_writer_registry_is_bidirectional() -> None:
 
 def test_e4_zero_producer_statuses_listed_and_state_machine() -> None:
     """Q6 诚实清单：E7.2 起 ``candidate``（INSERT）与 ``retired``（人工否决流转）有生产者，
-    其余 **7 项**仍零生产者；状态机含终态。"""
+    **E7.3 起**晋升服务再写 ``validated``/``active``/``monitored``/``effective``/``ineffective``
+    ⇒ 9 个状态**全部有可观察生产者**，零生产者只剩 ``captured``/``clustered`` **2 项**；
+    状态机含终态。"""
 
-    assert ck.KNOWLEDGE_PRODUCER_STATUSES == ("candidate", "retired")
+    assert ck.KNOWLEDGE_PRODUCER_STATUSES == (
+        "candidate",
+        "retired",
+        "validated",
+        "active",
+        "monitored",
+        "effective",
+        "ineffective",
+    )
     assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) & set(
         ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES
     ) == set()
-    assert len(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == 7
+    assert ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES == ("captured", "clustered")
     assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) | set(
         ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES
     ) == set(ck.CORRECTION_KNOWLEDGE_STATUSES)

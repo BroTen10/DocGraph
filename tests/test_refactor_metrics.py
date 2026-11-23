@@ -156,7 +156,8 @@ def test_free_text_and_invalid_values_are_rejected(world: World) -> None:
                 db, tenant_id=world.tenant_a, stage="import", event_type="not-a-type"
             )
 
-        # 上限：counts ≤ 64 项；refs 受白名单约束（16 < 20，上限是防御性兜底）
+        # 上限：counts ≤ 64 项；refs 受白名单约束（17 < 20，上限是防御性兜底）
+        # E7.3 起 REF_KEYS 为 17（加性新增 ``knowledge_id``：⑧ 与 E7.4 要按知识行筛事件）。
         capped = metrics.record_event(
             db,
             tenant_id=world.tenant_a,
@@ -168,7 +169,7 @@ def test_free_text_and_invalid_values_are_rejected(world: World) -> None:
         )
         db.commit()
         assert len(capped.counts) == metrics.MAX_COUNT_KEYS == 64
-        assert len(capped.refs) == len(metrics.REF_KEYS) == 16
+        assert len(capped.refs) == len(metrics.REF_KEYS) == 17
         assert metrics.MAX_REF_KEYS == 20
         assert set(capped.refs) == set(metrics.REF_KEYS)
         # 非法 refs 名（不在白名单）全部被丢弃

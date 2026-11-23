@@ -1620,7 +1620,7 @@ def test_f5_chain_of_thought_keys_rejected_on_six_columns(db, default_tenant_id)
 
 
 def test_f6_subject_ref_index_deferred_to_e73_and_absent(initialized_database) -> None:
-    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.3"
+    assert ck.SUBJECT_REF_INDEX_REGISTERED_FOR == "E7.4"
     with engine.connect() as conn:
         definitions = [
             row[0]
@@ -1633,7 +1633,13 @@ def test_f6_subject_ref_index_deferred_to_e73_and_absent(initialized_database) -
 
 
 def test_f7_writer_and_producer_registries_are_honest() -> None:
-    """写者登记（三表）与状态生产者登记（双向）——E7.2 后的事实。"""
+    """写者登记（三表）与状态生产者登记（双向）——**E7.3 之后**的事实。
+
+    E7.3 的晋升服务只做 **UPDATE**（不构造行）⇒ **表级**写者登记有意不变
+    （``test_e3`` 用构造正则与登记表做双向等值，登记进去反而红）；
+    ``evaluation``/``promoted_at``/``promoted_by``/``rule_set_version_id`` 四列
+    **转为有写者**（列级登记 ``KNOWLEDGE_COLUMN_WRITERS``），因此从零写者清单删去。
+    """
 
     assert ck.KNOWLEDGE_TABLE_WRITERS["correction_events"] == (
         "app.services.correction_ledger",
@@ -1644,19 +1650,28 @@ def test_f7_writer_and_producer_registries_are_honest() -> None:
     assert ck.KNOWLEDGE_TABLE_WRITERS["correction_knowledge_events"] == (
         "app.services.knowledge_candidate_service",
     )
-    # 生产者登记必须**不撒谎**：candidate 是 INSERT 写的，retired 是人工否决**流转**写的
-    assert ck.KNOWLEDGE_PRODUCER_STATUSES == ("candidate", "retired")
+    # 生产者登记必须**不撒谎**：9 个状态在 E7.3 之后全部有可观察生产者
+    assert ck.KNOWLEDGE_PRODUCER_STATUSES == (
+        "candidate",
+        "retired",
+        "validated",
+        "active",
+        "monitored",
+        "effective",
+        "ineffective",
+    )
     assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) & set(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == set()
-    assert len(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == 7
+    assert ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES == ("captured", "clustered")
     assert set(ck.KNOWLEDGE_PRODUCER_STATUSES) | set(ck.KNOWLEDGE_ZERO_PRODUCER_STATUSES) == set(
         ck.CORRECTION_KNOWLEDGE_STATUSES
     )
     registered = {column for table, column in ck.KNOWLEDGE_ZERO_WRITER_COLUMNS}
     assert {
         "human_rationale",
-        "promoted_at",
-        "promoted_by",
-        "evaluation",
+        "subject",
+        "predicate",
+        "rule_revision_id",
+        "created_by",
     } <= registered
     assert not registered & {
         "knowledge_kind",
@@ -1672,6 +1687,11 @@ def test_f7_writer_and_producer_registries_are_honest() -> None:
         "retired_at",
         "retired_by",
         "retire_reason",
+        # E7.3：晋升服务实写的四列（列级写者登记在 KNOWLEDGE_COLUMN_WRITERS）
+        "evaluation",
+        "promoted_at",
+        "promoted_by",
+        "rule_set_version_id",
     }
 
 

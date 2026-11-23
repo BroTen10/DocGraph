@@ -41,16 +41,25 @@
    零读者改动、**不做两处定义**。
 5. **诚实清单**（Q6，E6.4 的 ``verified_resolved`` 是同类教训）：E7.1 时
    ``CORRECTION_KNOWLEDGE_STATUSES`` 的 **9 个状态全部无生产者**、两张知识表**零行**、
-   ``KNOWLEDGE_ZERO_WRITER_COLUMNS`` 里的列**零写者**；**E7.2** 起唯一生产者是
-   ``services.knowledge_candidate_service``（写 ``candidate``），其余 8 个状态仍零生产者；
-   候选服务实写的列已从零写者清单删去、**未写的列继续登记**（``human_rationale``/
-   ``promoted_*``/``evaluation``/``subject``/``predicate``/``rule_set_version_id``/
-   ``rule_revision_id``/``created_by``）。
+   ``KNOWLEDGE_ZERO_WRITER_COLUMNS`` 里的列**零写者**；**E7.2** 起
+   ``services.knowledge_candidate_service``（写 ``candidate``/``retired``）；
+   **E7.3** 起 ``services.knowledge_promotion`` 写 5 个状态
+   （``validated``/``active``/``monitored``/``effective``/``ineffective``，
+   评测门只写 ``evaluation``），**9 个状态全部有可观察生产者**；
+   写者实写的列已从零写者清单删去、**未写的列继续登记**（``human_rationale``/
+   ``subject``/``predicate``/``rule_revision_id``/``created_by``）。
    **明确禁止**：为了让表"看起来活"而造一条没有 LLM 参与的知识行（那会直接撞红线 1/2）。
-   清单本身是**常量**（:data:`KNOWLEDGE_ZERO_WRITER_COLUMNS` / :data:`KNOWLEDGE_TABLE_WRITERS` /
+   清单本身是**常量**（:data:`KNOWLEDGE_ZERO_WRITER_COLUMNS` / :data:`KNOWLEDGE_WRITER_COLUMNS` /
+   :data:`KNOWLEDGE_TABLE_WRITERS` / :data:`KNOWLEDGE_COLUMN_WRITERS` /
    :data:`KNOWLEDGE_PRODUCER_STATUSES` / :data:`KNOWLEDGE_ZERO_PRODUCER_STATUSES`），
-   由 ``tests/test_correction_knowledge_models.py`` 与 ``tests/test_correction_clustering.py``
-   **双向**钉住（未登记命中即红、登记未命中也红）。
+   由 ``tests/test_correction_knowledge_models.py``、``tests/test_correction_clustering.py``
+   与 ``tests/test_knowledge_promotion.py`` **双向**钉住（未登记命中即红、登记未命中也红）。
+
+6. **表级登记与列级登记是两件事**（E7.3 加性引入，Q7② 第 2 条）：
+   :data:`KNOWLEDGE_TABLE_WRITERS` 管的是"**谁 INSERT / 构造行**"（只做 UPDATE 的模块登记
+   进去反而会与正则双向等值判据冲突）；:data:`KNOWLEDGE_COLUMN_WRITERS` 管的是
+   "**谁写这一列**"（含 UPDATE 写者）。两者语义不同、都不可省：前者防"绕过服务直接造行"，
+   后者防"某列悄悄变成无人写或多人写"。
 """
 
 from __future__ import annotations
@@ -140,20 +149,30 @@ CORRECTION_KNOWLEDGE_STATUS_FLOW: dict[str, frozenset[str]] = {
     "retired": frozenset(),
 }
 
-#: **有生产者**的状态（E7.2 诚实清单第 1 条的正面），语义按**写入方式**分开写清：
-#: - ``candidate``：知识候选服务 **INSERT** 时写入（本任务唯一的新行状态）；
-#: - ``retired``：**状态流转**生产者 = ``retire_knowledge_candidate``（人工否决，Q5）。
+#: **有生产者**的状态（E7.2 诚实清单第 1 条的正面，E7.3 补齐；语义按**写入方式**分开写清）：
+#: - ``candidate``：知识候选服务 **INSERT** 时写入（E7.2 唯一的新行状态）；
+#: - ``retired``：**状态流转**生产者 = ``retire_knowledge_candidate``（人工否决，Q5）；
+#: - ``validated``/``active``：晋升服务的**状态流转**（E7.3：评测通过 ⇒ ``candidate→validated``，
+#:   无高风险 ⇒ ``validated→active``；高风险 ⇒ **停在 ``validated``** 等人工批准）；
+#: - ``monitored``/``effective``/``ineffective``：E7.3 **监测**（recurrence 增长超阈值 ⇒
+#:   ``active→monitored``；复评 ``improved`` ⇒ ``monitored→effective``；复评 ``worsened`` ⇒
+#:   ``→ineffective``）。三个状态都可从 ``retired`` 之外的非终态进入（状态机执法）。
 #: 审查发现的登记不诚实（原先把 ``retired`` 留在"零生产者"里）就是这样修的：
 #: **常量名说"零生产者"，就不能有一个真的在被写的状态**（不管它是 INSERT 还是 UPDATE 写的）。
 KNOWLEDGE_PRODUCER_STATUSES: tuple[str, ...] = (
     KNOWLEDGE_STATUS_CANDIDATE,
     KNOWLEDGE_STATUS_RETIRED,
+    "validated",
+    "active",
+    "monitored",
+    "effective",
+    "ineffective",
 )
 
-#: 仍**零生产者**的状态登记（Q6 诚实清单第 1 条；E7.2 之后 9 − 2 = 7 项）。
+#: 仍**零生产者**的状态登记（Q6 诚实清单第 1 条；E7.3 之后 9 − 7 = 2 项）。
 #: 这份元组存在的意义是"被测试钉住"，而不是"被代码读取"：
-#: ``clustered`` 是"聚类完成但未成候选"的中间态，本任务**一步到位**写 ``candidate``
-#: ⇒ 它保持零生产者（如实用元组表达，绝不为了好看而制造状态行）。
+#: ``captured``/``clustered`` 是"已捕获 / 已聚类但未成候选"的中间态，两个任务都**一步到位**
+#: 写 ``candidate`` ⇒ 它们保持零生产者（如实用元组表达，绝不为了好看而制造状态行）。
 KNOWLEDGE_ZERO_PRODUCER_STATUSES: tuple[str, ...] = tuple(
     status
     for status in CORRECTION_KNOWLEDGE_STATUSES
@@ -161,12 +180,11 @@ KNOWLEDGE_ZERO_PRODUCER_STATUSES: tuple[str, ...] = tuple(
 )
 
 #: 零写者列登记（Q6 诚实清单第 3 条）：``(表名, 列名)``。
-#: E7.1 之后这些列存在但**没有任何写入者**；E7.2 起删去候选服务实写的列
-#: （``knowledge_kind``/``cluster_key``/``knowledge_fingerprint``/``semantic_fingerprint``/
-#: ``applicability``/``doc_type``/``object``/``before``/``after``/``statement``/
-#: ``exceptions``/``evidence_refs``/``source_event_id``/``rule_set_id``/``recurrence_count``/
-#: ``member_count`` 与 ``match_evidence``），**保留** ``human_rationale``/``promoted_*``/
-#: ``evaluation``（本任务**绝不写**：没有 LLM 判据就不该有评测结论，见红线 4）。
+#: E7.1 之后这些列存在但**没有任何写入者**；E7.2 起删去候选服务实写的列，E7.3 起再删去
+#: 晋升服务实写的四列（``evaluation``/``promoted_at``/``promoted_by``/``rule_set_version_id``），
+#: **保留** ``subject``/``predicate``/``human_rationale``/``rule_revision_id``/``created_by``
+#: （本任务**绝不写**：没有 LLM 判据就不该有评测结论，见红线 4；没有被实际使用的主谓宾
+#: 就不该编造，见红线 1）。
 #: ``retired_at``/``retired_by``/``retire_reason`` **不在**清单里：它们有唯一写者
 #: ``knowledge_candidate_service.retire_knowledge_candidate``（人工否决，Q5）。
 #: 清单是**穷尽式**的：两张知识表的每一列都必须在"本清单"或
@@ -175,18 +193,17 @@ KNOWLEDGE_ZERO_PRODUCER_STATUSES: tuple[str, ...] = tuple(
 KNOWLEDGE_ZERO_WRITER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("correction_knowledge", "subject"),
     ("correction_knowledge", "predicate"),
-    ("correction_knowledge", "evaluation"),
-    ("correction_knowledge", "rule_set_version_id"),
     ("correction_knowledge", "rule_revision_id"),
     ("correction_knowledge", "human_rationale"),
     ("correction_knowledge", "created_by"),
-    ("correction_knowledge", "promoted_at"),
-    ("correction_knowledge", "promoted_by"),
 )
 
-#: **有写者列**登记（E7.2 新增；与 :data:`KNOWLEDGE_ZERO_WRITER_COLUMNS` 一起把
+#: **有写者列**登记（E7.2 新增，E7.3 扩展；与 :data:`KNOWLEDGE_ZERO_WRITER_COLUMNS` 一起把
 #: 两张知识表的列**三向穷尽**切成：结构性列 ∪ 有写者列 ∪ 零写者列（互不相交）。
-#: 唯一写者 = ``services.knowledge_candidate_service``（知识候选服务 + 人工否决入口）。
+#: 唯一写者 = ``services.knowledge_candidate_service``（候选行 + 人工否决）与
+#: ``services.knowledge_promotion``（E7.3：评测结论与状态流转）。
+#: 注意：本表是**列级**登记（含 UPDATE 写者），与 :data:`KNOWLEDGE_TABLE_WRITERS` 的
+#: **表级构造**语义不同（见模块 docstring 第 6 条）。
 KNOWLEDGE_WRITER_COLUMNS: dict[str, tuple[str, ...]] = {
     "correction_knowledge": (
         "knowledge_kind",
@@ -209,13 +226,28 @@ KNOWLEDGE_WRITER_COLUMNS: dict[str, tuple[str, ...]] = {
         "retired_at",
         "retired_by",
         "retire_reason",
+        # E7.3 晋升服务是这四个列的唯一写者：
+        # ``evaluation`` = 六门判据的**定键投影**（raw LLM 载荷绝不整体入库）；
+        # ``promoted_at`` = 自动晋升与人工批准两条路径都写；
+        # ``promoted_by`` = **只在人工批准路径**写（自动晋升绝不编造用户 id）；
+        # ``rule_set_version_id`` = 版本锚（``rule_set_id`` 非空且存在 published 版本时才有；
+        # ``rule_set_id IS NULL`` ⇒ 只走"知识级状态回退"并如实登记"无版本锚"）。
+        "evaluation",
+        "promoted_at",
+        "promoted_by",
+        "rule_set_version_id",
     ),
     "correction_knowledge_events": ("match_evidence",),
 }
 
-#: 写者登记表（双向；Q7② 第 3 条机械保证）：表名 → 允许写它的**模块**元组。
+
+#: 写者登记表（双向；Q7② 第 3 条机械保证）：表名 → 允许**构造行**（INSERT）的**模块**元组。
 #: E7.2 的事实：``correction_events`` 唯一写者仍是纠正账本（事件不可变）；
-#: 两张知识表的唯一写者是知识候选服务（``retire_knowledge_candidate`` 也在这个模块里）。
+#: 两张知识表的唯一构造者仍是知识候选服务（``retire_knowledge_candidate`` 也在这个模块里）。
+#: **E7.3 有意不改这张表**：晋升服务只做 **UPDATE**（不改状态以外的行身份、不构造新行），
+#: 而 ``tests/test_correction_knowledge_models.py::test_e3`` 用"构造正则"与登记表做**双向等值**
+#: ⇒ 把只做 UPDATE 的模块登记进来**反而会红**。列级写者登记见
+#: :data:`KNOWLEDGE_COLUMN_WRITERS`。
 KNOWLEDGE_TABLE_WRITERS: dict[str, tuple[str, ...]] = {
     "correction_events": ("app.services.correction_ledger",),
     "correction_knowledge": ("app.services.knowledge_candidate_service",),
@@ -226,13 +258,16 @@ KNOWLEDGE_TABLE_WRITERS: dict[str, tuple[str, ...]] = {
 #: ``models/correction_knowledge_guards.py`` 由 ``database.py`` import 即注册）。
 IMMUTABLE_ORM_GUARD_REGISTERED_FOR: str = "E7.2"
 
-#: ``subject_ref`` 索引的**顺延登记**（Lead Q8② 裁决：本任务**没有**按 ``subject_ref``
-#: 过滤的查询 —— 只有 anti-join、``(tenant_id, cluster_key)``、``(knowledge_id)``，
-#: 三处都有索引 ⇒ 现在硬建一条有变成冗余索引的风险，且加删索引都要再发迁移）。
-#: 将来的选择判据（E7.3 按需落地）：
+#: ``subject_ref`` 索引的**顺延登记**（Lead Q8② 裁决 + E7.3 Q8 裁决：**再次顺延**）。
+#: 本任务（E7.3）的查询形状全部落在**既有索引**上，**没有**按 ``subject_ref`` 过滤的查询：
+#: ``knowledge_id``（``ix_correction_knowledge_events_knowledge``）、``status``
+#: （``ix_correction_knowledge_status``）、``knowledge_fingerprint``/``created_at``
+#: （顺序扫描 + 分组，量级为"每租户未评测候选数"）；E7.4 的"按实例展示知识生命周期"
+#: 才是唯一可能的消费者 ⇒ **顺延到 E7.4**，并且**仍然断言该索引不存在**（本任务零新索引）。
+#: 将来的选择判据：
 #: - 同时给 ``target_type`` + ``target_id`` ⇒ GIN ``jsonb_path_ops``（走 ``@>`` 包含查询）；
 #: - 只给 ``target_id`` ⇒ 表达式索引 ``(tenant_id, (subject_ref->>'target_id'))``（走 ``->>``）。
-SUBJECT_REF_INDEX_REGISTERED_FOR: str = "E7.3"
+SUBJECT_REF_INDEX_REGISTERED_FOR: str = "E7.4"
 
 # ============================================================================
 # 表名常量
@@ -260,6 +295,94 @@ CORRECTION_MUTABLE_TABLES: tuple[str, ...] = (
 
 #: 本族自己的维护上下文（**与既有两个 GUC 都不同名**，Q3c）。
 CORRECTION_MAINTENANCE_SETTING: str = "app.correction_knowledge_maintenance"
+
+#: **列级写者登记**（E7.3 新增，加性）：``(表名, 列名)`` → 允许写这一列的**模块**元组。
+#: 与表级登记的分工见模块 docstring 第 6 条：
+#: - 表级（:data:`KNOWLEDGE_TABLE_WRITERS`）= **谁构造行**（INSERT）；
+#: - 列级（本表）= **谁写这一列**（INSERT ∪ UPDATE）。
+#: 约束（测试双向钉住）：每个"有写者列"都必须在本表里有具名写者，且不得与
+#: :data:`KNOWLEDGE_ZERO_WRITER_COLUMNS` 相交（零写者列出现在这里即红）。
+#:
+#: **本表不含 ``status``（既有分类遗留，如实登记）**：``status`` 自 E7.1 起被归进
+#: :data:`KNOWLEDGE_STRUCTURAL_COLUMNS`（"由框架/生命周期写"的那一类），但 E7.2 的候选服务
+#: 与 E7.3 的 ``_apply_status`` **都在写它** ⇒ 本表恰恰说不出"状态流转"这个本任务最主要的
+#: 效果列的写者。重新归类会改 E7.1 的三向穷尽冻结集（``test_e5`` 的列集切分），
+#: 属独立的重构动作 ⇒ **登记给 E7.4/E8**（口径：状态流转由
+#: :func:`can_transition_knowledge` + ORM 守卫执法，写者登记只覆盖"内容列"）。
+KNOWLEDGE_COLUMN_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
+    (CORRECTION_KNOWLEDGE_TABLE, "knowledge_kind"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "cluster_key"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "knowledge_fingerprint"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "semantic_fingerprint"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "applicability"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "doc_type"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "object"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "before"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "after"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "statement"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "exceptions"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "evidence_refs"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "source_event_id"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "rule_set_id"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "recurrence_count"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "member_count"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "retired_at"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "retired_by"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "retire_reason"): (
+        "app.services.knowledge_candidate_service",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "evaluation"): (
+        "app.services.knowledge_promotion",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "promoted_at"): (
+        "app.services.knowledge_promotion",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "promoted_by"): (
+        "app.services.knowledge_promotion",
+    ),
+    (CORRECTION_KNOWLEDGE_TABLE, "rule_set_version_id"): (
+        "app.services.knowledge_promotion",
+    ),
+    (CORRECTION_KNOWLEDGE_EVENT_TABLE, "match_evidence"): (
+        "app.services.knowledge_candidate_service",
+    ),
+}
 
 #: 结构性列（见上文说明）：两张知识表里"不由业务写者写入"的列。
 KNOWLEDGE_STRUCTURAL_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -702,6 +825,7 @@ __all__ = [
     "KNOWLEDGE_STATUS_CAPTURED",
     "KNOWLEDGE_STRUCTURAL_COLUMNS",
     "KNOWLEDGE_TABLE_WRITERS",
+    "KNOWLEDGE_COLUMN_WRITERS",
     "KNOWLEDGE_WRITER_COLUMNS",
     "KNOWLEDGE_ZERO_PRODUCER_STATUSES",
     "KNOWLEDGE_ZERO_WRITER_COLUMNS",

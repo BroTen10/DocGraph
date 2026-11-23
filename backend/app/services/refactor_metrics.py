@@ -23,7 +23,9 @@
 - review：pass/fail/unverifiable + 统一判定指标（items_sent / verified / retried / escalated…）；
 - human：人工改判事件（verdict_override）+ 修正账本聚合（每 100 条规则人工触达数）；
 - learning（E7.2）：一次知识聚类运行的计数（planned/deferred/members/classes/knowledge/
-  memberships/llm_calls/failed）——**触顶是延后不是丢失**，失败也必须留痕。
+  memberships/llm_calls/failed）——**触顶是延后不是丢失**，失败也必须留痕；
+- learning（E7.3）：一次知识**评测**运行（六门判据的红/绿计数、verdict 分布、LLM 调用）
+  与一次**晋升**运行（去重/评测/晋升/监测/回退计数）+ 复评判 `worsened` 的失败事件。
 """
 
 from __future__ import annotations
@@ -67,6 +69,12 @@ EVENT_TYPES: tuple[str, ...] = (
     # 知识沉淀（E7.2）：一次聚类运行的摘要 / 失败（失败也必须可观测，绝不静默）
     "knowledge_cluster_summary",
     "knowledge_cluster_failure",
+    # 知识评测与晋升（E7.3，Q8）：一次评测运行的摘要 / 失败 + 一次晋升运行的摘要 / 失败。
+    # 复评判 `worsened` ⇒ `knowledge_promotion_failure`（⑧ 的事实来源；E7.3 只产事实、不产条目）。
+    "knowledge_evaluation_summary",
+    "knowledge_evaluation_failure",
+    "knowledge_promotion_summary",
+    "knowledge_promotion_failure",
 )
 
 REASON_CODES: tuple[str, ...] = (
@@ -127,6 +135,26 @@ REASON_CODES: tuple[str, ...] = (
     "cluster_target_retired",
     "cluster_write_failed",
     "cluster_prompt_too_large",
+    # 知识评测与晋升（E7.3）：与 ``knowledge_evaluator.EVALUATION_REASON_CODES`` /
+    # ``knowledge_promotion.PROMOTION_REASON_CODES`` **同词表**（那边是完整原因码；
+    # 这里是被指标层接受的**全部**原因码，永远同步）。
+    # 六门判据（①–⑥）的失败码：
+    "member_direction_conflict",
+    "fingerprint_version_drift",
+    "samples_not_improved",
+    "knowledge_semantic_regression",
+    "alias_binding_conflict",
+    "applicability_unclear",
+    "high_risk_requires_human_approval",
+    "rollback_version_missing",
+    # 如实降级 / 去重 / 监测 / 空轮
+    "insufficient_evidence",
+    "duplicate_knowledge",
+    "knowledge_promotion_failure",
+    "knowledge_recurrence_growth",
+    "no_candidate_knowledge",
+    # 渲染超预算：如实降级为 insufficient（**绝不**只评一部分样本）
+    "prompt_too_large",
 )
 
 # refs 白名单：只允许"能指向某个对象"的 ID 键
@@ -147,6 +175,9 @@ REF_KEYS: tuple[str, ...] = (
     "correction_id",
     "batch_id",
     "user_id",
+    # E7.3（加性）：知识行的稳定身份。评测 / 晋升 / 失败三类事件都要能被 ⑧ 与 E7.4 的
+    # UI 按知识行筛出来（`wi1:knowledge_promotion_failure:knowledge|<id>`）。
+    "knowledge_id",
 )
 
 # 流水线开关的 10 个配置键（E0.3 落值；E0.1 只建列并记录安全默认 off，见任务拆解 §1.3）
