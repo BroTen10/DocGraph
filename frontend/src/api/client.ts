@@ -37,6 +37,9 @@ import type {
   ImportTask,
   Invitation,
   InviteMemberRequest,
+  KnowledgeLifecycleResponse,
+  KnowledgeListResponse,
+  KnowledgeMutationResponse,
   Member,
   MemberListResponse,
   MemberUpdateRequest,
@@ -696,7 +699,14 @@ export const skillsApi = {
     http.put<RuleParseSkill>(`/rule-sets/${ruleSetId}/skills/${skillId}`, data).then((r) => r.data),
   delete: (ruleSetId: string, skillId: string) =>
     http.delete(`/rule-sets/${ruleSetId}/skills/${skillId}`).then((r) => r.data),
-  /** 将人工修正规则的经验写回 Skill */
+  /**
+   * 将人工修正规则的经验写回 Skill。
+   *
+   * ⚠️ **Task E7.4 起零前端调用**（登记退役 E8.4）：规则保存后**不再二次询问**
+   * "是否写入 Skill" —— 同一次修正**已由后端自动记账**（`rule_service` 无条件调
+   * `correction_ledger.record_field_changes`）且**已在回灌**（`rule_import_service`
+   * 直接读 `corrections_digest`）。**端点保留、不删**（兼容旧客户端 / 可回滚）。
+   */
   learn: (ruleSetId: string, data: SkillLearnRequest) =>
     http.post<SkillLearnResponse>(`/rule-sets/${ruleSetId}/skills/learn`, data).then((r) => r.data),
   /** 由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护） */
@@ -706,6 +716,39 @@ export const skillsApi = {
   ) =>
     http
       .post<SkillConsolidateResponse>(`/rule-sets/${ruleSetId}/skills/consolidate`, data ?? {})
+      .then((r) => r.data),
+}
+
+// ============ 修正知识生命周期（Task E7.4；步骤④ 的唯一服务端读面） ============
+
+/**
+ * 修正知识读/写面（读 `rules.view`，写 `rules.manage`）。
+ *
+ * - **档位从响应读**（`mode` / `shadow`）：`off` ⇒ 503 `knowledge_disabled`；
+ *   `shadow` ⇒ GET 正常但 `shadow: true`、写端点 409。前端**绝不**自算档位；
+ * - `allowed_actions` 由**服务端**算（`validated ∧ requires_human_approval ⇒ approve`；
+ *   `active|monitored|effective|ineffective ⇒ retire`；其余 `[]`）⇒ 前端**逐字取**；
+ * - `effective_surface` 恒 `[]`（生效面尚未接入）：UI 只显示"生效面尚未接入（登记 E8.2/E8.3）"，
+ *   **绝不**宣称已生效。
+ */
+export const knowledgeApi = {
+  list: (params?: { status?: string; limit?: number }) =>
+    http.get<KnowledgeListResponse>('/knowledge', { params }).then((r) => r.data),
+  lifecycle: (params: { subject_type: string; subject_id: string; limit?: number }) =>
+    http.get<KnowledgeLifecycleResponse>('/knowledge/lifecycle', { params }).then((r) => r.data),
+  approve: (knowledgeId: string, rationale: string) =>
+    http
+      .post<KnowledgeMutationResponse>(
+        `/knowledge/${encodeURIComponent(knowledgeId)}/approve`,
+        { rationale },
+      )
+      .then((r) => r.data),
+  retire: (knowledgeId: string, rationale: string) =>
+    http
+      .post<KnowledgeMutationResponse>(
+        `/knowledge/${encodeURIComponent(knowledgeId)}/retire`,
+        { rationale },
+      )
       .then((r) => r.data),
 }
 

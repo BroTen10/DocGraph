@@ -128,14 +128,42 @@ const ACTION_LABELS: Record<string, string> = {
 }
 
 /**
- * ⑧ 的**语义拉伸注记**（E6.2 登记，E6.3 C5 必办；**逐字**，不修饰、不隐藏）。
+ * ⑧ 的**注记**（E6.2 引入的"语义拉伸"注记在 **E7.4 订正**；双向测试钉住）。
  *
- * 该来源今天**没有**原始生产者：`sources[]` 报 0 条目 + `no_producer`，投影出来的是
- * `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实**。必须写在
- * **来源筛选 label** 与**来源报告卡**两处，否则人会把它读成"知识晋升失败已归零"。
+ * **E7.4 之前**，⑧ 没有原始生产者，投影出来的是
+ * `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实** —— 所以旧注记
+ * 必须警告"这不是知识晋升失败"。**E7.4 起 ⑧ 有了真生产者**（后端读者 =
+ * `correction_knowledge WHERE status='ineffective'` ∪ `knowledge_promotion_failure` 失败指标；
+ * 条目身份 `wi1:knowledge_promotion_failure:knowledge|<id>`；动作闭集 `('retire',)`）：
+ *
+ * - **有真生产者时本注记必须消失**（否则是在说谎：把真生产者说成"最近似事实"）；
+ * - **无生产者时仍逐字出现**（组件按 `sources[]` 报的 `status`/`producer` 分流）。
+ *
+ * ⚠️ 后端在"本档零条目"时**仍**报 `no_producer`（Q6 口径不变），因此**不能**用
+ * `no_producer` 判定"语义拉伸"——判据是"**有没有 `knowledge|<id>` 形状的条目**"
+ * （见 {@link hasRealKnowledgeProducer}）。这是这次订正的关键：旧判据把
+ * "本档没产出"误当成"生产者不存在"。
  */
 export const KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH =
   '该源 0 条目 + `no_producer`；显示的是 `ontology_candidates.rationale.alias_write_skipped` 的**最近似事实**（语义拉伸），不是知识晋升失败的原始生产者'
+
+/** E7.4 起 ⑧ 的真实条目身份前缀（后端 `KNOWLEDGE_SUBJECT_PREFIX`，逐字）。 */
+export const KNOWLEDGE_SUBJECT_PREFIX = 'knowledge|'
+
+/**
+ * ⑧ 是否由**真生产者**产出（判据：本批条目里有 `knowledge|<id>` 形状的身份）。
+ *
+ * **不用** `sources[].status`：后端为了不改变既有渲染口径，在"本档零条目"时仍报
+ * `no_producer`（它说的是"没有产出条目"，不是"生产者不存在"）。
+ */
+export function hasRealKnowledgeProducer(
+  source: string,
+  items: Array<{ source: string; subject_token: string }>,
+): boolean {
+  return items.some(
+    (item) => item.source === source && item.subject_token.startsWith(KNOWLEDGE_SUBJECT_PREFIX),
+  )
+}
 
 const REVIEW_SOURCES = [
   'review_evidence_gap',
@@ -976,16 +1004,21 @@ export default function ExceptionInboxPage() {
       render: (value: unknown, report) => (
         <Space direction="vertical" size={2}>
           <Text>{String(value)}</Text>
-          {/* ⑧ 的语义拉伸：**逐字**写在来源报告卡里（与筛选 label 同一常量） */}
-          {report.source === 'knowledge_promotion_failure' && (
-            <Text
-              type="warning"
-              style={{ fontSize: 12 }}
-              data-testid="knowledge-promotion-semantic-stretch"
-            >
-              {KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}
-            </Text>
-          )}
+          {/*
+            ⑧ 的注记：**双向**（E7.4 订正）。
+            - 本批有 `knowledge|<id>` 形状的条目 ⇒ 真生产者已产出 ⇒ **不出现**旧注记；
+            - 本批没有 ⇒ 逐字出现旧注记（防回潮：别把"最近似事实"当成真生产者）。
+          */}
+          {report.source === 'knowledge_promotion_failure' &&
+            !hasRealKnowledgeProducer(report.source, items) && (
+              <Text
+                type="warning"
+                style={{ fontSize: 12 }}
+                data-testid="knowledge-promotion-semantic-stretch"
+              >
+                {KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}
+              </Text>
+            )}
         </Space>
       ),
     },
@@ -1105,9 +1138,11 @@ export default function ExceptionInboxPage() {
                 { value: '', label: '全部来源' },
                 ...ALL_SOURCES.map((source) => ({
                   value: source,
-                  // ⑧：只在 label 里逐字注明语义拉伸，value 仍是后端闭集原串（不改判据）
+                  // ⑧：**只在没有真生产者条目时**逐字注明语义拉伸；value 仍是后端闭集原串
+                  // （不改判据）。有真生产者时不加注记（E7.4 双向订正）。
                   label:
-                    source === 'knowledge_promotion_failure'
+                    source === 'knowledge_promotion_failure' &&
+                    !hasRealKnowledgeProducer(source, items)
                       ? `${source}｜${KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}`
                       : source,
                 })),

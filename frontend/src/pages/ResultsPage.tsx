@@ -20,6 +20,9 @@ import type { CompareNavDoc } from '../components/DocNavButtons'
 import ReviewEscalationCard from '../components/ReviewEscalationCard'
 import type { OverridePayload } from '../components/ReviewEscalationCard'
 import ErrorBoundary from '../components/ErrorBoundary'
+import KnowledgeLifecycle, {
+  HUMAN_APPLICABILITY_LABEL,
+} from '../components/KnowledgeLifecycle'
 import { useRuleSet } from '../context/RuleSetContext'
 import { useAuth } from '../auth/AuthContext'
 import dayjs from 'dayjs'
@@ -616,6 +619,14 @@ export default function ResultsPage() {
       ? Object.entries(item.detail).filter(([, v]) => v != null && v !== '')
       : []
 
+    // 人工声明的适用范围（E6.5 落 `detail.human_override.applicability`）；
+    // **逐字取后端值**，前端不翻译、不推断。
+    const override = (item.detail as Record<string, unknown> | undefined)?.human_override
+    const humanApplicability =
+      override && typeof override === 'object'
+        ? ((override as Record<string, unknown>).applicability as string | undefined) ?? null
+        : null
+
     return (
       <Drawer
         title={
@@ -711,6 +722,34 @@ export default function ResultsPage() {
         }}>
           {item.suggestion || '无'}
         </div>
+
+        {/*
+          Task E7.4 ④ + R1：**两个"适用范围"分列两行，不混同**。
+          - 「适用范围（人工声明）」= `detail.human_override.applicability`
+            （人工改判时人声明的范围，E6.5 起落库，**不可变**）；
+          - 「适用范围（LLM 泛化）」在下面的知识生命周期块里（`KnowledgeLifecycle`，
+            随知识行变化）。
+          两者语义不同（人声明的 vs LLM 泛化的），因此**不合并成一行**。
+        */}
+        {humanApplicability && (
+          <>
+            <Divider orientation="left" plain>适用范围</Divider>
+            <Descriptions column={1} size="small" bordered>
+              <Descriptions.Item label={HUMAN_APPLICABILITY_LABEL}>
+                {humanApplicability}
+              </Descriptions.Item>
+            </Descriptions>
+          </>
+        )}
+
+        {/* Task E7.4 ④：本结果实例上的修正知识生命周期与生效范围 */}
+        <Divider orientation="left" plain>修正知识</Divider>
+        <KnowledgeLifecycle
+          subjectType="review_result"
+          subjectId={item.id}
+          title="本结果的修正知识"
+          compact
+        />
 
         {/* 证据字段 */}
         {detailEntries.length > 0 && (

@@ -2,15 +2,42 @@ import { useState, useEffect } from 'react'
 import { load as yamlLoad } from 'js-yaml'
 import {
   Table, Tag, Button, Modal, Form, Input, Space, message, Typography, Tooltip,
-  Popconfirm, Switch, Alert, Radio,
+  Popconfirm, Switch, Alert, Collapse,
 } from 'antd'
-import { PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, WarningOutlined, BulbOutlined, ThunderboltOutlined } from '@ant-design/icons'
+import { PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, WarningOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { skillsApi, getErrorDetail, getErrorMessage } from '../api/client'
+import { PendingKnowledgeApprovals } from '../components/KnowledgeLifecycle'
 import type { RuleParseSkill, RuleParseSkillCreate, RuleParseSkillUpdate } from '../types'
 
 const { Text } = Typography
 const { TextArea } = Input
 
+/** Task E7.4 ②：折叠区标题 —— "高级诊断"（默认收起 ⇒ Skill 不再是新场景必经流程）。 */
+export const ADVANCED_DIAGNOSTICS_TITLE = '高级诊断：解析 Skill（兼容入口）'
+
+/** 兼容写入口分区的标题（登记退役 **E8.4**；默认关闭）。 */
+export const COMPAT_WRITE_SECTION_TITLE = '兼容写入口（人工编辑 Skill；登记退役 E8.4）'
+
+/** "待批准知识"区标题（与 ④ 同一个面；不新增第五个页面）。 */
+export const PENDING_KNOWLEDGE_TITLE = '待批准知识（高风险修正需人工批准）'
+
+/**
+ * Task E7.4（②）：**Skill 管理降级为「高级诊断」入口**。
+ *
+ * 为什么**不删**（Lead Q3 裁决）：Skill 的 `field_mappings` / `term_normalization` /
+ * `prompt_instructions` 是**今天唯一真正注入解析提示词的纠偏面**
+ * （`rule_import_service` 渲染时消费），而 E7.1–E7.3 的修正知识**生效面尚未接入**
+ * ⇒ 删掉 Skill 会造成"修正无处生效"。
+ *
+ * 降级形态（三条）：
+ *
+ * 1. **整段折叠**进 `<Collapse>`「高级诊断」（默认收起 ⇒ 不再是必经流程）；
+ * 2. **默认只读**：人工写入口（新建 / 编辑 / 删除 / 启停）收进
+ *    {@link COMPAT_WRITE_SECTION_TITLE} 分区，需显式开启 ⇒ **登记退役 E8.4**；
+ * 3. **删除「纠偏引导」**（向导式生成别名/映射表 ⇒ 人手维护别名表，撞红线 1/3）；
+ *    `AI 归并经验`（`skillsApi.consolidate`）**保留**并留在默认面：它是 LLM 维护通道，
+ *    砍掉它等于砍 LLM 在规则理解上的参与（红线 4）。
+ */
 interface Props {
   ruleSetId: string
   readOnly?: boolean
@@ -155,65 +182,11 @@ export default function SkillTab({ ruleSetId, readOnly = false }: Props) {
   const [description, setDescription] = useState('')
   const [yamlText, setYamlText] = useState('')
   const [yamlError, setYamlError] = useState('')
-  // 纠偏引导（向导式生成最小 YAML，降低用户编写门槛）
-  const [wizardOpen, setWizardOpen] = useState(false)
-  const [wizType, setWizType] = useState<'term' | 'mapping' | 'instruction'>('term')
-  const [wizTermCanonical, setWizTermCanonical] = useState('')
-  const [wizTermVariants, setWizTermVariants] = useState('')
-  const [wizMappingField, setWizMappingField] = useState('')
-  const [wizMappingFrom, setWizMappingFrom] = useState('')
-  const [wizMappingTo, setWizMappingTo] = useState('')
-  const [wizInstruction, setWizInstruction] = useState('')
-
-  const openWizard = () => {
-    setWizType('term')
-    setWizTermCanonical('')
-    setWizTermVariants('')
-    setWizMappingField('')
-    setWizMappingFrom('')
-    setWizMappingTo('')
-    setWizInstruction('')
-    setWizardOpen(true)
-  }
-
-  const generateFromWizard = () => {
-    let yaml = ''
-    if (wizType === 'term') {
-      const canonical = wizTermCanonical.trim()
-      const variants = wizTermVariants.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-      if (!canonical || variants.length === 0) {
-        message.warning('请填写标准词和至少一个别名')
-        return
-      }
-      yaml = '# 术语归一：把同义说法统一为标准词\nterm_normalization:\n' +
-        `  ${canonical}:\n` + variants.map((v) => `    - ${v}`).join('\n') + '\n'
-    } else if (wizType === 'mapping') {
-      const field = wizMappingField.trim()
-      const from = wizMappingFrom.trim()
-      const to = wizMappingTo.trim()
-      if (!field || !from || !to) {
-        message.warning('请填写字段名、原值、目标值')
-        return
-      }
-      yaml = '# 字段映射：把解析错的取值纠正为目标值\nfield_mappings:\n' +
-        `  ${field}:\n    ${from}: ${to}\n`
-    } else {
-      const text = wizInstruction.trim()
-      if (!text) {
-        message.warning('请填写解析指令')
-        return
-      }
-      yaml = '# 解析指令：追加到解析提示词中纠偏\nprompt_instructions:\n' +
-        `  - ${text}\n`
-    }
-    setEditing(null)
-    setName('纠偏 Skill')
-    setDescription('由纠偏引导生成，请核对后保存')
-    setYamlText(yaml)
-    setYamlError('')
-    setWizardOpen(false)
-    setModalOpen(true)
-  }
+  // Task E7.4 ②：**默认只读**。兼容写入口（新建/编辑/删除/启停）要显式开启
+  // （登记退役 **E8.4**：等修正知识的生效面接入后，这条人工写通道随之退役）。
+  const [compatWrites, setCompatWrites] = useState(false)
+  //: 默认只读 = 无管理权限 **或** 未开启兼容写入口。
+  const readOnlyView = readOnly || !compatWrites
 
   /** LLM 归并经验指令与人工修正账本（指令由模型维护，人只做修正） */
   const handleConsolidate = async () => {
@@ -368,7 +341,7 @@ export default function SkillTab({ ruleSetId, readOnly = false }: Props) {
     {
       title: '启用', key: 'enabled', width: 70,
       render: (_: unknown, row: RuleParseSkill) => (
-        readOnly ? (
+        readOnlyView ? (
           <Tag color={row.enabled ? 'green' : 'default'}>{row.enabled ? '已启用' : '已停用'}</Tag>
         ) : (
           <Tooltip title={row.is_builtin ? '修改内置 Skill 将在当前规则集创建副本' : undefined}>
@@ -403,7 +376,7 @@ export default function SkillTab({ ruleSetId, readOnly = false }: Props) {
     {
       title: '操作', key: 'action', width: 110,
       render: (_: unknown, row: RuleParseSkill) => (
-        readOnly ? <Text type="secondary">只读</Text> : (
+        readOnlyView ? <Text type="secondary">只读</Text> : (
           <Space>
             <Tooltip title={row.is_builtin ? '编辑（保存为自定义副本）' : '编辑'}>
               <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(row)} />
@@ -421,121 +394,86 @@ export default function SkillTab({ ruleSetId, readOnly = false }: Props) {
 
   return (
     <div>
-      <div style={{ marginBottom: 12 }}>
-        <Space>
-          {!readOnly && (
-            <>
-              <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建 Skill</Button>
-              <Button icon={<BulbOutlined />} onClick={openWizard}>纠偏引导</Button>
-              <Tooltip title="由大模型把累积的经验指令与人工修正账本归并成一份稳定清单（替代人工整理；失败时经验保持原样）">
-                <Button icon={<ThunderboltOutlined />} loading={consolidating} onClick={handleConsolidate}>
-                  AI 归并经验
-                </Button>
-              </Tooltip>
-            </>
-          )}
-          <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
-        </Space>
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginTop: 8 }}
-          message={
-            <span>
-              Skill 用 <Text code>YAML</Text> 描述，控制大模型解析规则的过程；导入规则时自动应用已启用的 Skill。
-              启用/停用不产生新版本；仅内容修改会使版本 +1。
-              人工修正解析错误的规则时，可将修正经验自动写入「经验修正（自动累积）」Skill。
-            </span>
-          }
-        />
-      </div>
+      <Collapse
+        defaultActiveKey={[]}
+        items={[
+          {
+            key: 'diagnostics',
+            label: ADVANCED_DIAGNOSTICS_TITLE,
+            children: (
+              <div>
+                <Space>
+                  {!readOnly && (
+                    <Tooltip title="由大模型把累积的经验指令与人工修正账本归并成一份稳定清单（替代人工整理；失败时经验保持原样）">
+                      <Button icon={<ThunderboltOutlined />} loading={consolidating} onClick={handleConsolidate}>
+                        AI 归并经验
+                      </Button>
+                    </Tooltip>
+                  )}
+                  <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
+                </Space>
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 8 }}
+                  message={COMPAT_WRITE_SECTION_TITLE}
+                  description={
+                    <span style={{ fontSize: 12 }}>
+                      人工写 Skill（新建 / 编辑 / 删除 / 启停）是**兼容入口**，默认关闭，
+                      登记退役 <Text code>E8.4</Text>：等修正知识的生效面接入后随之退役。
+                      在此之前它仍是**今天唯一真正注入解析提示词**的纠偏面，因此**不删**。
+                    </span>
+                  }
+                  action={
+                    !readOnly && (
+                      <Switch
+                        size="small"
+                        checked={compatWrites}
+                        onChange={setCompatWrites}
+                        aria-label={COMPAT_WRITE_SECTION_TITLE}
+                      />
+                    )
+                  }
+                />
+                {!readOnlyView && (
+                  <Space style={{ marginTop: 8 }}>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建 Skill</Button>
+                  </Space>
+                )}
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginTop: 8 }}
+                  message={
+                    <span>
+                      Skill 用 <Text code>YAML</Text> 描述，控制大模型解析规则的过程；导入规则时自动应用已启用的 Skill。
+                      启用/停用不产生新版本；仅内容修改会使版本 +1。
+                      <br />
+                      <Text strong>规则保存后不再询问"写入 Skill"</Text>：同一次修正已由后端
+                      **自动记账**（<Text code>correction_events</Text> 追加一行）并在导入规则时
+                      **自动回灌**（<Text code>corrections_digest</Text>）⇒ 这里只是高级诊断入口。
+                    </span>
+                  }
+                />
 
-      <Table
-        dataSource={skills}
-        columns={columns}
-        rowKey="id"
-        size="small"
-        pagination={false}
-        loading={loading}
+                <Table
+                  dataSource={skills}
+                  columns={columns}
+                  rowKey="id"
+                  size="small"
+                  pagination={false}
+                  loading={loading}
+                />
+              </div>
+            ),
+          },
+          {
+            key: 'pending',
+            label: PENDING_KNOWLEDGE_TITLE,
+            children: <PendingKnowledgeApprovals onChanged={load} />,
+          },
+        ]}
       />
-
-      <Modal
-        title="纠偏引导：按意图生成最小 Skill"
-        open={wizardOpen}
-        onOk={generateFromWizard}
-        onCancel={() => setWizardOpen(false)}
-        okText="生成到编辑器"
-        cancelText="取消"
-      >
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message="Skill 只做纠偏，不需要从零写解析规则。选择一种纠偏意图，系统生成对应 YAML，你核对后保存即可。"
-        />
-        <Form layout="vertical">
-          <Form.Item label="纠偏意图" required>
-            <Radio.Group value={wizType} onChange={(e) => setWizType(e.target.value)}>
-              <Radio.Button value="term">术语归一</Radio.Button>
-              <Radio.Button value="mapping">字段取值纠正</Radio.Button>
-              <Radio.Button value="instruction">补充解析指令</Radio.Button>
-            </Radio.Group>
-          </Form.Item>
-          {wizType === 'term' && (
-            <>
-              <Form.Item label="标准词" required>
-                <Input
-                  value={wizTermCanonical}
-                  onChange={(e) => setWizTermCanonical(e.target.value)}
-                  placeholder="如：委托出口确认单"
-                />
-              </Form.Item>
-              <Form.Item label="别名（逗号分隔，统一为标准词）" required>
-                <Input
-                  value={wizTermVariants}
-                  onChange={(e) => setWizTermVariants(e.target.value)}
-                  placeholder="如：委托出口代理订单,委托确认单"
-                />
-              </Form.Item>
-            </>
-          )}
-          {wizType === 'mapping' && (
-            <>
-              <Form.Item label="字段名" required>
-                <Input
-                  value={wizMappingField}
-                  onChange={(e) => setWizMappingField(e.target.value)}
-                  placeholder="如：check_category"
-                />
-              </Form.Item>
-              <Form.Item label="原值（解析错了的值）" required>
-                <Input
-                  value={wizMappingFrom}
-                  onChange={(e) => setWizMappingFrom(e.target.value)}
-                  placeholder="如：齐套"
-                />
-              </Form.Item>
-              <Form.Item label="目标值（应纠正为）" required>
-                <Input
-                  value={wizMappingTo}
-                  onChange={(e) => setWizMappingTo(e.target.value)}
-                  placeholder="如：齐套性"
-                />
-              </Form.Item>
-            </>
-          )}
-          {wizType === 'instruction' && (
-            <Form.Item label="解析指令" required>
-              <Input.TextArea
-                rows={4}
-                value={wizInstruction}
-                onChange={(e) => setWizInstruction(e.target.value)}
-                placeholder="如：本规则集中『验收单』一律指『验收确认单』；金额比对必须显式给出比较方向"
-              />
-            </Form.Item>
-          )}
-        </Form>
-      </Modal>
 
       <Modal
         title={editing ? `编辑 Skill：${editing.name}${editing.is_builtin ? '（保存为自定义副本）' : ''}` : '新建 Skill'}

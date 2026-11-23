@@ -159,8 +159,50 @@ const knowledgeNoProducerReport: ExceptionSourceReport = {
   read_error: null,
   reason_code: 'no_producer',
   detail: {
-    producers: ['ontology_candidate.rationale.alias_write_skipped'],
-    missing_producer: 'knowledge_promotion_v2:E7.2/E7.3_not_implemented',
+    // E7.4：⑧ 的真生产者（后端逐字）；`missing_producer` 不再是"未实现"而是一个显式 None
+    producers: [
+      'correction_knowledge.status=ineffective',
+      'refactor_metric_events.event_type=knowledge_promotion_failure',
+    ],
+    missing_producer: null,
+    observed_via: [],
+  },
+}
+
+/** E7.4：⑧ **真生产者**产出的条目（身份 `knowledge|<id>`）。 */
+const knowledgeRealItem: ExceptionWorkItem = {
+  ...makeItem(),
+  work_item_id: 'wi1:knowledge_promotion_failure:knowledge|k-1',
+  source: 'knowledge_promotion_failure',
+  subject_token: 'knowledge|k-1',
+  reason_code: 'knowledge_promotion_failure',
+  recommended_action: 'retire',
+  risk_level: 'medium',
+  allowed_actions: ['retire'],
+  source_ref: {
+    knowledge_id: 'k-1',
+    knowledge_status: 'ineffective',
+    observed_via: ['correction_knowledge.status'],
+  },
+  // 与默认簇同键 ⇒ 条目会渲染在同一个簇卡片里（T20b 只需证明条目与注记的反向关系）
+  cluster_key: 'cluster-a',
+}
+
+const knowledgeRealReport: ExceptionSourceReport = {
+  source: 'knowledge_promotion_failure',
+  status: 'ok',
+  items: 1,
+  scanned: 1,
+  truncated: false,
+  read_error: null,
+  reason_code: null,
+  detail: {
+    producers: [
+      'correction_knowledge.status=ineffective',
+      'refactor_metric_events.event_type=knowledge_promotion_failure',
+    ],
+    missing_producer: null,
+    observed_via: ['correction_knowledge.status'],
   },
 }
 
@@ -1312,8 +1354,8 @@ describe('T18/T19 ③ 冲突绑定的处置载荷（E6.3 C5）', () => {
   })
 })
 
-describe('T20 ⑧ knowledge_promotion_failure 的语义拉伸注记（逐字，两处）', () => {
-  it('T20 来源筛选 label 与来源报告卡都逐字注明；原串保持原文', async () => {
+describe('T20 ⑧ knowledge_promotion_failure 的注记（E7.4 双向订正）', () => {
+  it('T20 无真生产者条目 ⇒ 来源筛选 label 与来源报告卡都逐字注明；原串保持原文', async () => {
     mocks.listInbox.mockResolvedValue(
       makePayload({ sources: [ruleSourceReport, knowledgeNoProducerReport] }),
     )
@@ -1348,6 +1390,51 @@ describe('T20 ⑧ knowledge_promotion_failure 的语义拉伸注记（逐字，�
         mocks.listInbox.mock.calls[mocks.listInbox.mock.calls.length - 1]?.[0],
       ).toMatchObject({ source: 'knowledge_promotion_failure' }),
     )
+  })
+
+  it('T20b **有真生产者条目** ⇒ 注记必须**消失**（否则是把真生产者说成"最近似事实"）', async () => {
+    mocks.listInbox.mockResolvedValue(
+      makePayload({
+        sources: [ruleSourceReport, knowledgeRealReport],
+        items: [knowledgeRealItem],
+        clusters: [
+          makeCluster({
+            sources: ['knowledge_promotion_failure'],
+            reason_codes: ['knowledge_promotion_failure'],
+            recommended_action: 'retire',
+            risk_level: 'medium',
+            work_item_ids: [knowledgeRealItem.work_item_id],
+            common_actions: ['retire'],
+            cluster_key: 'cluster-a',
+          }),
+        ],
+      }),
+    )
+    renderPage()
+
+    // 条目真的渲染出来（来源逐字 + 推荐动作逐字 `retire` = ⑧ 的写通道已建立）
+    await waitFor(() =>
+      expect(screen.getAllByText('knowledge_promotion_failure').length).toBeGreaterThan(0),
+    )
+    expect(screen.getAllByText('retire').length).toBeGreaterThan(0)
+    // 反向：报告卡里**不再**出现旧注记
+    expect(
+      screen.queryByTestId('knowledge-promotion-semantic-stretch'),
+    ).not.toBeInTheDocument()
+    // 筛选 label 也不再加注记（value 仍是后端闭集原串）
+    await pickSelectOption(
+      screen.getByRole('combobox', { name: '按来源筛选' }),
+      'knowledge_promotion_failure',
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryAllByText(
+          `knowledge_promotion_failure｜${KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH}`,
+        ).length,
+      ).toBe(0),
+    )
+    // 旧注记的**文本本身**仍然逐字保留在常量里（订正的是"何时显示"，不是删掉这句话）
+    expect(KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH).toContain('最近似事实')
   })
 })
 

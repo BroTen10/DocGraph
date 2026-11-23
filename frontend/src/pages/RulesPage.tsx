@@ -26,6 +26,7 @@ import RuleConfirmationAxes from '../components/RuleConfirmationAxes'
 import { useRuleSet } from '../context/RuleSetContext'
 import { useAuth } from '../auth/AuthContext'
 import SkillTab from './SkillTab'
+import KnowledgeLifecycle from '../components/KnowledgeLifecycle'
 import dayjs from 'dayjs'
 import { useNavigate } from 'react-router-dom'
 
@@ -219,6 +220,7 @@ export default function RulesPage() {
   const [conflictModalOpen, setConflictModalOpen] = useState(false)
   const [conflictData, setConflictData] = useState<Array<{ rule_ids: string[]; rule_codes: string[]; type: string; severity: string; description: string; rules: Rule[] }>>([])
   // 缺陷详情侧边栏（统一展示冲突/错误/警告）
+  const [knowledgeRule, setKnowledgeRule] = useState<Rule | null>(null)
   const [defectDrawerOpen, setDefectDrawerOpen] = useState(false)
   const [defectDrawerTab, setDefectDrawerTab] = useState<'conflict' | 'error' | 'warning'>('error')
 
@@ -436,67 +438,18 @@ export default function RulesPage() {
     setModalOpen(true)
   }
 
-  /** 人工修正规则后，询问是否把修正经验写回解析 Skill（持续增强自定义 Skill） */
-  const promptLearnFromCorrection = (before: Rule, after: Record<string, unknown>) => {
-    const LEARN_FIELDS: Array<{ key: keyof Rule & string; label: string }> = [
-      { key: 'rule_text', label: '规则文本' },
-      { key: 'check_category', label: '检查类别' },
-      { key: 'doc_type', label: '适用单据' },
-    ]
-    const changes = LEARN_FIELDS.filter(
-      (f) => after[f.key] != null && String(after[f.key]) !== String(before[f.key] ?? ''),
-    )
-    if (!changes.length) return
-
-    Modal.confirm({
-      title: '将本次修正作为解析经验？',
-      width: 560,
-      content: (
-        <div>
-          <p style={{ marginBottom: 8 }}>
-            检测到你修正了解析结果。可以把这次修正写入「经验修正（自动累积）」Skill，
-            下次导入规则时自动注入解析提示词，减少同类错误。
-          </p>
-          {changes.map((f) => (
-            <div key={f.key} style={{ fontSize: 12, marginBottom: 4 }}>
-              <Tag>{f.label}</Tag>
-              <Text delete type="secondary">{String(before[f.key] ?? '（空）')}</Text>
-              {' → '}
-              <Text strong>{String(after[f.key])}</Text>
-            </div>
-          ))}
-        </div>
-      ),
-      okText: '写入经验',
-      cancelText: '仅本次修正',
-      onOk: async () => {
-        try {
-          const beforeData: Record<string, unknown> = {}
-          const afterData: Record<string, unknown> = {}
-          changes.forEach((f) => {
-            beforeData[f.key] = before[f.key]
-            afterData[f.key] = after[f.key]
-          })
-          // rule_text 未变时也带上，作为经验的定位锚点
-          if (afterData.rule_text == null) {
-            beforeData.rule_text = before.rule_text
-            afterData.rule_text = after.rule_text ?? before.rule_text
-          }
-          const resp = await skillsApi.learn(currentId!, {
-            rule_id: before.id,
-            before: beforeData,
-            after: afterData,
-          })
-          message.success(
-            `已写入 Skill「${resp.skill.name}」（v${resp.skill.version}，新增 ${resp.added_instructions.length} 条经验）`,
-          )
-    } catch (e) {
-      message.error('写入经验失败: ' + getErrorMessage(e))
-        }
-      },
-    })
-  }
-
+  /**
+   * Task E7.4（①）：**保存后不再二次询问"是否写入 Skill"**。
+   *
+   * 删掉的是"询问"，**不是"记账"**：同一次保存已经由后端**无条件**做了两件事——
+   * 1. `rulesApi.update` → `rule_service.update_rule` → `correction_ledger.record_field_changes`
+   *    ⇒ `correction_events` **恰好 +1 行**（不可变事实，无开关）；
+   * 2. `rule_import_service` 渲染解析提示词时直接读 `corrections_digest(...)`
+   *    ⇒ 修正**已经在回灌**，与 Skill 无关。
+   *
+   * 所以这次删除**零回灌损失**，只是去掉了"同一件事做两遍"。原 `skillsApi.learn` 端点
+   * 与客户端方法**都保留**（零前端调用，登记退役 E8.4）——不删端点、不改后端契约。
+   */
   const handleSave = async () => {
     if (saving) return
     setSaving(true)
@@ -529,7 +482,10 @@ export default function RulesPage() {
             ? '规则已更新（内容/标签/范围）；执行态请走「四轴」的② 执行'
             : '规则已更新',
         )
-        promptLearnFromCorrection(editing, payload)
+        // Task E7.4（①）：**不再询问"是否写入 Skill"** —— 同一次修正已由后端自动记账
+        // （`rule_service` → `correction_ledger` 无条件追加一行 `correction_events`）
+        // 且已在回灌（`rule_import_service` 读 `corrections_digest`）⇒ 零损失。
+        // 原 `skillsApi.learn(...)` 调用点就在这里，已删除（端点保留，零前端调用）。
       } else {
         await rulesApi.create(currentId!, payload)
         message.success('规则已新增')
@@ -1332,6 +1288,17 @@ export default function RulesPage() {
       ),
     },
     {
+      // Task E7.4 ④：**知识列** —— 每条规则可查看"人工修正 → 泛化知识 → 生效范围"的
+      // 生命周期。数据由服务端按实例读（`GET /api/knowledge/lifecycle`），
+      // 前端不自算状态、不宣称已生效（按钮/状态逐字取后端值）。
+      title: '知识', key: 'knowledge', width: 110,
+      render: (_: unknown, row: Rule) => (
+        <Button size="small" onClick={() => setKnowledgeRule(row)}>
+          生命周期
+        </Button>
+      ),
+    },
+    {
       title: '操作', key: 'action', width: 200,
       render: (_: unknown, row: Rule) => {
         if (!canManageRules) return <Text type="secondary">只读</Text>
@@ -1666,7 +1633,8 @@ export default function RulesPage() {
           },
           {
             key: 'skills',
-            label: '解析 Skill',
+            // Task E7.4 ②：Skill 管理降级为**高级诊断**入口 ⇒ tab 名同步（不再是主功能页签）
+            label: '解析 Skill（诊断）',
             children: <SkillTab ruleSetId={currentId!} readOnly={!canManageRules} />,
           },
         ]}
@@ -2290,6 +2258,24 @@ export default function RulesPage() {
               : []),
           ]}
         />
+      </Drawer>
+
+      {/* ===== E7.4 ④：规则的知识生命周期抽屉（"知识列"点开的位置） ===== */}
+      <Drawer
+        open={knowledgeRule !== null}
+        onClose={() => setKnowledgeRule(null)}
+        width={620}
+        destroyOnClose
+        title={knowledgeRule ? `修正知识生命周期 · ${knowledgeRule.rule_code}` : '修正知识生命周期'}
+      >
+        {knowledgeRule && (
+          <KnowledgeLifecycle
+            subjectType="rule"
+            subjectId={knowledgeRule.id}
+            title={`${knowledgeRule.rule_code} 的修正`}
+            onChanged={() => void load()}
+          />
+        )}
       </Drawer>
 
       {/* ===== E6.4：规则四轴抽屉（四行一卡，四个独立操作，**不是向导**） ===== */}

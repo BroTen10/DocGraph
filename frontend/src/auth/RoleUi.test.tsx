@@ -301,13 +301,23 @@ describe('role-aware review UI', () => {
     expect(screen.getByRole('button', { name: /批量导入/ })).toBeInTheDocument()
   })
 
-  it('keeps the skill tab read-only for viewers', async () => {
+  it('keeps the skill tab read-only for viewers（E7.4：折叠 + 默认只读）', async () => {
     renderWithAuth(<RulesPage />, 'viewer', VIEWER_PERMISSIONS)
 
     await screen.findByText('规则管理')
-    await userEvent.click(screen.getByRole('tab', { name: '解析 Skill' }))
+    // Task E7.4 ②：tab 名同步为"解析 Skill（诊断）"——Skill 管理降级为高级诊断入口
+    await userEvent.click(screen.getByRole('tab', { name: '解析 Skill（诊断）' }))
+    // 折叠区**默认收起** ⇒ 连"新建 Skill"都不在 DOM（比"只读"更强）
+    expect(screen.getByText('高级诊断：解析 Skill（兼容入口）')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /新建 Skill/ })).not.toBeInTheDocument()
+    // 「纠偏引导」对**任何角色**都不存在（E7.4 删除，不是隐藏；见
+    // `src/pages/E74ManualEntryPoints.test.ts` 的 A6 源扫描双证）
     expect(screen.queryByRole('button', { name: /纠偏引导/ })).not.toBeInTheDocument()
+    // 展开后仍是只读（viewer 没有 rules.manage ⇒ 兼容写入口开关都不渲染）
+    await userEvent.click(screen.getByText('高级诊断：解析 Skill（兼容入口）'))
+    expect(await screen.findByText(/兼容写入口（人工编辑 Skill；登记退役 E8.4）/)).toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: /兼容写入口/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /新建 Skill/ })).not.toBeInTheDocument()
   })
 
   it('hides document type writes from viewers', async () => {

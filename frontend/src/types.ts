@@ -1911,3 +1911,230 @@ export const ONTOLOGY_REGISTRY_TYPE_KEY_GUARDS: [
   AssertSameKeys<CheckIntentCreate, typeof CHECK_INTENT_CREATE_KEYS>,
   AssertSameKeys<CheckIntentUpdate, typeof CHECK_INTENT_UPDATE_KEYS>,
 ] = [true, true, true, true]
+
+// ---------------------------------------------------------------------------
+// Task E7.4：修正知识生命周期读面（逐字镜像 backend/app/schemas/knowledge.py）
+//
+// ⚠️ **档位（`mode` / `shadow`）一律从后端响应读**（照 E6.4 `defect-summary.mode` 先例）：
+// 前端**绝不**自算档位 —— 自算就是新增第二条真源。
+//
+// ⚠️ `effective_surface` 是"**是否已生效**"的机械表达：**今天恒为 `[]`**
+// （生效面接入登记 E8.2/E8.3，尚未做）。它与 `applicability`（适用**范围**，五值闭集）
+// **是两个字段**，UI 必须**分列两行**，不得混同。
+// ---------------------------------------------------------------------------
+
+/** 五值适用**范围**（后端 `CORRECTION_APPLICABILITY_VALUES`，逐字）。 */
+export type CorrectionApplicability =
+  | 'this_result'
+  | 'this_rule'
+  | 'this_doc_type'
+  | 'this_semantic_cluster'
+  | 'tenant'
+
+/** `captured_state` 二值：`unassigned` = 尚无归属行（未泛化）；`assigned` = 已归属知识。 */
+export type KnowledgeCapturedState = 'unassigned' | 'assigned'
+
+/** 一条知识行（只读视图；`effective_surface` 恒 `[]`）。 */
+export interface KnowledgeRow {
+  id: string
+  status: string
+  /** 9 值状态的**中文逐字**标签（后端给，前端不自造）。 */
+  status_label: string
+  knowledge_kind: string | null
+  statement: string | null
+  /** 适用**范围**（五值闭集；`null` = LLM 未给出）。 */
+  applicability: string | null
+  applicability_label: string | null
+  doc_type: string | null
+  before: string | null
+  after: string | null
+  recurrence_count: number
+  member_count: number
+  cluster_key: string | null
+  created_at: string | null
+  rule_set_id: string | null
+  promoted_at: string | null
+  evaluation_purpose: string | null
+  evaluation_mode: string | null
+  evaluation_verdict: string | null
+  requires_human_approval: boolean
+  /** **是否已生效**：今天恒 `[]`（生效面尚未接入）。 */
+  effective_surface: string[]
+  /** 服务端算出的动作闭集 —— 前端**逐字取**，不自算。 */
+  allowed_actions: string[]
+  lifecycle: Array<Record<string, unknown>>
+  lifecycle_basis: string
+  audit_trail: Array<Record<string, unknown>>
+  audit_trail_note: string | null
+}
+
+/** 一条修正事件（不可变事实；`captured` 的载体）。 */
+export interface KnowledgeEventView {
+  id: string
+  scope: string
+  field: string
+  before: string
+  after: string
+  doc_type: string | null
+  check_category: string | null
+  applicability: string | null
+  context: string | null
+  human_rationale: string | null
+  semantic_fingerprint: string
+  subject_ref: Record<string, unknown>
+  rule_set_id: string | null
+  occurred_at: string | null
+}
+
+/** `captured` 的机读定义（`knowledge_row_created: false` = 不造知识行）。 */
+export interface KnowledgeCapturedDefinition {
+  surface: string
+  unassigned: string
+  assigned: string
+  knowledge_row_created: boolean
+  note: string
+}
+
+/** 一个实例的一行：事件 + 捕获态 + （可选）归属知识。 */
+export interface KnowledgeLifecycleEntry {
+  event: KnowledgeEventView
+  captured_state: KnowledgeCapturedState | string
+  captured_basis: string
+  knowledge: KnowledgeRow | null
+}
+
+/** `GET /api/knowledge/lifecycle` 的响应。 */
+export interface KnowledgeLifecycleResponse {
+  subject_type: string
+  subject_id: string
+  /** 该 `subject_type` 今天**有没有真实生产者**（`document_type` 今天没有）。 */
+  producer: string
+  captured_definition: KnowledgeCapturedDefinition
+  entries: KnowledgeLifecycleEntry[]
+  entries_truncated: boolean
+  max_entries: number
+  mode: string
+  shadow: boolean
+}
+
+/** `GET /api/knowledge` 的响应。 */
+export interface KnowledgeListResponse {
+  items: KnowledgeRow[]
+  /** 9 个状态**逐字**出现（计数 0 也出现）。 */
+  counts_by_status: Record<string, number>
+  status_labels: Record<string, string>
+  total: number
+  truncated: boolean
+  mode: string
+  shadow: boolean
+}
+
+/** 写端点响应（返回**变更后**的行视图）。 */
+export interface KnowledgeMutationResponse {
+  knowledge: KnowledgeRow
+  mode: string
+  shadow: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Task E7.4 契约守卫（**独立于 `RULE_TYPE_KEY_GUARDS` 的 11**：不动既有的）
+// ---------------------------------------------------------------------------
+
+export const KNOWLEDGE_ROW_KEYS = [
+  'id',
+  'status',
+  'status_label',
+  'knowledge_kind',
+  'statement',
+  'applicability',
+  'applicability_label',
+  'doc_type',
+  'before',
+  'after',
+  'recurrence_count',
+  'member_count',
+  'cluster_key',
+  'created_at',
+  'rule_set_id',
+  'promoted_at',
+  'evaluation_purpose',
+  'evaluation_mode',
+  'evaluation_verdict',
+  'requires_human_approval',
+  'effective_surface',
+  'allowed_actions',
+  'lifecycle',
+  'lifecycle_basis',
+  'audit_trail',
+  'audit_trail_note',
+] as const
+
+export const KNOWLEDGE_EVENT_KEYS = [
+  'id',
+  'scope',
+  'field',
+  'before',
+  'after',
+  'doc_type',
+  'check_category',
+  'applicability',
+  'context',
+  'human_rationale',
+  'semantic_fingerprint',
+  'subject_ref',
+  'rule_set_id',
+  'occurred_at',
+] as const
+
+export const KNOWLEDGE_CAPTURED_DEFINITION_KEYS = [
+  'surface',
+  'unassigned',
+  'assigned',
+  'knowledge_row_created',
+  'note',
+] as const
+
+export const KNOWLEDGE_LIFECYCLE_ENTRY_KEYS = [
+  'event',
+  'captured_state',
+  'captured_basis',
+  'knowledge',
+] as const
+
+export const KNOWLEDGE_LIFECYCLE_RESPONSE_KEYS = [
+  'subject_type',
+  'subject_id',
+  'producer',
+  'captured_definition',
+  'entries',
+  'entries_truncated',
+  'max_entries',
+  'mode',
+  'shadow',
+] as const
+
+export const KNOWLEDGE_LIST_RESPONSE_KEYS = [
+  'items',
+  'counts_by_status',
+  'status_labels',
+  'total',
+  'truncated',
+  'mode',
+  'shadow',
+] as const
+
+export const KNOWLEDGE_MUTATION_RESPONSE_KEYS = ['knowledge', 'mode', 'shadow'] as const
+
+/**
+ * Task E7.4 的键对齐守卫（**独立数组**，与 `RULE_TYPE_KEY_GUARDS` 的 11 项互不影响）：
+ * 任一侧多/少一个键 ⇒ 该类型塌成 `never` ⇒ `tsc -b` 失败。
+ */
+export const KNOWLEDGE_TYPE_KEY_GUARDS: [
+  AssertSameKeys<KnowledgeRow, typeof KNOWLEDGE_ROW_KEYS>,
+  AssertSameKeys<KnowledgeEventView, typeof KNOWLEDGE_EVENT_KEYS>,
+  AssertSameKeys<KnowledgeCapturedDefinition, typeof KNOWLEDGE_CAPTURED_DEFINITION_KEYS>,
+  AssertSameKeys<KnowledgeLifecycleEntry, typeof KNOWLEDGE_LIFECYCLE_ENTRY_KEYS>,
+  AssertSameKeys<KnowledgeLifecycleResponse, typeof KNOWLEDGE_LIFECYCLE_RESPONSE_KEYS>,
+  AssertSameKeys<KnowledgeListResponse, typeof KNOWLEDGE_LIST_RESPONSE_KEYS>,
+  AssertSameKeys<KnowledgeMutationResponse, typeof KNOWLEDGE_MUTATION_RESPONSE_KEYS>,
+] = [true, true, true, true, true, true, true]

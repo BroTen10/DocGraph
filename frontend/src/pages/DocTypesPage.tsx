@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react'
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, Upload,
-  message, Typography, Descriptions, Divider, Tabs, Badge, Tooltip, Radio, Alert,
+  message, Typography, Descriptions, Divider, Tabs, Badge, Tooltip, Radio, Alert, Collapse,
 } from 'antd'
 import {
   PlusOutlined, UploadOutlined, DeleteOutlined, CheckCircleOutlined,
@@ -13,6 +13,7 @@ import { docTypesApi, getErrorMessage } from '../api/client'
 import type { DocTypeItem, DocTypeCreate, DocTypeUpdate, AnalyzeSampleResult } from '../types'
 import { useAuth } from '../auth/AuthContext'
 import OntologyResolutionCard from '../components/OntologyResolutionCard'
+import KnowledgeLifecycle from '../components/KnowledgeLifecycle'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -49,6 +50,17 @@ function fieldAliasesToPairs(fa?: Record<string, unknown>): FieldAliasRow[] {
 const ALIAS_READONLY_HINT =
   '别名由系统自动维护（本体解析产出，含来源与置信度），不再手工编辑；' +
   '需要纠正时用「检查项合并」或本体候选的 Resolution 提交裁决，服务会生成数据变更。'
+
+/**
+ * Task E7.4 ③：两个 OCR 增强点字段**不再是新场景必经流程** —— 收进默认收起的
+ * `<Collapse>`（面板标题含「高级」，点开才出现）。
+ *
+ * 为什么是"移入折叠"而不是"删字段"：`ocr_extra_fields` / `ocr_extract_instructions`
+ * 是**今天仍在消费**的字段（`services/ocr_service` 读它们拼提示词）；
+ * 删掉会切断现有客户的能力，而"必经"的判据是**默认可见性**（Lead Q4 裁决）。
+ * 退役前置（"模板派生的 need 数 == 0"）登记 **E8.2**。
+ */
+export const OCR_ADVANCED_TITLE = '高级：OCR 增强点（可选，非新场景必经）'
 
 function fieldAliasTags(fa?: Record<string, unknown>) {
   const pairs = fieldAliasesToPairs(fa)
@@ -487,12 +499,25 @@ export default function DocTypesPage() {
                   // 卡片自身按 rules.manage 判定读写，权限不足/网络失败只渲染只读/错误态。
                   expandable={{
                     expandedRowRender: (record: DocTypeItem) => (
-                      <OntologyResolutionCard
-                        kinds={DOC_TYPE_ONTOLOGY_KINDS}
-                        ownerName={record.name}
-                        title={`「${record.name}」的本体候选（文档类型 / 字段）`}
-                        onResolved={loadData}
-                      />
+                      <>
+                        <OntologyResolutionCard
+                          kinds={DOC_TYPE_ONTOLOGY_KINDS}
+                          ownerName={record.name}
+                          title={`「${record.name}」的本体候选（文档类型 / 字段）`}
+                          onResolved={loadData}
+                        />
+                        {/* Task E7.4 ④：同一实例上的修正知识生命周期与生效范围。
+                            `document_type` 今天**没有生产者** ⇒ 组件静默不渲染/空态，
+                            这是**如实呈现**，不是漏做（生产者登记见后端
+                            `SUBJECT_TYPE_PRODUCERS`）。 */}
+                        <div style={{ marginTop: 12 }}>
+                          <KnowledgeLifecycle
+                            subjectType="document_type"
+                            subjectId={record.name}
+                            title={`「${record.name}」的修正知识`}
+                          />
+                        </div>
+                      </>
                     ),
                   }}
                 />
@@ -547,20 +572,33 @@ export default function DocTypesPage() {
           <Form.Item name="key_fields" label="关键字段">
             <Select mode="tags" placeholder="输入字段名后回车添加" tokenSeparators={[',']} />
           </Form.Item>
-          <Form.Item
-            name="ocr_extra_fields"
-            label="OCR 增强点 · 备注类补充字段"
-            extra="备注栏里的关键信息拆成独立字段，统一以「备注-」开头（如 备注-合同号 / 备注-项目名称）。此类字段不做金额、日期等归一，也不会被文件名覆盖；抽取不到时留空。"
-          >
-            <Select mode="tags" placeholder="如：备注-合同号" tokenSeparators={[',']} />
-          </Form.Item>
-          <Form.Item
-            name="ocr_extract_instructions"
-            label="OCR 增强点 · 类型专属抽取指令"
-            extra="只对本类型生效，会追加到该类型的 OCR 提示词（如：发票备注栏也要逐字扫描）。留空则不加任何额外要求。"
-          >
-            <TextArea rows={3} placeholder="如：发票备注栏也要逐字扫描，备注中的合同号与项目名称需单独抽取" />
-          </Form.Item>
+          <Collapse
+            defaultActiveKey={[]}
+            items={[
+              {
+                key: 'ocr-advanced',
+                label: OCR_ADVANCED_TITLE,
+                children: (
+                  <>
+                    <Form.Item
+                      name="ocr_extra_fields"
+                      label="OCR 增强点 · 备注类补充字段"
+                      extra="备注栏里的关键信息拆成独立字段，统一以「备注-」开头（如 备注-合同号 / 备注-项目名称）。此类字段不做金额、日期等归一，也不会被文件名覆盖；抽取不到时留空。"
+                    >
+                      <Select mode="tags" placeholder="如：备注-合同号" tokenSeparators={[',']} />
+                    </Form.Item>
+                    <Form.Item
+                      name="ocr_extract_instructions"
+                      label="OCR 增强点 · 类型专属抽取指令"
+                      extra="只对本类型生效，会追加到该类型的 OCR 提示词（如：发票备注栏也要逐字扫描）。留空则不加任何额外要求。"
+                    >
+                      <TextArea rows={3} placeholder="如：发票备注栏也要逐字扫描，备注中的合同号与项目名称需单独抽取" />
+                    </Form.Item>
+                  </>
+                ),
+              },
+            ]}
+          />
           <Form.Item label="别名（只读）" extra={ALIAS_READONLY_HINT}>
             <div>{aliasTags([])}</div>
           </Form.Item>
@@ -597,20 +635,33 @@ export default function DocTypesPage() {
           <Form.Item name="key_fields" label="关键字段">
             <Select mode="tags" tokenSeparators={[',']} />
           </Form.Item>
-          <Form.Item
-            name="ocr_extra_fields"
-            label="OCR 增强点 · 备注类补充字段"
-            extra="备注栏里的关键信息拆成独立字段，统一以「备注-」开头（如 备注-合同号 / 备注-项目名称）。此类字段不做金额、日期等归一，也不会被文件名覆盖；抽取不到时留空。"
-          >
-            <Select mode="tags" placeholder="如：备注-合同号" tokenSeparators={[',']} />
-          </Form.Item>
-          <Form.Item
-            name="ocr_extract_instructions"
-            label="OCR 增强点 · 类型专属抽取指令"
-            extra="只对本类型生效，会追加到该类型的 OCR 提示词（如：发票备注栏也要逐字扫描）。留空则不加任何额外要求。"
-          >
-            <TextArea rows={3} />
-          </Form.Item>
+          <Collapse
+            defaultActiveKey={[]}
+            items={[
+              {
+                key: 'ocr-advanced',
+                label: OCR_ADVANCED_TITLE,
+                children: (
+                  <>
+                    <Form.Item
+                      name="ocr_extra_fields"
+                      label="OCR 增强点 · 备注类补充字段"
+                      extra="备注栏里的关键信息拆成独立字段，统一以「备注-」开头（如 备注-合同号 / 备注-项目名称）。此类字段不做金额、日期等归一，也不会被文件名覆盖；抽取不到时留空。"
+                    >
+                      <Select mode="tags" placeholder="如：备注-合同号" tokenSeparators={[',']} />
+                    </Form.Item>
+                    <Form.Item
+                      name="ocr_extract_instructions"
+                      label="OCR 增强点 · 类型专属抽取指令"
+                      extra="只对本类型生效，会追加到该类型的 OCR 提示词（如：发票备注栏也要逐字扫描）。留空则不加任何额外要求。"
+                    >
+                      <TextArea rows={3} />
+                    </Form.Item>
+                  </>
+                ),
+              },
+            ]}
+          />
           <Form.Item label="别名（只读）" extra={ALIAS_READONLY_HINT}>
             <div>{aliasTags(editingType?.aliases)}</div>
           </Form.Item>

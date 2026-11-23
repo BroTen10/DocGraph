@@ -62,6 +62,21 @@ const pageTitleMap = Object.fromEntries(
   ALL_MENU_ITEMS.map((item) => [item.key, item.label]),
 ) as Record<string, string>
 
+/**
+ * Task E7.4 ③：**降级为「高级配置」的两个一级菜单项**。
+ *
+ * 判据（Lead Q4）："必经"的机械真源 = `ALL_MENU_ITEMS` 的**一级可见项** ⇒
+ * 把这两项收进一个**默认收起**的 `SubMenu`，它们就不再是一级可见项。
+ *
+ * ⚠️ 三条"不变"（改这里必须同时守住）：
+ * 1. **路由不变**：`/doc-types`、`/check-intents` 仍可直接访问；
+ * 2. **`visibleMenuKeys` 不变**：`auth/permissions.ts` 一个字都不改
+ *    （它同时决定首页：`homePathForRole()` 首项仍是 `/upload`，见 E6.2 的注释约束）；
+ * 3. **`ALL_MENU_ITEMS` 顺序不变**：它仍是"全部菜单项"的单一真源（含 `pageTitleMap`）。
+ */
+export const ADVANCED_MENU_TITLE = '高级配置'
+export const ADVANCED_MENU_KEYS: string[] = ['/doc-types', '/check-intents']
+
 const ROLE_LABELS: Record<UserRole, string> = {
   tenant_admin: '租户管理员',
   reviewer: '审查员',
@@ -334,7 +349,22 @@ export default function AppLayout() {
   const selectedKey = '/' + (location.pathname.split('/')[1] || 'upload')
   const currentTitle = pageTitleMap[selectedKey] || '文档审查智能体'
   const allowedKeys = new Set(visibleMenuKeys(role))
-  const menuItems = ALL_MENU_ITEMS.filter((item) => allowedKeys.has(item.key))
+  const allowedItems = ALL_MENU_ITEMS.filter((item) => allowedKeys.has(item.key))
+  // Task E7.4 ③：把"高级配置"两项收进**一个默认收起**的 SubMenu（一级可见项只剩主路径）。
+  const advancedItems = allowedItems.filter((item) =>
+    ADVANCED_MENU_KEYS.includes(String(item.key)),
+  )
+  const menuItems: MenuProps['items'] = allowedItems
+    .filter((item) => !ADVANCED_MENU_KEYS.includes(String(item.key)))
+    .map((item) => ({ ...item }))
+  if (advancedItems.length > 0) {
+    menuItems.push({
+      key: 'advanced-config',
+      icon: <SettingOutlined />,
+      label: ADVANCED_MENU_TITLE,
+      children: advancedItems.map((item) => ({ ...item })),
+    })
+  }
 
   return (
     <Layout style={{ minHeight: '100vh' }}>

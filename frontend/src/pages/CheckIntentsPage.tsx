@@ -13,6 +13,17 @@ import OntologyResolutionCard from '../components/OntologyResolutionCard'
 
 const { Text } = Typography
 
+/**
+ * Task E7.4 ③：本页**不再是新场景必经流程**（菜单降级到「高级配置」折叠项）。
+ *
+ * 判据（Lead Q4）：必经 = 在 `AppLayout.ALL_MENU_ITEMS` 的**一级可见项**里。
+ * 降级**不改路由、不改 `visibleMenuKeys`**：直接访问 `/check-intents` 仍然可用，
+ * 只是新场景不必经过它（规则导入时大模型会自动发现并登记检查项）。
+ */
+export const CHECK_INTENTS_ADVANCED_NOTE =
+  '本页属「高级配置」：新场景不必经此。规则导入时大模型会自动发现并登记检查项；' +
+  '只有 LLM 判不了（同一检查项的两种叫法）时才需要在这里用「合并」给出结论。'
+
 /** 本页只裁决检查项候选；常量数组保证 `React.memo` 的 props 身份稳定。 */
 const CHECK_INTENT_KINDS = ['check_intent']
 
@@ -256,6 +267,13 @@ export default function CheckIntentsPage() {
       <PageHeader
         title="检查项"
         subtitle="检查项（检查意图）注册表：规则导入发现的检查项先进入待确认，确认后才参与规则矩阵分列与执行分派；支持改名、合并、别名归一"
+      />
+
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message={CHECK_INTENTS_ADVANCED_NOTE}
       />
 
       {pending.length > 0 && (
