@@ -21,6 +21,20 @@ SEVERITY_HIGH = "high"
 SEVERITY_MEDIUM = "medium"
 SEVERITY_LOW = "low"
 
+#: 人工改判时填写的**适用范围**（Task E6.5 / Q5；闭集五值逐字来自任务书 E7.1 的字段建议）。
+#: **不是**机读门：本轮的 applicability 只是"提示级"数据——进 ``detail.human_override``、
+#: 逐字进纠正账本 context（既有消费者 ``correction_ledger.judge_corrections_digest`` 会读到，
+#: 回灌给判定提示词）+ 进 UI；**按适用范围过滤回灌归 E7.2**。
+#: 也**不复用** ③ 的 ``scope`` 字段与词表（Q5/R11：避免两个 scope 语义），
+#: 更不是 ``finding_resolutions.applicability``（那是 waiver 的 JSONB spec，另一个概念）。
+REVIEW_APPLICABILITY_VALUES: tuple[str, ...] = (
+    "this_result",
+    "this_rule",
+    "this_doc_type",
+    "this_semantic_cluster",
+    "tenant",
+)
+
 
 def default_status(result: str) -> str:
     """结果默认状态：pass 无需处理 → closed；fail/unverifiable → open（待跟进）。"""

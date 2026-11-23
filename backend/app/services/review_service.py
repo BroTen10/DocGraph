@@ -1994,6 +1994,23 @@ def _result_to_item(
     }
 
 
+def _attach_review_escalation_projection(
+    db: Session,
+    tenant_id: uuid.UUID,
+    items: list[dict],
+    summary: dict,
+) -> None:
+    """Task E6.5：把人工决策分类投影**委派**给收件箱服务（唯一定义处）。
+
+    分类判据（``classify_review_escalation``）与档位读取（``inbox_mode``）都只定义在
+    ``exception_inbox_service``；本模块与收件箱页因此**不可能**各算一套。
+    """
+
+    from . import exception_inbox_service as inbox
+
+    inbox.attach_review_escalation_projection(db, tenant_id, items, summary)
+
+
 def get_results_by_rule(
     db: Session,
     tenant_id: uuid.UUID,
@@ -2022,6 +2039,8 @@ def get_results_by_rule(
     # 过滤：去重 + 合并 unverifiable 字段缺失噪声
     items = _filter_results(items)
     summary = _recompute_summary(items)
+    # Task E6.5：非 off 档附加人工决策分类（off ⇒ 零新键）
+    _attach_review_escalation_projection(db, tenant_id, items, summary)
 
     return {"task_id": str(task_id), "results": items, "summary": summary}
 
@@ -2055,6 +2074,8 @@ def get_results_by_doc(
     # 过滤：去重 + 合并 unverifiable 字段缺失噪声
     filtered_items = _filter_results(all_items)
     summary = _recompute_summary(filtered_items)
+    # Task E6.5：非 off 档附加人工决策分类（与 by-rule **同一函数同一口径** ⇒ 计数相等）
+    _attach_review_escalation_projection(db, tenant_id, filtered_items, summary)
 
     # 按文档分组
     docs_map: dict[str, dict] = {}
@@ -2101,6 +2122,8 @@ def update_result_status(
     verdict: Optional[str] = None,
     by_user_id: uuid.UUID | None = None,
     by_display_name: str | None = None,
+    applicability: str | None = None,
+    action: str | None = None,
 ) -> ReviewResult:
     """问题状态流转（9-1，C1）+ 人工纠正判定结论。
 
@@ -2108,6 +2131,16 @@ def update_result_status(
     - verdict：人工纠正模型判错的结论（pass/fail/unverifiable）。纠正会留痕
       （detail.human_override）、清掉"需人工确认"标记，并写进人工修正账本
       （scope=review_judge），由判定提示词回灌给模型——同一类判错不再找人第二次。
+    - applicability（Task E6.5 / Q5）：人工改判的**适用范围**（闭集
+      ``result_meta.REVIEW_APPLICABILITY_VALUES``），逐字落
+      ``detail.human_override.applicability`` 并**逐字进纠正账本 context**
+      （既有消费者 ``judge_corrections_digest`` 会读到 ⇒ 不是死数据）。
+      **只在真的发生改判时才有落点**：没有改判却传了它 ⇒ 报错（绝不静默丢弃，
+      也绝不新建一个没人读的字段）。
+    - action（Task E6.5 / Q4）：调用方动作串（收件箱的 ``accept_auto_fix`` /
+      ``manual_ast_patch`` / ``waive``）**逐字**写进本次 ``status_history`` 末条的
+      ``"action"`` 键 ⇒ 前端可如实显示"关闭路径=waive"，取不到就显示"关闭路径未记录"。
+      本模块**不做 action → 文案映射表**。
 
     Raises:
         ValueError: 结果不存在、状态流转非法，或未给出任何要改的内容。
@@ -2117,6 +2150,10 @@ def update_result_status(
         raise LookupError(f"审查结果不存在: {result_id}")
     if status is None and verdict is None:
         raise ValueError("status 与 result 至少提供一个")
+    if applicability is not None and verdict is None:
+        raise ValueError("applicability 只在人工改判（result）时有效")
+    if action is not None and status is None:
+        raise ValueError("action 只在状态流转（status）时有效：它记录的是关闭路径")
 
     overridden = False  # 本次是否真的发生了人工改判（决定是否写 human 指标事件）
 
@@ -2124,15 +2161,17 @@ def update_result_status(
         if not result_meta.can_transition(result.status, status):
             raise ValueError(f"非法状态流转: {result.status} → {status}")
         history = list(result.status_history or [])
-        history.append(
-            {
-                "status": status,
-                "at": datetime.now().isoformat(timespec="seconds"),
-                "by": str(by_user_id) if by_user_id else "system",
-                "by_name": by_display_name,
-                "note": note,
-            }
-        )
+        entry: dict = {
+            "status": status,
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "by": str(by_user_id) if by_user_id else "system",
+            "by_name": by_display_name,
+            "note": note,
+        }
+        if action is not None:
+            # 逐字记录**调用方**的动作串（无映射表）；无此键 = 关闭路径未记录。
+            entry["action"] = str(action)
+        history.append(entry)
         result.status = status
         result.status_history = history
 
@@ -2140,11 +2179,18 @@ def update_result_status(
         verdict = str(verdict).strip()
         if verdict not in _VERDICTS:
             raise ValueError(f"非法判定结论: {verdict}（应为 pass/fail/unverifiable）")
+        if applicability is not None:
+            applicability = str(applicability).strip()
+            if applicability not in result_meta.REVIEW_APPLICABILITY_VALUES:
+                raise ValueError(
+                    f"非法适用范围: {applicability}"
+                    f"（应为 {list(result_meta.REVIEW_APPLICABILITY_VALUES)}）"
+                )
         if verdict != result.result:
             overridden = True
             old_result = result.result
             detail = dict(result.detail or {})
-            detail["human_override"] = {
+            override: dict = {
                 "from": old_result,
                 "to": verdict,
                 "reason": note or "",
@@ -2152,6 +2198,11 @@ def update_result_status(
                 "by": str(by_user_id) if by_user_id else "system",
                 "by_name": by_display_name,
             }
+            if applicability is not None:
+                # 只在**真的改判**且调用方给了适用范围时加这个键 ⇒ 不传时
+                # ``human_override`` 的键集与今天逐字相同（Q5）。
+                override["applicability"] = applicability
+            detail["human_override"] = override
             # 人工已经给出结论，就不必再挂着"需人工确认"
             detail.pop("manual_review_required", None)
             detail.pop("manual_review_reason", None)
@@ -2235,8 +2286,22 @@ def _record_human_override(
 
 
 def _judge_correction_context(result: ReviewResult) -> str:
-    """人工判定纠正的上下文摘要（进修正账本，供判定提示词理解这条纠正）。"""
+    """人工判定纠正的上下文摘要（进修正账本，供判定提示词理解这条纠正）。
+
+    Task E6.5 / Q5：``detail.human_override.applicability`` **逐字**放在**最前面**——
+    既有消费者 ``correction_ledger.judge_corrections_digest`` 默认只取 context 的前
+    ``context_chars=60`` 字符，放在末尾会被截掉（那就成了死数据）。
+    """
+
+    override = result.detail.get("human_override") if isinstance(result.detail, dict) else None
+    applicability = (
+        str(override.get("applicability") or "").strip()
+        if isinstance(override, dict)
+        else ""
+    )
     parts = []
+    if applicability:
+        parts.append(f"适用范围：{applicability}")
     if result.rule_text:
         parts.append(f"规则：{result.rule_text}")
     if result.issue_desc:

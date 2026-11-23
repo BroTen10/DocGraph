@@ -135,6 +135,9 @@ def _payload_of(payload: ResolveRequest) -> dict[str, Any]:
         "rule_field",
         "scope",
         "expires_at",
+        # Task E6.5（R1）：人工改判的适用范围随 ``manual_ast_patch`` 透传到
+        # ``review_service.update_result_status``，绝不在这里被静默丢掉。
+        "applicability",
     ):
         value = getattr(payload, key)
         if value is not None:

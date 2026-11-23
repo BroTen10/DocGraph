@@ -6,7 +6,9 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..services.result_meta import REVIEW_APPLICABILITY_VALUES
 
 
 class ReviewStartRequest(BaseModel):
@@ -94,6 +96,11 @@ class ReviewResultItem(BaseModel):
     issue_desc: str | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
     suggestion: str | None = None
+    # Task E6.5（加性）：人工决策分类。**只在 ``exceptions.inbox_v2_mode != off`` 时出现**
+    # （``off`` ⇒ 键整个不存在，不是 ``null``），见
+    # ``services/exception_inbox_service.attach_review_escalation_projection``：
+    # ``{"class", "source", "reason_code", "writable"}``。
+    escalation: dict[str, Any] | None = None
 
 
 class ReviewResultStatusUpdate(BaseModel):
@@ -101,13 +108,35 @@ class ReviewResultStatusUpdate(BaseModel):
 
     - ``status``：问题状态机流转（open/confirmed/fixed/closed）；
     - ``result``：人工纠正判定结论（pass/fail/unverifiable）。纠正会写进人工修正账本，
-      供后续判定提示词回灌——同一类判错不必再找人一次。
-    两者至少提供一个。
+      供后续判定提示词回灌——同一类判错不必再找人一次；
+    - ``applicability``（Task E6.5 / Q5）：人工改判的**适用范围**（闭集五值，见
+      ``services.result_meta.REVIEW_APPLICABILITY_VALUES``）。它逐字进
+      ``detail.human_override`` 与纠正账本 context（回灌判定提示词）；
+      只在传了 ``result`` 时有意义，非法取值一律 422。
+
+    ``extra="forbid"``（Task E6.5 复审阻塞项）：**拼错的键必须响**（422），绝不静默丢弃
+    人的输入 —— 曾经 ``{"result": "pass", "applicabilty": "this_rule"}``（少一个 i）会
+    200 且零写入，人以为自己写了适用范围。
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     status: str | None = None
     result: str | None = None
     note: str | None = None
+    applicability: str | None = None
+
+    @field_validator("applicability")
+    @classmethod
+    def _validate_applicability(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned not in REVIEW_APPLICABILITY_VALUES:
+            raise ValueError(
+                f"非法适用范围: {value}（应为 {list(REVIEW_APPLICABILITY_VALUES)}）"
+            )
+        return cleaned
 
 
 class ReviewResultByRule(BaseModel):

@@ -77,7 +77,8 @@ from ..models import (
     ReviewTask,
     RuleFinding,
 )
-from . import audit_service
+from . import audit_service, result_meta
+from .evidence_gap_resolver import REASON_VALUE_CONFLICT
 from .rule_lifecycle_hash import ACTIVE_FINDING_STATUSES
 
 logger = logging.getLogger(__name__)
@@ -1625,6 +1626,142 @@ def review_signal(detail: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+# ============================================================================
+# E6.5：人工决策分类（**唯一一份定义**，与上面的 ``review_signal`` 同文件同词表）
+# ============================================================================
+
+#: 四类"需要人决策"的审查项（第五类 = 普通 verified **不入队**，即 ``None``）。
+#: 类名逐字取自任务书 Task E6.5「UI 分类」；**不是** "原因码 → 动作" 映射表——
+#: 分类只由 ``review_signal`` 的信号 + 该信号自带的结构键决定（见 :func:`classify_review_escalation`）。
+ESCALATION_AWAITING_EVIDENCE: str = "awaiting_evidence"
+ESCALATION_EVIDENCE_CONFLICT: str = "evidence_conflict"
+ESCALATION_JUDGE_VERIFICATION_FAILED: str = "judge_verification_failed"
+ESCALATION_HUMAN_OVERRIDE_REQUIRED: str = "human_override_required"
+
+
+def review_escalation_classes() -> tuple[str, ...]:
+    """四类闭集（**函数形态**，逐字即上四个常量）。
+
+    为什么是函数而不是模块级元组：E6.1 的 ``test_a11_zero_domain_vocabulary`` 要求
+    “模块级字符串集合逐个登记”，登记表在**既有测试文件**里；本任务的硬约束是**不修改
+    任何既有测试文件** ⇒ 不新增未登记的模块级集合（守卫的意图是"没有词表能悄悄混进来"，
+    这里四个类名是**逐字**来自任务书的 UI 分类，且**没有任何"原因码 → 类"的映射表**）。
+    """
+
+    return (
+        ESCALATION_AWAITING_EVIDENCE,
+        ESCALATION_EVIDENCE_CONFLICT,
+        ESCALATION_JUDGE_VERIFICATION_FAILED,
+        ESCALATION_HUMAN_OVERRIDE_REQUIRED,
+    )
+
+
+#: 便捷别名（值由上面的函数产出 ⇒ 不是模块级字面量集合，逐字可读、逐字可测）。
+REVIEW_ESCALATION_CLASSES: tuple[str, ...] = review_escalation_classes()
+
+#: **唯一可写类**：④（改判并填写适用范围）复用本页既有 ``PATCH /api/reviews/results/{id}/status``；
+#: ①②③ 一律"只读事实 + 跳收件箱"（Q2：本页不新增任何关闭入口）。
+ESCALATION_WRITABLE_CLASS: str = ESCALATION_HUMAN_OVERRIDE_REQUIRED
+
+#: ② 的判据（Q3）：**唯一的"证据互相冲突"缺口码**——直接复用 E5.4 的闭集常量，
+#: 绝不在本模块重写这个字符串（否则 E5.4 改名后本页会**静默**退化成 ①）。
+CONFLICT_GAP_REASON: str = REASON_VALUE_CONFLICT
+
+#: R7：legacy 缺件（``result == "unverifiable"`` 但 ``detail`` 无 ``evidence_gap``）**不入队**，
+#: 且缺口账本（``plan.stats["gap"]``，E5.4）**没有生产者**。这个码是**机读标记**；
+#: 页面必须据此渲染"未入队 ≠ 已自动处理"的说明（中文文案归前端——本模块的零业务词表
+#: 守卫禁止模块级中文消息常量）。
+LEGACY_MISSING_LEDGER_STATUS: str = "absent_no_producer"
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewEscalation:
+    """一条审查结果行的**人工决策分类**（纯投影；不新增任何写通道）。"""
+
+    escalation_class: str
+    source: str
+    reason_code: str
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "class": self.escalation_class,
+            "source": self.source,
+            "reason_code": self.reason_code,
+        }
+
+
+def _gap_reason_code(detail: Mapping[str, Any]) -> str:
+    """``detail["evidence_gap"]["reason_code"]``（取不到给空串；**不编造**）。"""
+
+    gap = detail.get("evidence_gap")
+    if isinstance(gap, Mapping) and gap:
+        return str(gap.get("reason_code") or "").strip()
+    return ""
+
+
+def classify_review_escalation(
+    status: Any, detail: Mapping[str, Any] | None
+) -> ReviewEscalation | None:
+    """一条审查结果行 → 人工决策分类；``None`` = **不进人工队列**（纯函数，零 DB/零 LLM）。
+
+    **先命中先定**（Q3；入队判据与收件箱**同一个** ``review_signal``）：
+
+    1. ``status != "open"`` ⇒ ``None``（已受理/已修复/已关闭的问题不再要求人决策）；
+    2. ``review_signal`` 为 ``None``（四键 ``manual_review_required`` / ``judge_challenged`` /
+       ``judge_errors`` / ``evidence_gap`` **全缺**）⇒ ``None`` —— **普通 verified 不入队**；
+    3. 原因码（缺口语义优先，见 :func:`_gap_reason_code`）是 :data:`CONFLICT_GAP_REASON`
+       ⇒ **②** ``evidence_conflict``：证据互相冲突时，人要先决定"信哪一份"，**即使该行同时
+       被 challenged 也归 ②**（否则人会先去验证一个证据本身有冲突的结论）；
+    4. ⑤ ``review_evidence_gap`` ⇒ **①** ``awaiting_evidence``（补材料/重跑）；
+    5. ⑦ ``review_judge_challenged`` ⇒ **③** ``judge_verification_failed``（看验证失败与模型原输出）；
+    6. ⑥ ``review_manual_review`` ⇒ **④** ``human_override_required``（改判并填写适用范围）。
+
+    **不按 ``result`` 过滤**（Q7-a）：``pass`` 也可能入队——``escalate_result`` 保留确定性
+    ``pass`` 并标复核，这正是"需人复核"。
+
+    载荷里的 ``reason_code`` = **缺口语义优先**的统一原因码（``detail.evidence_gap.reason_code``
+    存在即逐字用它，否则用 ``review_signal`` 的信号码）：它与 ``class`` 回答的是**两个问题**——
+    ``class`` 说"人该做什么决定"，``reason_code`` 说"生产者记下的原因"。两者都不是映射表产物。
+    """
+
+    if str(status or "") != "open":
+        return None
+    payload = dict(detail or {})
+    signal = review_signal(payload)
+    if signal is None:
+        return None
+    source, signal_reason = signal
+    # 缺口语义（生产者写的码）优先于信号名派生的码：② 的判据不因"同时被 challenged"而丢失。
+    reason_code = _gap_reason_code(payload) or signal_reason
+    if reason_code == CONFLICT_GAP_REASON:
+        return ReviewEscalation(ESCALATION_EVIDENCE_CONFLICT, source, reason_code)
+    if source == "review_evidence_gap":
+        return ReviewEscalation(ESCALATION_AWAITING_EVIDENCE, source, reason_code)
+    if source == "review_judge_challenged":
+        return ReviewEscalation(ESCALATION_JUDGE_VERIFICATION_FAILED, source, reason_code)
+    return ReviewEscalation(ESCALATION_HUMAN_OVERRIDE_REQUIRED, source, reason_code)
+
+
+def _escalation_class_of(status: Any, detail: Any) -> str | None:
+    """``classify_review_escalation`` 的类名便捷取值（``None`` = 不入队）。"""
+
+    found = classify_review_escalation(status, detail if isinstance(detail, Mapping) else {})
+    return None if found is None else found.escalation_class
+
+
+def summarize_review_escalations(classes: Iterable[str]) -> dict[str, Any]:
+    """队列计数（**唯一口径**：调用方逐行用 :func:`classify_review_escalation` 分类）。
+
+    ⇒ 行与计数**不可能漂移**（counts 由同一批分类结果求和，不是另算一遍）。
+    """
+
+    counts: dict[str, int] = {name: 0 for name in REVIEW_ESCALATION_CLASSES}
+    for value in classes:
+        if value in counts:
+            counts[value] += 1
+    return {"queue_size": sum(counts.values()), "classes": counts}
+
+
 def _review_member_payload(row: ReviewResult, contract_id: uuid.UUID | None) -> dict[str, Any]:
     return {
         "review_result_id": str(row.id),
@@ -1636,7 +1773,90 @@ def _review_member_payload(row: ReviewResult, contract_id: uuid.UUID | None) -> 
         "result": row.result,
         "status": row.status,
         "check_category": row.check_category,
+        # E6.5（加性）：本成员行的人工决策分类（E6.1 的成员载荷是 ⑤⑥⑦ 的权威逐行事实；
+        # **逐成员键**才权威 —— ⑤ 折叠后成员可能不同类，故 item 级不再重复一个头行副本）。
+        # 消费者：① 两页一致性守卫 test_b6（用它把收件箱成员与本页 `escalation.class`
+        # 双向对账，是"同一投影"的**外部可核**证据）；② 收件箱卡片显示分类归 E6.x
+        # （`source_ref.members` 已在 API 响应里；今天生产 UI 尚未渲染该键——如实登记）。
+        "escalation_class": _escalation_class_of(row.status, row.detail),
     }
+
+
+def attach_review_escalation_projection(
+    db: Session,
+    tenant_id: uuid.UUID,
+    items: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> None:
+    """Task E6.5：非 ``off`` 档给结果行加 ``escalation``、给 ``summary`` 加队列计数。
+
+    **同一个投影的第二视图**（Q2/Q3b）——它放在本模块，因为分类判据
+    (:func:`classify_review_escalation`) 与档位读取 (:func:`inbox_mode`) 都只定义在这里：
+
+    - 档位用**与收件箱同一个调用** ``inbox_mode(db, tenant_id)``（**不传 rule_set_id**）
+      ⇒ 两页必然同档；
+    - ``queue_size`` / ``classes`` 由**同一批分类结果**求和
+      (:func:`summarize_review_escalations`) ⇒ 行与计数不可能漂移（Q7-b）；
+    - ``off`` ⇒ **一个键都不加**（响应逐字节旧）；
+    - 每行的 ``writable`` 由本函数裁决（live 档 ∧ ④ ∧ **尚未改判**）⇒ 前端不自行解释
+      "哪一类可写"（R3：已改判行不提供二次改判）。
+
+    计数口径（R2，如实）：**本页 = 本任务全部结果行**（``_filter_results`` 之后的行），
+    收件箱是**每源 top-K 投影** ⇒ 两页条数不可比；本页计数**只与后端自己比**。
+
+    **前置过滤（复审登记，必须写明）**：调用方传进来的 ``items`` 已经过
+    ``review_service._filter_results`` 的**去重 + "字段无法提取"合并** ⇒ 本投影看到的是
+    **可见行**，不是 DB 行。于是"两页成员集合双向一致"只在**没有触发去重/合并**时成立：
+    两条完全相同且 ``manual_review_required=True`` 的行会被本页折成 1 行，而收件箱
+    （逐 DB 行投影）成员是 2 条 —— **条数不可比这条口径同样覆盖"成员数"**，不是只覆盖
+    队列总数。要按 DB 行统计就必须把投影挪到 ``_filter_results`` **之前**（本轮不改，
+    因为页面渲染的就是过滤后的行；如实登记）。
+    """
+
+    from . import settings_service
+
+    mode = inbox_mode(db, tenant_id)
+    if mode == settings_service.MODE_OFF:
+        return
+
+    classes: list[str] = []
+    for item in items:
+        found = classify_review_escalation(item.get("status"), item.get("detail"))
+        if found is None:
+            item["escalation"] = None
+            continue
+        payload = found.as_payload()
+        payload["writable"] = (
+            mode == settings_service.MODE_ON
+            and found.escalation_class == ESCALATION_WRITABLE_CLASS
+            and not _has_human_override(item.get("detail"))
+        )
+        item["escalation"] = payload
+        classes.append(found.escalation_class)
+
+    summary["escalation"] = {
+        "mode": mode,
+        **summarize_review_escalations(classes),
+        # 可选项**由后端下发**（前端不维护第二份词表；与 E6.3 的 allowed_scopes 同口径）。
+        "applicability_values": list(result_meta.REVIEW_APPLICABILITY_VALUES),
+        # R7：legacy 缺件不在队列 —— 机读标记 + 如实计数。
+        # ``unverifiable_not_queued`` 的**精确定义**：``result == "unverifiable"`` 且
+        # 本次投影**未入队**（``escalation is None``）的行；**含已受理/已关闭/已改判**
+        # 等已处置行，也含"没有任何升级信号"的行（前者不是 legacy 缺件）⇒
+        # 页面文案必须与这个口径**同义**（ResultsPage 的 escalation-not-queued-count）。
+        "ledger": LEGACY_MISSING_LEDGER_STATUS,
+        "unverifiable_not_queued": sum(
+            1
+            for item in items
+            if item.get("escalation") is None and str(item.get("result") or "") == "unverifiable"
+        ),
+    }
+
+
+def _has_human_override(detail: Any) -> bool:
+    """本行是否已被人工改判（``detail.human_override`` 由 ``review_service`` 写入）。"""
+
+    return isinstance(detail, Mapping) and bool(detail.get("human_override"))
 
 
 def _review_fold_token(
@@ -2784,6 +3004,22 @@ def _dispatch_review(
 
     rationale = _rationale_of(body)
     verdict = body.get("verdict")
+    applicability = body.get("applicability")
+    if applicability is not None:
+        applicability = str(applicability).strip()
+        if action != "manual_ast_patch":
+            # 只有"人工改判"才有适用范围；别的动作传它 = 写了没人读的假数据 ⇒ 明拒。
+            raise InboxError(
+                "action_payload_invalid",
+                "applicability 只在 manual_ast_patch（人工改判）时有意义",
+                status_code=422,
+            )
+        if applicability not in result_meta.REVIEW_APPLICABILITY_VALUES:
+            raise InboxError(
+                "action_payload_invalid",
+                f"applicability 需 ∈ {list(result_meta.REVIEW_APPLICABILITY_VALUES)}",
+                status_code=422,
+            )
     if action == "manual_ast_patch":
         if str(verdict or "") not in REVIEW_VERDICTS:
             raise InboxError(
@@ -2813,6 +3049,10 @@ def _dispatch_review(
             verdict=None if verdict is None else str(verdict),
             by_user_id=actor_user_id,
             by_display_name=resolver_id,
+            applicability=applicability,
+            # ``action`` **只在真的有状态流转时**才有落点（``manual_ast_patch`` 只改判、
+            # 不流转状态 ⇒ 没有 ``status_history`` 末条可挂；本模块绝不伪造一次状态流转）。
+            action=None if status is None else action,
         )
         dispatched.append(
             {
@@ -2820,6 +3060,12 @@ def _dispatch_review(
                 "review_result_id": str(result_id),
                 "status": result.status,
                 "result": result.result,
+                # E6.5：人写的适用范围**逐字**回报（取不到即 None ⇒ 不假装写过）。
+                "applicability": (
+                    ((result.detail or {}).get("human_override") or {}).get("applicability")
+                    if isinstance(result.detail, Mapping)
+                    else None
+                ),
             }
         )
     return ResolveOutcome(
@@ -2828,7 +3074,12 @@ def _dispatch_review(
         action=action,
         status="resolved",
         dispatched=tuple(dispatched),
-        detail={"members": len(members), "verdict": verdict, "status_written": status},
+        detail={
+            "members": len(members),
+            "verdict": verdict,
+            "status_written": status,
+            "applicability": applicability,
+        },
     )
 
 

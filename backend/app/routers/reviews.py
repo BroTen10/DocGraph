@@ -161,13 +161,17 @@ def get_task_status(
     return ReviewTaskSummary.model_validate(task)
 
 
-@router.get("/{task_id}/by-rule", response_model=ReviewResultByRule)
+@router.get("/{task_id}/by-rule", response_model=ReviewResultByRule, response_model_exclude_unset=True)
 def get_results_by_rule(
     task_id: uuid.UUID,
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("review.view")),
 ) -> ReviewResultByRule:
-    """按规则维度结果视图。"""
+    """按规则维度结果视图。
+
+    ``response_model_exclude_unset``（Task E6.5）：``escalation`` 只在服务层**真的加了**
+    这个键时才出现 —— ``exceptions.inbox_v2_mode=off`` 档响应**逐字节旧**（零新键）。
+    """
     assert ctx.tenant is not None
     try:
         return ReviewResultByRule(
@@ -193,7 +197,13 @@ def get_results_by_doc(
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@router.patch("/results/{result_id}/status", response_model=ReviewResultItem)
+@router.patch(
+    "/results/{result_id}/status",
+    response_model=ReviewResultItem,
+    # Task E6.5：写端点响应**不**投影队列分类（``escalation`` 键在整个响应里都不出现）⇒
+    # 该端点的响应体在**所有档位**与今天逐字节相同。
+    response_model_exclude={"escalation"},
+)
 def update_result_status(
     result_id: uuid.UUID,
     payload: ReviewResultStatusUpdate,
@@ -204,6 +214,7 @@ def update_result_status(
 
     同时支持**人工纠正判定结论**（``result`` 字段）：模型判错时人工改判，
     纠正会进人工修正账本并回灌判定提示词（详见 services/correction_ledger.py）。
+    Task E6.5 加性支持 ``applicability``（人工改判的适用范围；闭集，非法 422）。
     """
     assert ctx.tenant is not None
     if payload.status is None and payload.result is None:
@@ -218,6 +229,7 @@ def update_result_status(
             verdict=payload.result,
             by_user_id=ctx.user.id,
             by_display_name=ctx.user.name,
+            applicability=payload.applicability,
         )
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))

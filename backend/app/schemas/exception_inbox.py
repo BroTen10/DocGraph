@@ -115,6 +115,11 @@ class ResolveRequest(BaseModel):
     fields: dict[str, Any] | None = None
     #: ⑤⑥⑦ ``manual_ast_patch``：人工改判结论。
     verdict: Literal["pass", "fail", "unverifiable"] | None = None
+    #: ⑤⑥⑦ ``manual_ast_patch``：人工改判的**适用范围**（Task E6.5 / Q5，闭集五值，
+    #: 与 ``PATCH /api/reviews/results/{id}/status`` 同一词表
+    #: ``services.result_meta.REVIEW_APPLICABILITY_VALUES``）——从收件箱改判
+    #: **不会丢适用范围**。非法取值在服务侧 422 ``action_payload_invalid``。
+    applicability: str | None = Field(default=None, max_length=48)
     #: ① ``manual_ast_patch`` / ``accept_auto_fix`` 的补丁与验证载荷。
     patch: dict[str, Any] = Field(default_factory=dict)
     validation: dict[str, Any] = Field(default_factory=dict)
