@@ -2571,6 +2571,51 @@ intent 需要证据
 - [ ] 不允许 LLM 自动生成 Python 代码分支。
 - [ ] 人工原决策不被覆盖；泛化失败保留原 event。
 
+>
+> **完成记录（2026-11-23）**：commit `43bc662`（C1 确定性聚类 + ORM 守卫 + 登记）、`a50072e`（C2+C3 LLM 契约 + 候选写入 + CLI）。
+> 新增 `services/correction_clusterer.py`、`services/knowledge_candidate_service.py`、`models/correction_knowledge_guards.py`、
+> `scripts/cluster_corrections.py`、`tests/test_correction_clustering.py`（95）；改 `models/correction_knowledge.py`、
+> `models/__init__.py`、`database.py`、`prompt_templates.py`、`services/refactor_metrics.py`、
+> `models/refactor_metric_event.py`（1 行注释）、`tests/test_correction_knowledge_models.py`（**仅 a14/e3/e4/e5 四处登记断言**）。
+> **零 API、零前端、零迁移、零 DDL、零新 mode 键**；前端源码零改动。
+> 全量 `pytest tests -q` → **2325 passed / 15 skipped**（基线 2230/15，**+95 全部新增**）。
+> 独立 Reviewer 结论：**有条件通过**（1 项阻塞已修）。**流程前置**：按用户裁决，Lead 已停掉常驻开发后端（原 PID 37394）。
+>
+> **两处任务书前提为假（按现实处理）**：
+> ① **`correction_events` 没有 status 列** ⇒ 任务书的"事件保持 `captured`"**是伪命题**；正确语义 = "**该事件仍未被归属**"，
+>    由 `NOT EXISTS(SELECT 1 FROM correction_knowledge_events …)` **机械表达**，**下一轮自然重试**（幂等、无需状态列、无需补偿任务）。
+> ② **`decided_by_kind` 不存在** ⇒ 人/LLM 产物**靠分表区分**（不加列）。
+>
+> **关键设计**：桶键 `cl1|<scope>|<field>|<doc_type|*>|<check_category|*>` **不含 `before`/`after`、不含 `applicability`、不含时间窗**
+> —— 因为 `applicability` 在语义指纹内，**若进桶键则"人已声明"与"人未声明"永远不同簇，LLM 就无从*生成* applicability**（而那正是本任务职责）；
+> 时间只用于排序与预算（进键会让键不稳定、幂等难做、把跨月复发切碎）。**同指纹组＝确定性同类，无需 LLM**。
+> **两阶段**：阶段一纯只读零 LLM（四不变量：只读／已归属不进 plan／**触顶＝延后不是丢失**／**最旧优先单调收敛**）；
+> 阶段二一簇一次调用。
+>
+> **四条限制的机械保证**：**不许生成代码**（响应模型无代码落点 + `extra="forbid"` + 单行约束 + **AST 节点种类**判据、
+> **不用关键词表**、**只判 LLM 散文不判 `before`/`after`**）；**人工原决策不被覆盖**（触发器 + ORM 守卫 + 对事件表零写 + 内容哈希逐字）；
+> **泛化失败保留原 event**（**零写入 = 归属缺失 = 下轮自然重试**）；**组覆盖强制**（漏/多/重复/越簇/未知或已退役 target ⇒ 零写入）。
+> **`shadow` 唯一写面 = 候选行**（审查者对 **9 张生效面表**做行数 + `to_jsonb` 内容哈希前后比对**逐字相同**，**同时断言候选行确实写了**防空转）。
+>
+> **审查打回的 1 项阻塞 —— 它直接反驳了我 Q5/R7 的说法**：人工否决后**同指纹复发被静默并入退役行**，
+> **新修正永远不会被重新泛化**；我写的"再改一次原决策 → 下轮重新泛化"与"**人工否决 + 新事件可绕过**"**实测都不成立**。
+> 且同文件对**显式** target 指向 retired **会拒** ⇒ **同一函数两种相反行为**；`test_c8` 只覆盖显式路径 ⇒ 90 条全绿。
+> 已修：归并排除 `MERGE_BLOCKING_STATUSES=("retired","ineffective")`，**显式路径用同一判据**。审查者探针实测退役后复发**新建候选行**、旧行仍 `retired`。
+> 另修 5 项：**`retired` 被登记为"零生产者"但实际有写者（常量撒谎）**／`deferred_members` 把**不可重试**事件算成延后／
+> **`AnnAssign` 残洞**（`字段: 值` 与 **`x: int = 1`** 都是 `AnnAssign` ⇒ 真赋值被放行）／**`--dry-run --retire-knowledge-id` 会真的写库**／
+> 提示词取值截断无记账。
+>
+> **登记：一处既有 bug（现象真、因果被审查者纠正）** —— `rule_compiler_prompts.render_template` 的 `format_map` **确实是真 bug**
+> （含 JSON 契约的模板**抛错并整体回退成原文**），**但 `{operators}` 未替换不是它造成的**：
+> 编译器的 **6 个 `*_system` 模板根本不过任何渲染器**（`rule_compiler` 直接把它们交给 `_messages`），`render_template` **只服务 user 模板**。
+> **实测未渲染**：`parser/splitter/repair.system` 的 `{operators}`、`critic.system` 的 `{dimensions}`/`{verdicts}`
+> ⇒ **三阶段 LLM 从未看到算子闭集**（表现为**更多修复轮次/编译失败，不是脏数据**）；含 JSON 的**租户覆盖 user 模板**会整体丢占位符。
+> **本任务不顺手修**（会动提示词快照/哈希与编译验收面）⇒ **登记独立任务**。
+>
+> **登记给后续 Task**：**E7.3** —— `subject_ref` 索引随查询形状定；并发同桶会各建一行候选（指纹**有意无唯一约束**）；
+> R1 连续失败退避（需状态列）；R7 重判/撤销。**E7.4** —— UI 与 E6.1 收件箱 ⑧ 的真实生产者。
+> **如实清单**：`clustered` 状态仍零生产者（**一步写 `candidate`，不造中间状态行**）；
+> `subject`/`predicate`/`evaluation`/`human_rationale`/`promoted_*` 零写者。**绝无为"看起来有产出"而绕过组覆盖校验或跳过代码形状检测。**
 ## Task E7.3：黄金集验证与知识晋升
 
 **目标**：修正知识先评测，再生效；避免错误修正污染全租户。
