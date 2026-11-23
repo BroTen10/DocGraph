@@ -506,9 +506,14 @@ EVIDENCE_RETRIEVER_REGION_USER = """需求：{need_key}
 请逐字转写这块区域里与需求有关的原文，输出 JSON。"""
 
 # ============ 修正建议生成 ============
+# Task E8.2 / ④：系统提示词**去领域化**。原文首句把行业与单据类型写死进提示词
+# （与 ``build_suggestion`` 的单据专用分支同源）——同一类硬编码，一并删除。
+# 现在只保留通用角色与输出契约，行业 / 单据类型 / 字段名一律以**用户消息里的数据**为准；
+# 本键仍可在 system_settings 里按租户覆盖（改文案 = 改数据，不改代码）。
 SUGGESTION_SYSTEM = (
-    "你是贸易单证审查助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
-    "要求：中文，1-3 句，直接告诉业务人员应该核对/补充/修改什么，不解释推理过程，不臆造证据。"
+    "你是审核助手。根据一条审查发现的问题与证据，给出可操作的修正建议。"
+    "要求：中文，1-3 句，直接告诉业务人员应该核对/补充/修改什么，不解释推理过程，不臆造证据；"
+    "行业、单据类型与字段名一律以用户消息给出的内容为准，不要预设。"
 )
 
 # ============ Task E7.2：修正知识聚类（把人工决定泛化为可复用知识候选） ============
@@ -951,7 +956,7 @@ PROMPT_META: dict[str, dict] = {
     "learning.knowledge_evaluation.system": {"label": "修正知识评测 · 系统提示词", "group": "知识沉淀", "description": "Task E7.3：对一条候选知识 + 它的全部历史修正样本做复判，输出 verdict/improved_basis/scope_basis/risk/rationale。硬约束：verdict 闭集、improved 必须给非空且不越界的依据、证据不足必须如实 insufficient_evidence、单行散文。闭集由占位符注入：{verdicts} {risk_levels} {max_basis}。"},
     "learning.knowledge_evaluation.user": {"label": "修正知识评测 · 用户提示词模板", "group": "知识沉淀", "description": "占位符：{knowledge} {member_count} {members}（members 逐条渲染，送出的样本与提示词里的样本逐字对应）。"},
     "rule_skill.consolidate": {"label": "规则解析经验归并 · 系统提示词", "group": "规则解析", "description": "由 LLM 把累积的经验指令与人工修正账本归并成一份稳定清单（指令由模型维护，人只做修正）。占位符：{max_instructions} {max_instruction_chars}。"},
-    "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。"},
+    "suggestion.system": {"label": "修正建议 · 系统提示词", "group": "审查与建议", "description": "根据审查问题与证据生成人工可执行的修正建议。领域中立（E8.2/④）：不预设行业、单据类型或字段名，一律以用户消息中的数据为准；可按租户覆盖。"},
     "review.judge_system": {"label": "统一判定 · 系统提示词", "group": "审查与建议", "description": "证据包 + 带引用判定 + 机器验证（review.judge_enabled）。模型必须引用证据包事实、声明做过的比较，Python 验证门逐条核对/重算。"},
     "review.judge_system_v2": {"label": "统一判定 V2 · 系统提示词", "group": "审查与建议", "description": "Task E5.3：引用 fact/span ID 的不可变引用（review.evidence_bundle_v2_mode=canary|on）。page/bbox/raw/normalized 由系统投影，模型只给 fact_id；fail 需至少一条 verbatim 引用。"},
     "doc_analyze.system": {"label": "文档类型分析 · 系统提示词", "group": "文档类型", "description": "上传样例文档由 AI 分析类型/字段/用印/业务含义。"},
