@@ -71,6 +71,7 @@ from . import (
     evidence_ingest_service,
     evidence_planner,
     evidence_retriever,
+    legacy_branch_probe as probe,
     ocr_task_service,
     result_meta,
     review_version_pin,
@@ -463,6 +464,12 @@ def _emit_review_summary(db: Session, task: ReviewTask) -> None:
     from .refactor_metrics import record_review_summary
 
     try:
+        probe.flush(
+            db,
+            stage="review",
+            scope_id=str(task.id),
+            refs={"review_task_id": task.id, "contract_id": task.contract_id},
+        )
         record_review_summary(db, task, correlation_id=task.correlation_id)
         db.commit()
     except Exception:  # pragma: no cover - 指标失败不影响审查
@@ -702,6 +709,11 @@ def _run_review_pipeline(
     Task E3.3：本函数**只从任务行上的 pin 快照读事实**（版本 / 图 / 开关），
     运行期一次 ``resolve_active_graph`` 都不调（pinned 档）；legacy 档行为与引入前一致。
     """
+    probe.begin(
+        tenant_id,
+        scope_id=str(task.id),
+        refs={"review_task_id": task.id, "contract_id": contract.id},
+    )
     # pin 来自任务行（不是重新解析）：运行中发布不可能改变在跑任务的口径
     pin = review_version_pin.pin_from_snapshot(task.pipeline_snapshot)
     pinned = bool(not pin.legacy_version_mode and pin.version is not None)
@@ -778,12 +790,15 @@ def _run_review_pipeline(
             logger.info("审查任务 %s: 使用图谱驱动，生成 %d 条结果", task.id, len(results_from_graph))
         else:
             logger.info("审查任务 %s: 图谱返回空结果，fallback 到旧逻辑", task.id)
+            probe.note("review_graph_empty_fallback")
     except ValueError as e:
         # 无图谱快照，fallback
         logger.info("审查任务 %s: 图谱不可用（%s），fallback 到旧逻辑", task.id, e)
+        probe.note("review_graph_value_error_fallback")
     except Exception as e:
         # 图谱查询异常，fallback
         logger.warning("审查任务 %s: 图谱驱动审查失败（%s），fallback 到旧逻辑", task.id, e, exc_info=True)
+        probe.note("review_graph_exception_fallback")
 
     checks_source: str
     if graph_used:
@@ -820,22 +835,27 @@ def _run_review_pipeline(
         for rule in _load_enabled_rules(db, contract.rule_set_id):
             rules_by_key.setdefault((rule.doc_type, rule.check_category), []).append(rule)
         checks_source = "legacy_checks_with_live_rules"
+        probe.note("review_legacy_checks_with_live_rules")
 
         # 检查1：齐套性
         results.extend(_check_completeness(db, docs, rules_by_key, contract))
+        probe.note("review_legacy_check_completeness")
 
         # 检查2：印章
         results.extend(_check_stamp(db, docs, rules_by_key))
+        probe.note("review_legacy_check_stamp")
 
         # 检查3：信息准确性
         results.extend(
             _check_accuracy(db, tenant_id, docs, rules_by_key, contract)
         )
+        probe.note("review_legacy_check_accuracy")
 
         # 检查4：时间逻辑
         results.extend(
             _check_time_logic(db, tenant_id, docs, rules_by_key, contract)
         )
+        probe.note("review_legacy_check_time_logic")
 
     # ============ 阶段2.5：统一判定（证据包 + 大模型判定 + 机器验证） ============
     # 一条判定路径：意图编译 → 大模型带引用判定 → Python 验证门 → 绑定沉淀。

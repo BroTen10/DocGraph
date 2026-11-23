@@ -41,6 +41,7 @@ from .doc_normalizer import (
     strip_unit_qualifier,
 )
 from . import result_meta
+from . import legacy_branch_probe as probe
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +488,7 @@ def run_graph_review(
     if graph_id is None:
         if snapshot_id is not None:
             snapshot = tenant_get(db, RuleSnapshot, snapshot_id, tenant_id)
+            probe.note("graph_review_legacy_snapshot")
             if snapshot is None or not snapshot.graph_id:
                 raise ValueError(f"图谱快照不存在或未构建: {snapshot_id}")
             if snapshot.rule_set_id != contract.rule_set_id:
@@ -504,6 +506,7 @@ def run_graph_review(
                 raise ValueError("无可用图谱快照，请先构建规则图谱")
             graph_id = str(resolution.graph_id)
             if resolution.fallback or resolution.reason_code:
+                probe.note("graph_review_resolution_fallback")
                 logger.info(
                     "图谱读侧回退: rule_set=%s graph=%s status=%s fallback=%s reason=%s",
                     contract.rule_set_id,

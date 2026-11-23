@@ -2,6 +2,15 @@
 
 规则按"文件类型 × 检查项"二维组织，自然语言描述 + 容差参数。
 数据供验收脚本（acceptance_run.py）与测试灌入使用；不再内置启动播种入口。
+
+**Task E8.1 登记（"命中"在这里是假的，必须写清楚）**：本表在**生产零消费者**——
+唯一导入者是仓库根目录的验收脚本 ``acceptance_run.py``（``backend/app`` 下零导入者，
+全仓 AST 扫描由 ``tests/test_legacy_branch_metrics.py::test_t9`` 钉住）。因此退出清单
+（``legacy_branch_probe.LEGACY_BRANCH_INVENTORY``）把它登记为
+``instrumented=False`` / ``producer="none"`` / 有 ``coverage_gap`` ⇒
+``coverage_complete=False`` ⇒ **不可删**（E8.4 的删除判据，见 ``zero_hit_report``）。
+
+**绝不为它造一个生产调用点**：那会伪造"命中"，并污染 E8.4 的删除判据。
 """
 
 from __future__ import annotations

@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from .. import constants as C
 from ..models import DocumentType
+from . import legacy_branch_probe as probe
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,7 @@ def build_doc_type_alias_index(
             a = str(a).strip()
             if a:
                 index.setdefault(a, canonical)
+                probe.note("normalizer_doc_type_alias_table")
     for dt in _registry_rows(db, tenant_id):
         if not dt or dt.status != "active":
             continue
@@ -230,6 +232,7 @@ def doc_type_alias_sources(
             value = str(alias).strip()
             if value:
                 sources.setdefault(value, C.ALIAS_TABLE_PROVENANCE)
+                probe.note("normalizer_alias_sources_table")
     for dt in _registry_rows(db, tenant_id):
         if not dt or dt.status != "active":
             continue
@@ -272,6 +275,7 @@ def resolve_field_aliases(
     """解析某文档类型的字段别名表（常量 + 注册表，注册表优先）。"""
     doc_type = str(doc_type or "").strip()
     aliases: dict = dict(C.FIELD_ALIASES.get(doc_type, {}))
+    probe.note("normalizer_field_alias_table")
     for dt in _registry_rows(db, tenant_id):
         if dt.name == doc_type and dt.field_aliases:
             merged = dict(aliases)

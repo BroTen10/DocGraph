@@ -30,6 +30,7 @@ from ..constants import (
     DOC_WAYBILL,
     REQUIRED_DOC_TYPES,
 )
+from . import legacy_branch_probe as probe
 
 logger = logging.getLogger(__name__)
 
@@ -114,24 +115,31 @@ def classify_file(
             if kw in original:
                 # 注册表优先（动态维护的必备标记），常量兜底
                 if registry is not None and doc_type in registry:
+                    probe.note("classifier_keyword_rule_registry")
                     return doc_type, registry[doc_type]
+                probe.note("classifier_keyword_rule_required")
                 return doc_type, doc_type in REQUIRED_DOC_TYPES
 
     # 2. 银行水单模式：含 CNPAY → 付款水单；含 SH → 收款水单
     if "水单" in original or "银行" in original:
         if _BANK_VOUCHER_PAY_PATTERN.search(original):
+            probe.note("classifier_bank_voucher_pay")
             return DOC_PAY_VOUCHER, True
         if _BANK_VOUCHER_RECEIVE_PATTERN.search(original):
+            probe.note("classifier_bank_voucher_receive")
             return DOC_RECEIVE_VOUCHER, True
         # 默认水单归为收款水单（实际由用户修正）
+        probe.note("classifier_bank_voucher_default")
         return DOC_RECEIVE_VOUCHER, True
 
     # 3. 含"合同"但未匹配到具体合同类型 → 默认销售合同（非必备）
     if "合同" in original:
+        probe.note("classifier_contract_default")
         return DOC_SALES_CONTRACT, False
 
     # 4. 含"发票"但未匹配到具体发票类型 → 销售发票（非必备）
     if "发票" in original:
+        probe.note("classifier_invoice_default")
         return DOC_SALES_INVOICE, False
 
     # 5. 动态注册表匹配：文件名包含已注册类型名（含新发现的 pending_review 类型）

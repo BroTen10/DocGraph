@@ -46,6 +46,7 @@ from ..schemas.graph import (
     GraphEditOp,
     RuleGraphConvertResult,
 )
+from . import legacy_branch_probe as probe
 from .rule_service import get_enabled_rules_for_snapshot, get_rule_set
 from .settings_service import get_prompt, get_setting
 
@@ -558,6 +559,7 @@ def build_graph(
         operator: 操作人
         progress_callback: 可选的进度回调函数 (stage: str, progress: int, message: str) -> None
     """
+    probe.begin(tenant_id, scope_id=str(rule_set_id), refs={"rule_set_id": rule_set_id})
     neo4j = neo4j or get_neo4j_client()
     rule_set = get_rule_set(db, tenant_id, rule_set_id)
     if rule_set is None:
@@ -705,14 +707,18 @@ def build_graph(
         # 批次 10：齐套性/印章需要明确的文件类型；无类型（整批语义）暂跳过，避免节点名为空
         if rule.check_category == CHECK_COMPLETENESS and not rule.doc_type:
             logger.warning("跳过齐套性规则（缺文件类型，整批必备语义待后续支持）: %s", rule.id)
+            probe.note("graph_build_dispatch_completeness_skipped")
             continue
         if rule.check_category == CHECK_STAMP and not rule.doc_type:
             logger.warning("跳过印章规则（缺文件类型）: %s", rule.id)
+            probe.note("graph_build_dispatch_stamp_skipped")
             continue
         if rule.check_category == CHECK_COMPLETENESS:
             result = _convert_completeness_rule(rule, idx)
+            probe.note("graph_build_dispatch_completeness")
         elif rule.check_category == CHECK_STAMP:
             result = _convert_stamp_rule(rule, idx)
+            probe.note("graph_build_dispatch_stamp")
         elif _requirement_items(rule):
             # P3：存在性/齐备要求（"应同时具备…签字/盖章"）程序化转 MUST_EXIST，不调 LLM
             _report(
@@ -826,6 +832,13 @@ def build_graph(
         note=f"auto_confirm_all={auto_confirm_all}, threshold={threshold}",
     )
     db.add(snapshot)
+    # E8.1：构图路径的 check_category 分派命中，随快照一起提交（失败路径不回 flush，见清单）。
+    probe.flush(
+        db,
+        stage="graph",
+        scope_id=str(rule_set_id),
+        refs={"graph_id": graph_id, "rule_set_id": rule_set_id},
+    )
     db.commit()
     db.refresh(snapshot)
 

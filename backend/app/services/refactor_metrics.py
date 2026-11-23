@@ -75,6 +75,9 @@ EVENT_TYPES: tuple[str, ...] = (
     "knowledge_evaluation_failure",
     "knowledge_promotion_summary",
     "knowledge_promotion_failure",
+    # 历史分支命中（E8.1）：一次 owner 运行的分支命中摘要 + 心跳（``branch_probe_runs``）。
+    # **不新增 stage**（复用既有六阶段，门禁按 event_type + reason_code 聚合）。
+    "legacy_branch_summary",
 )
 
 REASON_CODES: tuple[str, ...] = (
@@ -155,6 +158,14 @@ REASON_CODES: tuple[str, ...] = (
     "no_candidate_knowledge",
     # 渲染超预算：如实降级为 insufficient（**绝不**只评一部分样本）
     "prompt_too_large",
+    # 历史分支命中（E8.1）：6 个原因码 = ① legacy fallback 按机制拆 2 个 + 其余 4 类各 1 个。
+    # 与 ``legacy_branch_probe`` 的清单一一对应（那边是完整词表，这里是被指标层接受的子集）。
+    "legacy_graph_fallback",
+    "legacy_review_fallback",
+    "keyword_classify_hit",
+    "constant_alias_hit",
+    "seed_rule_hit",
+    "check_category_dispatch_hit",
 )
 
 # refs 白名单：只允许"能指向某个对象"的 ID 键

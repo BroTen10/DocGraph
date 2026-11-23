@@ -29,6 +29,7 @@ from .contract_normalizer import (
     normalize_contract_no,
 )
 from .file_classifier import classify_file, get_file_type
+from . import legacy_branch_probe as probe
 from .doc_normalizer import normalize_doc_type, normalize_document_fields
 from . import evidence_ingest_service as evidence
 from . import evidence_projection as projection
@@ -83,6 +84,7 @@ async def upload_contract_folder(
     一个合同文件夹 = 一个合同 = 一条 Contract 记录 + N 条 Document 记录。
     所有文件归属到指定 rule_set_id 命名空间下。
     """
+    probe.begin(tenant_id, scope_id=str(rule_set_id), refs={"rule_set_id": rule_set_id})
     if not files:
         raise ValueError("未接收到任何文件")
     if tenant_get(db, RuleSet, rule_set_id, tenant_id) is None:
@@ -161,6 +163,13 @@ async def upload_contract_folder(
             }
         )
 
+    # E8.1：上传路径的 legacy 分支命中（关键词分类 / constants 别名）随业务事务一起提交。
+    probe.flush(
+        db,
+        stage="import",
+        scope_id=str(rule_set_id),
+        refs={"contract_id": contract.id, "rule_set_id": rule_set_id},
+    )
     db.commit()
     db.refresh(contract)
 
