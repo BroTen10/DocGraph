@@ -2697,6 +2697,66 @@ intent 需要证据
 
 ---
 
+>
+> **完成记录（2026-11-23）**：commit `4aff74b`（后端读面/索引/⑧ 真生产者）、`10ba525`（前端）。
+> 新增 `services/knowledge_read_service.py`、`routers/knowledge.py`、`schemas/knowledge.py`、
+> `components/KnowledgeLifecycle.tsx`、`tests/test_knowledge_read_api.py`（38）、`E74Surfaces.test.tsx`（21）、`E74ManualEntryPoints.test.ts`（12）；
+> 改 **6 个前端文件**（`RulesPage`/`SkillTab`/`DocTypesPage`/`ResultsPage`/**`CheckIntentsPage`**/**`AppLayout`** —— **任务书的 4 文件清单与现实不符，已显式扩展**）。
+> **零新 mode 键、零新依赖**；**不删任何表/列/端点**。
+> 全量 `pytest tests -q` → **2431 passed / 15 skipped**（基线 2392/15，**+39**）；`test_golden_manifest.py` **32 passed**；
+> 前端 **28 files / 317 tests**（1 failed = **既有 flake** `OntologyAliasReadonly.test.tsx:124`，与基线逐字同一个用例）；`npm run build` 通过。
+>
+> **① 是纯重复入口（决定性取证）**：同一次保存**早已**由后端自动记账（`rule_service.py:531` → `correction_ledger` **无条件**追加 `correction_events`，
+> `grep mode` **0 命中** ⇒ **不受任何开关控制**），且该修正**早已在回灌**（`rule_import_service.py:923` 读 `corrections_digest`，**与 Skill 无关**）
+> ⇒ **删对话框零回灌损失**，① 的真实内容是**删除多余询问**而非新增自动化。
+> **承重断言防"删了对话框等于不记"**：保存一次 ⇒ `correction_events` **恰好 +1 行**；三次改文本后 `rule_parse_skills` 的长度/版本**逐字不变**（**不复现第二张表**）。
+>
+> **② 不删 Skill 的理由（重要）**：它的结构化内容是**今天唯一真正生效**的解析纠偏面，而 knowledge 生效面**尚未接入**
+> ⇒ 删掉会造成"**修正无处生效**"。故降级为折叠+默认只读+登记退役的兼容分区；**删掉「纠偏引导」**（人手维护别名/映射表的主入口，红线 1/3）；
+> **保留 `consolidate`**（LLM 维护通道，红线 4）。
+>
+> **④ 的诚实性处置**：**"生效范围"拆两个字段、分列两行** —— `applicability`（五值 = 适用**范围**）与 **`effective_surface: []`**（= **是否已生效**）
+> ⇒ **今天恒空数组**，UI **逐字**显示"**生效面尚未接入（登记 E8.2/E8.3）**"、渲染文本**无"已生效"**。
+> 这是对 `KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH` 同类病的**正面处置**；⑧ 有真生产者后该注记**必须消失**（**双向测试**）。
+>
+> **⑧ 终于有真生产者**（E6.1 起一直零生产者）：读者 = `correction_knowledge WHERE status='ineffective'` ∪ 失败指标；
+> 条目身份 `wi1:knowledge_promotion_failure:knowledge|<id>`；动作闭集 `('retire',)`。
+> **移出挂起表的正确方式是"删除常量"而非"置空元组"**（空集合会被 `module_string_collections` 跳过 ⇒ **双向登记表必红**）。
+> **`subject_ref` 索引在三次顺延后终于落地**（本轮终于有了真实查询形状，`EXPLAIN` 实测走索引）。
+>
+> ---
+>
+> ## ⚠️ 事故记录（2026-11-23 18:53，必须读）
+>
+> **开发库 `doc_review` 被清空。** 经过：实施者做一次"复现 fixture 序列"的排查时，用
+> `backend/.venv/bin/python -c "..."` 执行了 `DROP SCHEMA public CASCADE; CREATE SCHEMA public` + `init_db()`，
+> **没有先调 `tests/db_safety.bind_test_database()`**；该 shell 里只有 `TEST_DATABASE_URL`、**没有 `DATABASE_URL`**
+> ⇒ `Settings` 回落到 `backend/.env` 的 `PG_DB=doc_review` ⇒ **破坏性 DDL 落在开发库**。
+>
+> **根因是"绕过闸门"，不是"闸门失灵"**：`bind_test_database()` 的存在就是为了这件事，而**手写脚本没有调它** ⇒
+> **这不是 `db_safety` 的缺陷**。（且脚本自己发的 raw `DROP SCHEMA` 任何应用层守卫都拦不住。）
+>
+> **真实增量损失（不夸大也不缩小）**：开发库的**业务数据在此前第一次事故中就已丢失**
+> （Lead 在此前多轮独立读数一直全 0：`rules`/`contracts`/`documents`/`review_tasks`/`review_results`/`correction_events`/
+> `llm_corrections`/`rule_findings`/`rule_set_versions`/`ontology_candidates`/`field_bindings` 全为 0）。
+> **本次增量损失** = ① `audit_logs`（此前独立读数 **1 行**，现 0）；② **`system_settings` 的用户覆写**
+> （**无法证明曾有什么，但不能说"没丢"**）；③ E7.1 经开发后端 auto-reload 建进开发库的 3 张空表/2 触发器/1 守卫函数（`init_db()` 已重建）。
+> 现状（Lead 独立核实，只读）：53 张表、`tenants=1 rule_sets=1 doc_types=18 check_intents=4`（`init_db` 重新播种），其余业务表 **0**；
+> `.dev/recovery/` 资产**完好**（`neo4j_nodes.txt` 123KB / `neo4j_edges.txt` 75KB / `uploads_inventory.txt` 18KB / `README.md`）；
+> `backend/uploads` 仍有 **551** 个条目；Neo4j **734**（全程零写入）。
+> 容器 `archive_mode=off`、无 dump、Time Machine 仅 OS-update 快照 ⇒ **无 PITR、无备份可恢复**。
+>
+> **⚠️ 硬纪律（升级，立即对所有后续人与 Agent 生效）**：
+> **任何触碰 `app.database` 的脚本（含 `python -c`、一次性排查脚本）必须在第一行 `tests/db_safety.bind_test_database()`**，
+> 并在执行任何 DDL 前打印掩码 DSN 自证；**未绑定即禁止执行**。
+> pytest 与显式走 `TEST_DATABASE_URL` 的路径不受影响（`conftest` 已有闸门）。
+> 只读核对**只用** `docker exec … psql -tAc "SELECT …"`（**只读**）或 pytest/conftest。
+>
+> **登记**：**E8.2/E8.3** 生效面接入（别名/绑定/规则/证据查询/判定先例的**生效**，且**消费方必须再过写路径闸门**）；
+> **E8.4** 删旧事实源（`llm_corrections`/`rule_parse_skills`/遗留别名表/`/skills/learn`）与 `UploadPage` 合同号 `alias_list` 弹窗；
+> `KNOWLEDGE_COLUMN_WRITERS` 仍缺 `status`（E7.1 分类遗留）；E7.2 候选生成与人工否决**未写审计行** ⇒ `audit_trail` **不完整**（响应里已逐字说明）。
+> **如实登记未做**：生效面接入未做（`effective_surface` **恒 `[]`**）；`document_type` 的修正事件**生产者今天不存在** ⇒ 该实例类型返回空 + `producer: "none"`；
+> 全租户历史修正列表页不做。
 # Epic E8：切流、历史硬编码退役与最终验收
 
 ## Task E8.1：增加 legacy 分支命中观测与退出清单
