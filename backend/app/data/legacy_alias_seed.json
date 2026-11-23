@@ -1,0 +1,31 @@
+{
+  "_comment": "Task E8.2 增量 I1 的 legacy 别名种子（数据，不是代码）。内容与 constants.py 的 DOC_TYPE_ALIASES / FIELD_ALIASES 逐字一致（由 tests/test_alias_registry_parity.py 的 test_seed_is_a_verbatim_copy_of_constants 钉住）。写入目标只有本体注册表 document_types.aliases / field_aliases，且必须经 ontology_resolver.apply_alias_mutation（唯一写入器，origin=legacy_seed）。本文件只作回填输入与来源留痕，读路径（doc_normalizer）不读它。",
+  "schema_version": "e8.2.v1",
+  "origin": "legacy_seed",
+  "doc_type_aliases": {
+    "出口报关单": ["报关单", "出口货物报关单", "海关报关单"],
+    "装箱单": ["装箱清单", "装箱明细"]
+  },
+  "field_aliases": {
+    "出口报关单": {
+      "币种": "币别",
+      "币制": "币别",
+      "货币": "币别",
+      "金额": "总价",
+      "总金额": "总价",
+      "货值": "总价",
+      "报关金额": "总价"
+    },
+    "装箱单": {
+      "总数量": {"field": "数量", "aggregate": "SUM"},
+      "数量合计": {"field": "数量", "aggregate": "SUM"},
+      "总计数量": {"field": "数量", "aggregate": "SUM"},
+      "总件数": {"field": "件数", "aggregate": "SUM"},
+      "件数合计": {"field": "件数", "aggregate": "SUM"}
+    },
+    "运单": {
+      "总件数": {"field": "件数", "aggregate": "SUM"},
+      "总重量": {"field": "重量", "aggregate": "SUM"}
+    }
+  }
+}

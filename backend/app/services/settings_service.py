@@ -1112,12 +1112,19 @@ def update_settings_with_report(
 
 
 def seed_tenant_defaults(db: Session, tenant_id: uuid.UUID) -> int:
-    """Idempotently create the built-in document-type registry for one tenant."""
+    """Idempotently create the built-in document-type registry for one tenant.
+
+    E8.2 I1：内置别名**不在构造器里直写**——行先建空，再经唯一写入器
+    ``ontology_resolver.apply_legacy_seed_aliases``（``origin="legacy_seed"``）写别名，
+    每次真实新增留 1 条 ``audit_logs(action="alias.mutation")``。取值与旧行为逐字一致
+    （含 ``{"field": …, "aggregate": "SUM"}`` 的字段聚合语义）。
+    """
     existing = set(
         db.execute(
             select(DocumentType.name).where(DocumentType.tenant_id == tenant_id)
         ).scalars()
     )
+    created: list[tuple[str, DocumentType]] = []
     added = 0
     for name in ALL_DOC_TYPES:
         if name in existing:
@@ -1132,22 +1139,42 @@ def seed_tenant_defaults(db: Session, tenant_id: uuid.UUID) -> int:
             category, is_required = "other", False
         else:
             category, is_required = "extra", False
-        db.add(
-            DocumentType(
-                tenant_id=tenant_id,
-                name=name,
-                category=category,
-                is_required=is_required,
-                key_fields=FIELD_TEMPLATES.get(name, []),
-                aliases=DOC_TYPE_ALIASES.get(name, []),
-                field_aliases=FIELD_ALIASES.get(name, {}),
-                stamp_required=STAMP_REQUIREMENTS.get(name),
-                source="seed",
-                status="active",
-            )
+        row = DocumentType(
+            tenant_id=tenant_id,
+            name=name,
+            category=category,
+            is_required=is_required,
+            key_fields=FIELD_TEMPLATES.get(name, []),
+            aliases=[],
+            field_aliases={},
+            stamp_required=STAMP_REQUIREMENTS.get(name),
+            source="seed",
+            status="active",
         )
+        db.add(row)
+        created.append((name, row))
         added += 1
     db.flush()
+    if created:
+        from .ontology_resolver import apply_legacy_seed_aliases
+
+        for name, row in created:
+            if DOC_TYPE_ALIASES.get(name):
+                apply_legacy_seed_aliases(
+                    db,
+                    row=row,
+                    kind="doc_type",
+                    additions=tuple(
+                        (str(alias), name) for alias in DOC_TYPE_ALIASES.get(name, ())
+                    ),
+                )
+            if FIELD_ALIASES.get(name):
+                apply_legacy_seed_aliases(
+                    db,
+                    row=row,
+                    kind="field",
+                    additions=dict(FIELD_ALIASES.get(name, {})),
+                )
     return added
 
 

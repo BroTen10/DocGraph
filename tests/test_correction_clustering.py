@@ -1769,6 +1769,9 @@ def test_g4_no_new_migration_module() -> None:
         "correction_knowledge_v2",
         "evidence_v2",
         "graph_projection_comparison_v1",
+        # E8.2 I1 登记：**首例**"后来任务往既有冻结清单加模块"（两份清单都是等值断言，
+        # 加一行仍是等值 = 加性登记、非放宽；迁移本身是纯数据回填、零 DDL）
+        "legacy_alias_seed_backfill",
         "ontology_candidates_v1",
         "review_version_pin_v1",
         "rule_execution_plan_v1",

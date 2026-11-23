@@ -97,13 +97,16 @@ FORBIDDEN_EFFECT_WRITES = frozenset(
     }
 )
 
-#: E7.1 冻结的迁移模块清单（E7.3 **零新模块**）。
+#: E7.1 冻结的迁移模块清单（E7.3 **零新模块**）。E8.2 I1 是**首例**"后来任务往既有冻结
+#: 清单加模块"：清单是"新模块必须有意识地被看见"的绊线（等值断言，加一行仍未放宽），
+#: 本次模块是 ``legacy_alias_seed_backfill``（纯数据回填、零 DDL，见 plan §I1）。
 FROZEN_MIGRATION_MODULES = [
     "__init__",
     "backfill_rule_versions_v0",
     "correction_knowledge_v2",
     "evidence_v2",
     "graph_projection_comparison_v1",
+    "legacy_alias_seed_backfill",
     "ontology_candidates_v1",
     "review_version_pin_v1",
     "rule_execution_plan_v1",

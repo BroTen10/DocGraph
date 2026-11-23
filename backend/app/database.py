@@ -178,6 +178,10 @@ def init_db() -> None:
     _seed_check_intents(default_tenant)
     # 批次 11：规范名/别名单源 + 存量清洗（幂等）
     _migrate_canonical_types(default_tenant)
+    # E8.2 增量 I1：legacy 别名种子 → 注册表（幂等数据回填，零 DDL；走唯一写入器 + 来源审计）
+    from .migrations.legacy_alias_seed_backfill import apply_legacy_alias_seed_backfill
+
+    apply_legacy_alias_seed_backfill()
 
 
 def _run_migrations(engine) -> None:
@@ -603,6 +607,8 @@ def _migrate_canonical_types(tenant_id: uuid.UUID) -> None:
         normalize_scope,
         normalize_structure,
     )
+    # E8.2 I1：别名不在这里直写，一律经唯一写入器（闸门 + 来源审计）。
+    from .services.ontology_resolver import apply_legacy_seed_aliases
 
     with SessionLocal() as db:
         # ---- 1) 补齐内置规范类型 + 别名默认值 ----
@@ -639,12 +645,26 @@ def _migrate_canonical_types(tenant_id: uuid.UUID) -> None:
                 db.add(dt)
                 existing[name] = dt
                 changed = True
-            if not dt.aliases and C.DOC_TYPE_ALIASES.get(name):
-                dt.aliases = C.DOC_TYPE_ALIASES.get(name)
-                changed = True
-            if not dt.field_aliases and C.FIELD_ALIASES.get(name):
-                dt.field_aliases = C.FIELD_ALIASES.get(name)
-                changed = True
+            # E8.2 I1：别名**不在这里直写**——一律经唯一写入器（闸门 + 来源审计），
+            # 与回填共用同一条路径（``origin="legacy_seed"``，真实新增 1 条 alias.mutation）。
+            if C.DOC_TYPE_ALIASES.get(name):
+                result = apply_legacy_seed_aliases(
+                    db,
+                    row=dt,
+                    kind="doc_type",
+                    additions=tuple(
+                        (str(alias), name) for alias in C.DOC_TYPE_ALIASES.get(name, ())
+                    ),
+                )
+                changed = changed or bool(result["added"])
+            if C.FIELD_ALIASES.get(name):
+                result = apply_legacy_seed_aliases(
+                    db,
+                    row=dt,
+                    kind="field",
+                    additions=dict(C.FIELD_ALIASES.get(name, {})),
+                )
+                changed = changed or bool(result["added"])
         if changed:
             db.commit()
 

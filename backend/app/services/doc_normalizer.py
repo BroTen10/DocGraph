@@ -196,24 +196,37 @@ def build_doc_type_alias_index(
     db: Optional[Session] = None,
     tenant_id: uuid.UUID | None = None,
 ) -> dict[str, str]:
-    """构建 alias -> 规范名 索引（常量内置 + 注册表 active 类型声明的别名）。
+    """构建 alias -> 规范名 索引（**注册表优先**；遗留常量表只作被计数的兜底）。
 
-    注册表别名优先于常量（用户可在文档类型页覆盖/扩展）。
+    E8.2 I2：``document_types.aliases`` 是主读源；``constants.DOC_TYPE_ALIASES`` 收窄为
+    **被计数的兜底**——只有注册表里**该规范名没有别名数据**（无 active 行，或行为空表）时
+    才查它，且仍打 ``normalizer_doc_type_alias_table`` 计数（"零命中 + 有流量"= 注册表已成主读）。
+
+    口径与 :func:`resolve_field_aliases` 对齐（**空容器不遮蔽兜底**）：HEAD 上 doc_type
+    是"常量先铺 + 注册表覆盖"，若改成"行存在即遮蔽"，一个 ``aliases == []`` 的行会让
+    HEAD 能解析的别名静默失效——那是行为回退，不是迁移。
     """
+
     index: dict[str, str] = {}
+    owned: set[str] = set()
+    for dt in _registry_rows(db, tenant_id):
+        if not dt or dt.status != "active":
+            continue
+        name = str(dt.name)
+        aliases = [str(a).strip() for a in (dt.aliases or [])]
+        aliases = [a for a in aliases if a and a != name]
+        for a in aliases:
+            index[a] = name
+        if aliases:
+            owned.add(name)
     for canonical, aliases in C.DOC_TYPE_ALIASES.items():
+        if str(canonical) in owned:
+            continue
         for a in aliases:
             a = str(a).strip()
             if a:
                 index.setdefault(a, canonical)
                 probe.note("normalizer_doc_type_alias_table")
-    for dt in _registry_rows(db, tenant_id):
-        if not dt or dt.status != "active":
-            continue
-        for a in (dt.aliases or []):
-            a = str(a).strip()
-            if a and a != dt.name:
-                index[a] = dt.name
     return index
 
 
@@ -221,25 +234,41 @@ def doc_type_alias_sources(
     db: Optional[Session] = None,
     tenant_id: uuid.UUID | None = None,
 ) -> dict[str, str]:
-    """``别名 → 来源``（``legacy_seed`` 常量表 / ``registry`` 注册行）。
+    """``别名 → 来源``（``registry`` 注册行 / ``legacy_seed`` 遗留常量表兜底）。
 
-    E2.6 的召回"谱系"维度与审计读它：**常量别名是历史遗留种子**（E8.2 迁数据），
-    注册行别名才是唯一合法写入路径的产物。
+    E8.2 I2：与 :func:`build_doc_type_alias_index` 同口径（注册表优先、空容器不遮蔽）。
+    ``legacy_seed`` 表示"该别名**当前仍依赖遗留常量表兜底**"（注册表里没有该规范名的别名数据），
+    这正是 E8.4 "能不能删常量表"的判据输入。
+
+    **调用方（如实登记）**：
+
+    - ``routers/tenant_audit.list_audit_logs`` —— **生产运行期**唯一读取方（审计读侧把来源
+      贴回每条 ``alias.mutation``）；**只覆盖文档类型别名**（``DOC_TYPE_ALIASES``），字段别名
+      一律落 ``unknown``；
+    - ``ontology_resolver.registry_parity_report`` —— **CI/离线**对账报告（登记
+      ``fallback_sources``），**无运行期调用方**。
     """
+
     sources: dict[str, str] = {}
+    owned: set[str] = set()
+    for dt in _registry_rows(db, tenant_id):
+        if not dt or dt.status != "active":
+            continue
+        name = str(dt.name)
+        aliases = [str(a).strip() for a in (dt.aliases or [])]
+        aliases = [a for a in aliases if a and a != name]
+        for value in aliases:
+            sources[value] = "registry"
+        if aliases:
+            owned.add(name)
     for canonical, aliases in C.DOC_TYPE_ALIASES.items():
+        if str(canonical) in owned:
+            continue
         for alias in aliases:
             value = str(alias).strip()
             if value:
                 sources.setdefault(value, C.ALIAS_TABLE_PROVENANCE)
                 probe.note("normalizer_alias_sources_table")
-    for dt in _registry_rows(db, tenant_id):
-        if not dt or dt.status != "active":
-            continue
-        for alias in dt.aliases or []:
-            value = str(alias).strip()
-            if value and value != dt.name:
-                sources[value] = "registry"
     return sources
 
 
@@ -272,15 +301,18 @@ def resolve_field_aliases(
     doc_type: Any,
     tenant_id: uuid.UUID | None = None,
 ) -> dict:
-    """解析某文档类型的字段别名表（常量 + 注册表，注册表优先）。"""
+    """解析某文档类型的字段别名表（**注册表优先**；遗留常量表只作被计数的兜底）。
+
+    E8.2 I2：``document_types.field_aliases`` 有数据即返回（取值逐字，含 ``aggregate`` 语义）；
+    **空表不遮蔽兜底**（与 :func:`build_doc_type_alias_index` 同口径）——未命中才查
+    ``constants.FIELD_ALIASES``，且仍打 ``normalizer_field_alias_table`` 计数。
+    """
     doc_type = str(doc_type or "").strip()
-    aliases: dict = dict(C.FIELD_ALIASES.get(doc_type, {}))
-    probe.note("normalizer_field_alias_table")
     for dt in _registry_rows(db, tenant_id):
         if dt.name == doc_type and dt.field_aliases:
-            merged = dict(aliases)
-            merged.update(dt.field_aliases or {})
-            return merged
+            return dict(dt.field_aliases)
+    aliases: dict = dict(C.FIELD_ALIASES.get(doc_type, {}))
+    probe.note("normalizer_field_alias_table")
     return aliases
 
 

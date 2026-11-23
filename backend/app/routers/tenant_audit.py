@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 from ..auth.dependencies import AuthContext, require_permission
 from ..database import get_db
 from ..models import AuditLog
+from ..services.doc_normalizer import doc_type_alias_sources
+from ..services.ontology_resolver import (
+    ALIAS_SOURCE_UNKNOWN,
+    AUDIT_ACTION_ALIAS_MUTATION,
+)
 
 router = APIRouter(prefix="/api/tenant/audit-logs", tags=["tenant-audit"])
 
@@ -37,6 +42,26 @@ class AuditLogListOut(BaseModel):
     total: int
     offset: int
     limit: int
+
+
+def _audit_metadata(row: AuditLog, alias_sources: dict[str, str] | None) -> dict:
+    """审计读侧：``alias.mutation`` 的每条写入贴回**别名来源**（E8.2 I1）。
+
+    来源取自 ``doc_normalizer.doc_type_alias_sources``：``registry``（注册表登记）/
+    ``legacy_seed``（**当前仍靠遗留常量表兜底**，即 E8.4 的判据输入）；两边都查不到
+    如实写 ``unknown``，绝不猜。非别名写入的行原样返回（零分叉）。
+    """
+
+    metadata = dict(row.metadata_json or {})
+    if row.action != AUDIT_ACTION_ALIAS_MUTATION or alias_sources is None:
+        return metadata
+    added = metadata.get("added")
+    if isinstance(added, dict) and added:
+        metadata["alias_sources"] = {
+            str(alias): str(alias_sources.get(str(alias), ALIAS_SOURCE_UNKNOWN))
+            for alias in added
+        }
+    return metadata
 
 
 @router.get("", response_model=AuditLogListOut)
@@ -71,6 +96,10 @@ def list_audit_logs(
         .offset(offset)
         .limit(limit)
     ).scalars().all()
+    # E8.2 I1：只在本次结果里真有别名写入时才算一次来源表（零别名写入 ⇒ 零额外读取）
+    alias_sources: dict[str, str] | None = None
+    if any(row.action == AUDIT_ACTION_ALIAS_MUTATION for row in rows):
+        alias_sources = doc_type_alias_sources(db, ctx.tenant.id)
     items = [
         AuditLogOut(
             id=row.id,
@@ -79,7 +108,7 @@ def list_audit_logs(
             target_type=row.target_type,
             target_id=row.target_id,
             result=row.result,
-            metadata=row.metadata_json,
+            metadata=_audit_metadata(row, alias_sources),
             request_id=row.request_id,
             ip=row.ip,
             created_at=row.created_at,

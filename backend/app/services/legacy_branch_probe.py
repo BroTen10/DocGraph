@@ -512,9 +512,13 @@ LEGACY_BRANCH_INVENTORY: tuple[LegacyBranchEntry, ...] = (
         instrumented=True,
         producer="production",
         flush_owners=(),
-        known_call_sites=(),
+        known_call_sites=(
+            "backend/app/routers/tenant_audit.py::list_audit_logs",
+        ),
         coverage_gap=(
-            "no_production_caller_today_audit_read_side_not_wired",
+            "only_doc_type_aliases_are_covered_field_aliases_read_unknown",
+            "parity_report_is_ci_only_offline_no_runtime_caller",
+            "none_of_the_callers_is_a_flush_owner",
         ),
     ),
     LegacyBranchEntry(

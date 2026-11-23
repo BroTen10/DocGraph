@@ -40,6 +40,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import unicodedata
@@ -170,6 +171,24 @@ ONTOLOGY_ORIGINS: tuple[str, ...] = (
 #: 候选状态里"provisional 事实"（读取侧零分叉：注册行在 live 档建为 active）。
 PROVISIONAL_STATUSES: tuple[str, ...] = ("observed", "provisional_active")
 
+#: E8.2 I1：legacy 别名种子回填的来源标记（``ONTOLOGY_ORIGINS`` 成员；不需要 resolution_id）。
+LEGACY_ALIAS_ORIGIN: Final[str] = "legacy_seed"
+
+#: E8.2 I1：别名写入的审计动作（审计读侧据此把"来源"贴回每一条真实写入）。
+AUDIT_ACTION_ALIAS_MUTATION: Final[str] = "alias.mutation"
+
+#: E8.2 I1：种子数据文件（``constants.py`` 两张遗留别名表的**逐字冻结副本**，纯数据）。
+#: 回填与对账只读它 ⇒ 不依赖 constants，E8.4 删常量后回填/对账照常可用。
+LEGACY_ALIAS_SEED_PATH: Final[Path] = (
+    Path(__file__).resolve().parents[1] / "data" / "legacy_alias_seed.json"
+)
+
+#: 种子文件 schema 版本（结构一改就升版：绝不把结构不符的文件静默读成空）。
+LEGACY_ALIAS_SEED_SCHEMA: Final[str] = "e8.2.v1"
+
+#: 注册表 / 遗留常量表都查不到该别名时的来源标记（审计读侧如实显示"查不到"，不猜）。
+ALIAS_SOURCE_UNKNOWN: Final[str] = "unknown"
+
 #: ``target_ref`` 长度上限（``rule_findings.target_ref`` 列宽）。
 MAX_TARGET_REF_CHARS: Final[int] = 255
 
@@ -190,10 +209,11 @@ FROZEN_ALIAS_DIGEST: Final[str] = (
     "-56fc3e8efae24f625fda9bf833069316b573645f52d2499470c3f341e72827a6"
 )
 
-#: S1 允许出现 ``aliases`` / ``field_aliases`` 赋值的**唯一**三个文件。
-ALIAS_ASSIGNMENT_ALLOWED_FILES: frozenset[str] = frozenset(
-    {"ontology_resolver.py", "settings_service.py", "database.py"}
-)
+#: S1 允许出现 ``aliases`` / ``field_aliases`` 赋值的**唯一**文件。
+#: E8.2 I1 起收紧到唯一写入器本身：``database.py``（``_migrate_canonical_types``）与
+#: ``settings_service.py``（``seed_tenant_defaults``）的**直写已改走闸门**，不再需要豁免
+#: ——豁免面越窄，"注册表别名列只有唯一写入器"这句才越接近机械事实。
+ALIAS_ASSIGNMENT_ALLOWED_FILES: frozenset[str] = frozenset({"ontology_resolver.py"})
 
 #: S2 扫描的 router 模块（Create/Update 入参契约）。
 ROUTER_DIR: Final[str] = "routers"
@@ -1088,9 +1108,12 @@ def _lifecycle_validation_error(message: str, *, code: str, details: Mapping[str
 
 
 def _field_alias_payload(
-    before_raw: Any, before_map: Mapping[str, str], after_map: Mapping[str, str]
+    before_raw: Any,
+    before_map: Mapping[str, str],
+    after_map: Mapping[str, str],
+    additions_raw: Any = None,
 ) -> dict[str, Any]:
-    """``field_aliases`` 的**保值**回写载荷（D3 修复）。
+    """``field_aliases`` 的**保值**回写载荷（D3 修复 + E8.2 I1 新增条目保值）。
 
     dict 形取值的条目（``{"field": "数量", "aggregate": "SUM"}``）里，``field`` 之外的键
     （``aggregate`` 等）是**读侧语义**：旧实现一律 ``dict(after_map)`` 回写 ⇒ 只要写**任一**
@@ -1098,10 +1121,12 @@ def _field_alias_payload(
 
     - 该别名的语义没变（``before_map[alias] == after_map[alias]``）⇒ **原值原样保留**；
     - 语义变了（改指到别的规范字段）⇒ 保留其余键、只改 ``field``；
-    - 新增条目 / 原本是字符串 ⇒ 写成字符串（与既有形态一致）。
+    - **新增条目**：取值形态取自 ``additions_raw``（原始载荷）⇒ 传 dict 形载荷时
+      ``aggregate`` 等语义键**逐字保留**；传元组/字符串形态时与旧行为一致（写字符串）。
     """
 
     raw = dict(before_raw) if isinstance(before_raw, Mapping) else {}
+    seeded = dict(additions_raw) if isinstance(additions_raw, Mapping) else {}
     payload: dict[str, Any] = {}
     for alias, canonical in after_map.items():
         original = raw.get(alias)
@@ -1110,6 +1135,10 @@ def _field_alias_payload(
                 payload[alias] = dict(original)
             else:
                 payload[alias] = {**dict(original), "field": canonical}
+            continue
+        source = seeded.get(alias)
+        if isinstance(source, Mapping):
+            payload[alias] = {**dict(source), "field": canonical}
         else:
             payload[alias] = canonical
     return payload
@@ -1138,12 +1167,17 @@ def apply_alias_mutation(
     attribute = "field_aliases" if kind == "field" else "aliases"
     before_raw = getattr(row, attribute, None)
     before_map = _alias_map(before_raw)
+    if kind != "field":
+        # ``aliases`` 是列表形态：``_alias_map`` 只能给出"元素指向自身"，而注册行里每条别名
+        # 的语义都是"指向本行规范名"。不修正的话，**已存在的别名每次都会被误判成"新增"**
+        # ——幂等（第二次 ``added == {}``）与"一次真实新增 1 条审计"会同时破。
+        canonical_name = str(getattr(row, "name", "") or "")
+        before_map = {alias: canonical_name for alias in before_map}
     after_map = dict(before_map)
     for alias in removals or ():
         after_map.pop(str(alias), None)
-    normalized_additions = _alias_map(
-        dict(additions) if isinstance(additions, Mapping) else dict(additions or ())
-    )
+    additions_raw = dict(additions) if isinstance(additions, Mapping) else dict(additions or ())
+    normalized_additions = _alias_map(additions_raw)
     for alias, canonical in normalized_additions.items():
         if alias and canonical:
             after_map[alias] = canonical
@@ -1169,7 +1203,9 @@ def apply_alias_mutation(
         )
     if kind == "field":
         # D3：``aggregate`` 等 dict 形语义**保值回写**（不是 ``dict(after_map)``）
-        row.field_aliases = _field_alias_payload(before_raw, before_map, after_map)
+        row.field_aliases = _field_alias_payload(
+            before_raw, before_map, after_map, additions_raw
+        )
     else:
         row.aliases = list(after_map)
     try:
@@ -1191,6 +1227,470 @@ def apply_alias_mutation(
         "removed": sorted(set(before_map) - set(after_map)),
         "origin": origin,
     }
+
+
+# ============================================================================
+# E8.2 I1：legacy 别名种子（数据）→ 注册表（唯一写入器 + 来源留痕 + 对账）
+# ============================================================================
+
+
+def legacy_alias_seed(path: Any = None) -> dict[str, Any]:
+    """读入 legacy 别名种子：``{doc_type_aliases, field_aliases}``（纯数据，只读）。
+
+    结构不符（非映射 / schema 版本不符 / 缺两表）一律**报错**，绝不静默读成空表
+    ——"读成空"会让回填与对账同时变成空转。
+    """
+
+    target = Path(path) if path is not None else LEGACY_ALIAS_SEED_PATH
+    with open(target, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, Mapping):
+        raise ValueError(f"legacy 别名种子必须是 JSON 映射: {target}")
+    if str(data.get("schema_version") or "") != LEGACY_ALIAS_SEED_SCHEMA:
+        raise ValueError(
+            f"legacy 别名种子 schema_version 应为 {LEGACY_ALIAS_SEED_SCHEMA!r}: {target}"
+        )
+    for key in ("doc_type_aliases", "field_aliases"):
+        if not isinstance(data.get(key), Mapping):
+            raise ValueError(f"legacy 别名种子缺 {key!r}: {target}")
+    return dict(data)
+
+
+def _seed_doc_type_additions(
+    seed: Mapping[str, Any],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """``{规范类型: ((别名, 规范类型), ...)}``（列表形态按"别名指向本类型"展开）。"""
+
+    out: dict[str, tuple[tuple[str, str], ...]] = {}
+    for canonical, aliases in dict(seed.get("doc_type_aliases") or {}).items():
+        items = aliases if isinstance(aliases, (list, tuple, set)) else [aliases]
+        out[str(canonical)] = tuple(
+            (str(alias), str(canonical)) for alias in items if str(alias).strip()
+        )
+    return out
+
+
+def _seed_field_additions(seed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """``{规范类型: {字段别名: 规范字段 或 {"field":…, "aggregate":…}}}``（取值形态逐字保留）。"""
+
+    return {
+        str(canonical): dict(mapping or {})
+        for canonical, mapping in dict(seed.get("field_aliases") or {}).items()
+    }
+
+
+def _legacy_seed_stamps(
+    db: Any, *, tenant_id: Any, target_id: Any, kind: str
+) -> set[str]:
+    """**迁移账**：该注册行历史上被 legacy 种子写过的条目（读 ``alias.mutation`` 审计）。
+
+    用来区分两种"当前不存在"：**从未迁移**（要补）与**迁移过但被 LLM/人删除**（绝不复活）。
+    没有账本就分不清这两者，而后者是 LLM 维护通道的产物、必须被尊重。
+    """
+
+    from sqlalchemy import select
+
+    from ..models import AuditLog
+
+    if tenant_id is None or target_id is None:
+        return set()
+    stamped: set[str] = set()
+    payloads = db.execute(
+        select(AuditLog.metadata_json).where(
+            AuditLog.tenant_id == tenant_id,
+            AuditLog.action == AUDIT_ACTION_ALIAS_MUTATION,
+            AuditLog.target_type == "document_types",
+            AuditLog.target_id == target_id,
+        )
+    ).scalars()
+    for metadata in payloads:
+        if not isinstance(metadata, Mapping):
+            continue
+        if str(metadata.get("origin") or "") != LEGACY_ALIAS_ORIGIN:
+            continue
+        if str(metadata.get("kind") or "") != str(kind):
+            continue
+        added = metadata.get("added")
+        if isinstance(added, Mapping):
+            stamped.update(str(alias) for alias in added)
+    return stamped
+
+
+def apply_legacy_seed_aliases(
+    db: Any,
+    *,
+    row: Any,
+    kind: str,
+    additions: Any,
+    audit: bool = True,
+) -> dict[str, Any]:
+    """把一批 legacy 种子别名写进注册表：**只补"从未写过"的条目 + 唯一写入器 + 1 条来源审计**。
+
+    口径（Lead 裁决 = 方案 ②，**种子是"一次性搬运"，不是每次启动的"重 assert"**）：
+
+    - **已存在的指向一律保留**（含 ``resolution`` / ``binding_promotion`` 的改指）⇒ 绝不覆盖；
+    - **迁移账里有、当前却不在**的条目（``undo_alias_mutation`` / 人工删除）⇒ **不复活**；
+    - 只有"当前没有 **且** 迁移账里也没有"的条目才补 ⇒ **新种子条目仍能到达老租户**（迁移不卡死）。
+
+    分歧**不静默**：保留之后由 :func:`registry_parity_report` 报红（``missing`` / ``mismatch``）；
+    ``kept``（保留人的决定）与 ``revoked``（认出"被删过"）在返回值里逐条登记。
+    """
+
+    attribute = "field_aliases" if kind == "field" else "aliases"
+    current = _alias_map(getattr(row, attribute, None))
+    if kind != "field":
+        # 列表形态：每条别名的语义都是"指向本行规范名"（见 ``apply_alias_mutation`` 的同一修正）。
+        canonical_name = str(getattr(row, "name", "") or "")
+        current = {alias: canonical_name for alias in current}
+    raw_additions = dict(additions) if isinstance(additions, Mapping) else dict(additions or ())
+    wanted = _alias_map(raw_additions)
+    stamped = _legacy_seed_stamps(
+        db,
+        tenant_id=getattr(row, "tenant_id", None),
+        target_id=getattr(row, "id", None),
+        kind=kind,
+    )
+    kept = {alias: canonical for alias, canonical in wanted.items() if alias in current}
+    revoked = sorted(
+        alias for alias in wanted if alias not in current and alias in stamped
+    )
+    missing = {
+        alias: canonical
+        for alias, canonical in wanted.items()
+        if alias not in current and alias not in stamped
+    }
+    base = {
+        "kind": kind,
+        "attribute": attribute,
+        "canonical": str(getattr(row, "name", "") or ""),
+        "origin": LEGACY_ALIAS_ORIGIN,
+        "kept": kept,
+        "revoked": revoked,
+    }
+    if not missing:
+        return {
+            **base,
+            "before": dict(current),
+            "after": dict(current),
+            "added": {},
+            "removed": [],
+            "audited": False,
+        }
+    # 传**原始载荷**（不是归一后的 alias→canonical）：``_field_alias_payload`` 靠它逐字保留
+    # ``{"field": …, "aggregate": "SUM"}`` 的语义键。
+    missing_raw = {alias: raw_additions[alias] for alias in missing}
+    result = apply_alias_mutation(
+        db,
+        row=row,
+        kind=kind,
+        origin=LEGACY_ALIAS_ORIGIN,
+        additions=missing_raw,
+        authorized=additions,
+    )
+    result["audited"] = False
+    if audit and result["added"]:
+        from . import audit_service
+
+        audit_service.record(
+            db,
+            getattr(row, "tenant_id", None),
+            None,
+            AUDIT_ACTION_ALIAS_MUTATION,
+            target_type="document_types",
+            target_id=getattr(row, "id", None),
+            metadata={
+                "origin": LEGACY_ALIAS_ORIGIN,
+                "kind": str(kind),
+                "canonical": str(result.get("canonical") or ""),
+                "added": dict(result["added"]),
+            },
+        )
+        result["audited"] = True
+    result["kept"] = kept
+    result["revoked"] = revoked
+    return result
+
+
+def _backfill_tenant_ids(db: Any, tenant_id: uuid.UUID | None) -> list[uuid.UUID]:
+    """待回填租户。**会话已绑定别的租户时直接报错**：静默返回空集等于把回填做成空转。"""
+
+    from sqlalchemy import select
+
+    from ..models import Tenant
+    from ..tenant_scope import current_tenant_id
+
+    bound = current_tenant_id(db)
+    if tenant_id is not None:
+        if bound is not None and bound != tenant_id:
+            raise ValueError(
+                "回填会话已绑定到别的租户：请先解绑或改用与该租户一致的会话（否则查询会被租户过滤成空集）"
+            )
+        return [tenant_id]
+    if bound is not None:
+        raise ValueError("全量回填不接受已绑定租户的会话：请解绑（bind_tenant(db, None)）后重试")
+    return [row_id for row_id in db.execute(select(Tenant.id).order_by(Tenant.id)).scalars()]
+
+
+def backfill_legacy_alias_registry(
+    db: Any,
+    *,
+    tenant_id: uuid.UUID | None = None,
+    seed: Mapping[str, Any] | None = None,
+    audit: bool = True,
+) -> dict[str, Any]:
+    """**幂等回填**：把 legacy 别名种子写进注册表（只写既有 JSONB 列，零 DDL）。
+
+    - 规范名在注册表里没有行 ⇒ 记进 ``skipped``（``no_registry_row``），**绝不新建概念行**
+      （建行是租户初始化的职责，回填只搬别名知识）；
+    - **不是每次启动的"重 assert"**：已存在的指向一律保留（``kept``），迁移账里有过、
+      当前却不在的条目一律不复活（``revoked``）——LLM/人的删除与改指不会被常量表改回去；
+    - 返回值 ``added`` 是本次**真实新增**：``{ "<tenant>|<kind>|<canonical>": {别名: 规范名} }``，
+      **第二次运行 ``added == {}``**（幂等的机械判据）；
+    - 每次真实新增恰好 1 条 ``audit_logs(action="alias.mutation")``（``audited`` 里逐条登记）。
+    """
+
+    from sqlalchemy import select
+
+    from ..models import DocumentType
+
+    data = legacy_alias_seed() if seed is None else dict(seed)
+    doc_additions = _seed_doc_type_additions(data)
+    field_additions = _seed_field_additions(data)
+    tenant_ids = _backfill_tenant_ids(db, tenant_id)
+    added: dict[str, dict[str, Any]] = {}
+    kept: dict[str, dict[str, Any]] = {}
+    revoked: dict[str, list[str]] = {}
+    skipped: dict[str, str] = {}
+    audited: list[str] = []
+    for tid in tenant_ids:
+        rows = {
+            str(item.name): item
+            for item in db.execute(
+                select(DocumentType).where(DocumentType.tenant_id == tid)
+            ).scalars()
+        }
+        batches: list[tuple[str, str, Any]] = [
+            ("doc_type", canonical, additions)
+            for canonical, additions in doc_additions.items()
+            if additions
+        ]
+        batches.extend(
+            ("field", canonical, additions)
+            for canonical, additions in field_additions.items()
+            if additions
+        )
+        for kind, canonical, additions in batches:
+            row = rows.get(canonical)
+            if row is None:
+                skipped[f"{tid}|{kind}|{canonical}"] = "no_registry_row"
+                continue
+            result = apply_legacy_seed_aliases(
+                db, row=row, kind=kind, additions=additions, audit=audit
+            )
+            key = f"{tid}|{kind}|{canonical}"
+            if result.get("kept"):
+                kept[key] = dict(result["kept"])
+            if result.get("revoked"):
+                revoked[key] = list(result["revoked"])
+            if not result["added"]:
+                continue
+            added[key] = dict(result["added"])
+            if result.get("audited"):
+                audited.append(key)
+    return {
+        "origin": LEGACY_ALIAS_ORIGIN,
+        "tenants": tuple(str(item) for item in tenant_ids),
+        "added": added,
+        "kept": kept,
+        "revoked": revoked,
+        "skipped": skipped,
+        "audited": tuple(audited),
+    }
+
+
+@dataclass(frozen=True)
+class AliasParityReport:
+    """注册表 ↔ legacy 别名的对账结果：**三集合全空 = 迁移完整**。
+
+    - ``missing``：种子声明、注册表**该规范名下没有**的条目；
+    - ``extra``：注册表在种子声明的规范名上多出来的条目（同规模换值 / 未登记增长）；
+    - ``mismatch``：**改指**——别名两边都有、却指到别的规范名。两类都覆盖：
+      ① 同一行内改指（``field_aliases`` 把 ``币种`` 改指别的规范字段；``doc_type`` 的
+      ``{别名: 行名}`` 是自指，**结构上不可能**行内改指）；
+      ② **跨行改指**（别名被搬到别的 active 行），此时该别名同时进 ``missing`` 与 ``mismatch``
+      （``mismatch`` 里带上真实指向，便于定界）。
+    - ``fallback_sources``：**登记项，不计违规**——当前仍由遗留常量表兜底供应的别名
+      （``doc_normalizer.doc_type_alias_sources`` 的产物，E8.4 的判据输入）。
+    """
+
+    tenants: tuple[str, ...]
+    scope: tuple[str, ...]
+    missing: tuple[str, ...]
+    extra: tuple[str, ...]
+    mismatch: tuple[str, ...]
+    fallback_sources: tuple[str, ...] = ()
+
+    def violations(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.missing, *self.extra, *self.mismatch)))
+
+    def is_empty(self) -> bool:
+        return not self.violations()
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "tenants": list(self.tenants),
+            "scope": list(self.scope),
+            "missing": list(self.missing),
+            "extra": list(self.extra),
+            "mismatch": list(self.mismatch),
+            "fallback_sources": list(self.fallback_sources),
+        }
+
+
+def _registry_alias_tables(
+    db: Any, tenant_id: uuid.UUID
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """注册表侧的两张索引（**只认 active 行**，与读路径口径一致）：
+
+    ``{规范类型: {别名: 规范类型}}`` 与 ``{规范类型: {字段别名: 规范字段}}``。
+    """
+
+    from sqlalchemy import select
+
+    from ..models import DocumentType
+
+    doc_map: dict[str, dict[str, str]] = {}
+    field_map: dict[str, dict[str, str]] = {}
+    for row in db.execute(
+        select(DocumentType).where(DocumentType.tenant_id == tenant_id)
+    ).scalars():
+        if str(row.status or "") != "active":
+            continue
+        name = str(row.name)
+        doc_map[name] = {
+            str(alias): name
+            for alias in (row.aliases or [])
+            if str(alias).strip() and str(alias) != name
+        }
+        field_map[name] = {
+            str(alias): str(
+                value.get("field") if isinstance(value, Mapping) else value
+            )
+            for alias, value in dict(row.field_aliases or {}).items()
+            if str(alias).strip()
+        }
+    return doc_map, field_map
+
+
+def _parity_sets(
+    kind: str,
+    expected: Mapping[str, Mapping[str, str]],
+    actual: Mapping[str, Mapping[str, str]],
+    tenant: str,
+    *,
+    elsewhere: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """逐规范名对账：``(missing, extra, mismatch)``（条目串带租户与类型前缀）。
+
+    ``elsewhere``：``{别名: {指向...}}``（**该租户全部 active 行**的别名索引）——
+    用来抓"别名被搬到别的行"这种**跨行改指**（行内改指由逐规范名比较直接抓）。
+    """
+
+    missing: list[str] = []
+    extra: list[str] = []
+    mismatch: list[str] = []
+    for canonical, wanted in expected.items():
+        got = dict(actual.get(str(canonical)) or {})
+        for alias, target in wanted.items():
+            if alias not in got:
+                missing.append(f"{tenant}|{kind}|{canonical}|{alias}")
+                others = {str(item) for item in (elsewhere or {}).get(alias, ())}
+                if others and target not in others:
+                    mismatch.append(
+                        f"{tenant}|{kind}|{alias}|{target}|{'/'.join(sorted(others))}"
+                    )
+            elif got[alias] != target:
+                mismatch.append(f"{tenant}|{kind}|{alias}|{target}|{got[alias]}")
+        for alias in got:
+            if alias not in wanted:
+                extra.append(f"{tenant}|{kind}|{canonical}|{alias}")
+    return missing, extra, mismatch
+
+
+def _alias_targets_by_alias(
+    tables: Mapping[str, Mapping[str, str]],
+) -> dict[str, set[str]]:
+    """``{别名: {它指向的规范名...}}``（跨全部 active 行；用于跨行改指判定）。"""
+
+    out: dict[str, set[str]] = {}
+    for mapping in tables.values():
+        for alias, target in mapping.items():
+            out.setdefault(str(alias), set()).add(str(target))
+    return out
+
+
+def registry_parity_report(
+    db: Any,
+    *,
+    tenant_id: uuid.UUID | None = None,
+    seed: Mapping[str, Any] | None = None,
+) -> AliasParityReport:
+    """**对账**：注册表索引 vs legacy 别名种子（默认读数据文件；可传入 ``/tmp`` 副本做反向探针）。
+
+    判据**不放宽**：种子声明的每一条都必须在注册表里**指向同一个规范名**（``missing`` /
+    ``mismatch``），注册表在种子规范名上不得多出未登记条目（``extra``）。三条都空才叫
+    "注册表 ≡ legacy 种子"。
+
+    **如实边界（E8.1 登记）**：本函数**没有运行期调用方**（只有 CI/离线对账与测试用它）；
+    ⇒ 种子与注册表的分歧是"CI 期报红"，不是"运行期信号"。生产侧唯一的运行期读取方是
+    ``routers/tenant_audit.list_audit_logs``（审计读侧的别名来源）。
+    """
+
+    data = legacy_alias_seed() if seed is None else dict(seed)
+    expected_doc = {
+        canonical: {alias: canonical for alias, _target in items}
+        for canonical, items in _seed_doc_type_additions(data).items()
+    }
+    expected_field = {
+        canonical: _alias_map(mapping)
+        for canonical, mapping in _seed_field_additions(data).items()
+    }
+    tenant_ids = _backfill_tenant_ids(db, tenant_id)
+    missing: list[str] = []
+    extra: list[str] = []
+    mismatch: list[str] = []
+    fallback: list[str] = []
+    for tid in tenant_ids:
+        doc_map, field_map = _registry_alias_tables(db, tid)
+        for kind, expected, actual in (
+            ("doc_type", expected_doc, doc_map),
+            ("field", expected_field, field_map),
+        ):
+            part_missing, part_extra, part_mismatch = _parity_sets(
+                kind,
+                expected,
+                actual,
+                str(tid),
+                elsewhere=_alias_targets_by_alias(actual),
+            )
+            missing.extend(part_missing)
+            extra.extend(part_extra)
+            mismatch.extend(part_mismatch)
+        from .doc_normalizer import doc_type_alias_sources
+
+        for alias, source in sorted(
+            doc_type_alias_sources(db, tid).items()
+        ):
+            if str(source) == LEGACY_ALIAS_ORIGIN:
+                fallback.append(f"{tid}|doc_type|{alias}")
+    return AliasParityReport(
+        tenants=tuple(str(item) for item in tenant_ids),
+        scope=tuple(sorted({*expected_doc, *expected_field})),
+        missing=tuple(missing),
+        extra=tuple(extra),
+        mismatch=tuple(mismatch),
+        fallback_sources=tuple(fallback),
+    )
 
 
 # ============================================================================
@@ -3367,10 +3867,16 @@ def ontology_publish_blockers_for_run(
 
 __all__ = [
     "ALIAS_ASSIGNMENT_ALLOWED_FILES",
+    "ALIAS_SOURCE_UNKNOWN",
+    "AUDIT_ACTION_ALIAS_MUTATION",
     "AUTO_MATCH_MIN_GAP",
+    "AliasParityReport",
     "DISTINCT_SOURCES_REQUIRED",
     "FINDING_REASON_PATTERN",
     "FROZEN_ALIAS_SCALE",
+    "LEGACY_ALIAS_ORIGIN",
+    "LEGACY_ALIAS_SEED_PATH",
+    "LEGACY_ALIAS_SEED_SCHEMA",
     "MAX_ONTOLOGY_REFS",
     "MAX_REFS_IN_PAYLOAD",
     "MIN_FULL_DIMENSIONS",
@@ -3409,10 +3915,12 @@ __all__ = [
     "adjudicate_ambiguous",
     "alias_scale",
     "apply_alias_mutation",
+    "apply_legacy_seed_aliases",
     "append_key_fields",
     "apply_resolution",
     "ast_object_refs",
     "audit_alias_mutation",
+    "backfill_legacy_alias_registry",
     "cluster_key_for",
     "context_score",
     "decide_resolution",
@@ -3424,6 +3932,7 @@ __all__ = [
     "fold_name",
     "alias_table_digest",
     "frozen_alias_scale_violations",
+    "legacy_alias_seed",
     "name_score",
     "neighborhood_score",
     "ontology_gap_neighborhood",
@@ -3432,6 +3941,7 @@ __all__ = [
     "pedigree_score",
     "recall_ontology",
     "recommended_canonical_for",
+    "registry_parity_report",
     "registry_view",
     "resolution_actions_for",
     "resolve_linked_finding",

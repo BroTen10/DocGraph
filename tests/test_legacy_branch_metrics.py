@@ -1207,54 +1207,87 @@ def test_t6_keyword_classifier_hits_are_counted_by_the_upload_owner(
 
 
 def test_t7_constant_alias_reads_are_counted_and_values_are_unchanged(world: World) -> None:
-    """③ 三处遗留常量表读取可计数，且 ``normalize_doc_type`` 返回值逐字不变。"""
+    """③ 常量表读取**收窄为兜底**：无注册表按响且计数；注册表完备则零命中（仍插桩）。
+
+    两段都必须过：
+
+    - **兜底段**：注册表没有该规范名 ⇒ 查遗留常量表，三键**必须被计数**（分支没被删，
+      也不是"没插桩"）；
+    - **完备段**：租户注册表已按别名种子回填 ⇒ 三键**零命中**，但心跳 ``probe_runs > 0``
+      （"零命中"与"没流量"被区分开），且取值与常量表**逐字相同**。
+    """
 
     from app import constants as C
     from app.services import doc_normalizer
+    from app.services.ontology_resolver import backfill_legacy_alias_registry
+    from app.services.settings_service import seed_tenant_defaults
 
-    db = _session(world.tenant_a)
-    try:
-        baseline = doc_normalizer.normalize_doc_type(db, "报关单")
+    keys = {
+        "normalizer_doc_type_alias_table",
+        "normalizer_field_alias_table",
+        "normalizer_alias_sources_table",
+    }
+
+    # ---- 兜底段：注册表无该规范名 ⇒ 常量表被查，且三键按响 ----
+    with _tenant_scope("E81 T7 常量兜底") as (db, tenant_id):
+        baseline = doc_normalizer.normalize_doc_type(db, "报关单", tenant_id=tenant_id)
         assert baseline == C.DOC_CUSTOMS_DECLARATION
 
-        probe.begin(world.tenant_a, scope_id="t7")
-        assert doc_normalizer.normalize_doc_type(db, "报关单") == baseline
+        probe.begin(tenant_id, scope_id="t7-fallback")
+        assert doc_normalizer.normalize_doc_type(db, "报关单", tenant_id=tenant_id) == baseline
         counts = probe.active_counts()
         assert counts.get("normalizer_doc_type_alias_table", 0) >= 1
-        assert doc_normalizer.resolve_field_aliases(db, C.DOC_CUSTOMS_DECLARATION) == dict(
-            C.FIELD_ALIASES[C.DOC_CUSTOMS_DECLARATION]
-        )
+        assert doc_normalizer.resolve_field_aliases(
+            db, C.DOC_CUSTOMS_DECLARATION, tenant_id=tenant_id
+        ) == dict(C.FIELD_ALIASES[C.DOC_CUSTOMS_DECLARATION])
         assert probe.active_counts().get("normalizer_field_alias_table", 0) >= 1
-        sources = doc_normalizer.doc_type_alias_sources(db, world.tenant_a)
+        sources = doc_normalizer.doc_type_alias_sources(db, tenant_id)
         assert sources["报关单"] == C.ALIAS_TABLE_PROVENANCE
         assert probe.active_counts().get("normalizer_alias_sources_table", 0) >= 1
-        assert probe.flush(db, stage="import", scope_id="t7") == 2
+        assert probe.flush(db, stage="import", scope_id="t7-fallback") == 2
         db.commit()
 
-        rows = _events(db, world.tenant_a)
         counts_written = {}
-        for row in rows:
+        for row in _events(db, tenant_id):
             counts_written.update(_counts_of(row))
-        assert {
-            "normalizer_doc_type_alias_table",
-            "normalizer_field_alias_table",
-            "normalizer_alias_sources_table",
-        } <= set(counts_written)
-        _record_fired(
-            {
-                "normalizer_doc_type_alias_table",
-                "normalizer_field_alias_table",
-                "normalizer_alias_sources_table",
-            }
-        )
+        assert keys <= set(counts_written)
+        _record_fired(keys)
 
         # 无窗口 ⇒ 命中立即丢弃（非 owner 路径不泄漏）
         probe.reset()
-        assert doc_normalizer.normalize_doc_type(db, "报关单") == baseline
+        assert doc_normalizer.normalize_doc_type(db, "报关单", tenant_id=tenant_id) == baseline
         assert probe.active_counts() == {}
-    finally:
-        db.rollback()
-        db.close()
+
+    # ---- 完备段：注册表已回填 ⇒ 三键零命中，但**有流量** ----
+    with _tenant_scope("E81 T7 注册表完备") as (db, tenant_id):
+        seed_tenant_defaults(db, tenant_id)
+        db.commit()
+        assert backfill_legacy_alias_registry(db, tenant_id=tenant_id)["added"] == {}
+        db.commit()
+
+        index = doc_normalizer.build_doc_type_alias_index(db, tenant_id)
+        assert index["报关单"] == C.DOC_CUSTOMS_DECLARATION
+
+        probe.begin(tenant_id, scope_id="t7-complete")
+        assert doc_normalizer.normalize_doc_type(db, "报关单", tenant_id=tenant_id) == (
+            C.DOC_CUSTOMS_DECLARATION
+        )
+        assert doc_normalizer.resolve_field_aliases(
+            db, C.DOC_CUSTOMS_DECLARATION, tenant_id=tenant_id
+        ) == dict(C.FIELD_ALIASES[C.DOC_CUSTOMS_DECLARATION])
+        complete_sources = doc_normalizer.doc_type_alias_sources(db, tenant_id)
+        assert complete_sources["报关单"] == "registry"
+        # 只有心跳、没有任何命中事件
+        assert probe.flush(db, stage="import", scope_id="t7-complete") == 1
+        db.commit()
+
+        complete_counts = {}
+        for row in _events(db, tenant_id):
+            complete_counts.update(_counts_of(row))
+        for key in sorted(keys):
+            assert complete_counts.get(key, 0) == 0, (key, complete_counts)
+        # 有流量：心跳给分母（"零命中"绝不能被读成"没流量"）
+        assert complete_counts.get(probe.HEARTBEAT_COUNT_KEY, 0) == 1
 
 
 def test_t9_seed_rules_has_zero_production_importers() -> None:
