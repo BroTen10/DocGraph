@@ -2637,6 +2637,46 @@ intent 需要证据
 
 **监测**：同类修正再次发生时增加 recurrence，不是简单 hit_count；触发“知识 ineffective”告警。
 
+>
+> **完成记录（2026-11-23）**：commit `a4db29c`。新增 `services/knowledge_evaluator.py`、`services/knowledge_promotion.py`、
+> `scripts/promote_knowledge.py`、`tests/knowledge_world.py`、`tests/test_knowledge_promotion.py`（67）；
+> 改 `models/correction_knowledge.py`（**零列/零约束/零索引**）、`models/__init__.py`、`services/refactor_metrics.py`、
+> `prompt_templates.py`，以及三处**登记同步**的既有测试。
+> **零迁移、零 DDL、零新索引、零新 mode 键、零 API、前端零改动。**
+> 全量 `pytest tests -q` → **2392 passed / 15 skipped**（基线 2325/15，**+67 全部新增**）；`test_golden_manifest.py` **32 passed / exit 0**。
+> 独立 Reviewer 结论：**有条件通过**（1 项阻塞已修）。**环境前置**：开发后端全程停止（Lead 已按用户裁决 kill）。
+>
+> **现状取证**：**任务书写的 `promoted_version_id` 不存在**；**今天没有任何"知识生效"的写面**；
+> **真实数据全为零** ⇒ **评测在真实数据上不可能产出任何绿**（如实登记，不假装）。
+> 黄金集离线门 = **结构+内容门（32 项），不含任何语义评测**；live 面今天不可用（13 条 SKIP）。
+>
+> **六门**：① 相关历史样本（无反向成员 ∧ **逐成员重算指纹须等于列** ∧ LLM `improved` 且 `improved_basis` **越界整条拒收**）；
+> ② 既有关键样本（K2 内容哈希 + **同语义相反结论**扫描）；③ 无 alias/binding 冲突（`audit_alias_mutation` **纯函数试算** + 只读索引 + `conflict_groups`/`registry_claims`）；
+> ④ 适用范围明确；⑤ 高风险需人工批准；⑥ 三级回滚锚。
+> **③ 一律跑同一套检查，禁 `kind → 检查` 分派**（红线 1），且**误报方向安全**（只导致不晋升）；
+> **④ 无任何按值分支**（**明确排除"非 `tenant` 才算明确"这种需要值排序＝人手映射表的写法**）；
+> **⑤ 高风险 = 纯数据谓词 OR**，**零迁移**停在 `validated`（⇒ `validated` 从零生产者变为有可观察生产者）；
+> **⑥ 今天 `rule_set_versions=0` ⇒ 一切知识必然走第三级（"无版本锚"），但第二级有实测牙齿 ⇒ 门没被降成纸老虎**。
+>
+> **Q2b（最重要的诚实性要求）**：无成员／无 LLM／输出非法 ⇒ `insufficient_evidence`、**保持 `candidate`、不写 `promoted_*`、不进 ⑧**
+> ⇒ **绝不把"没数据"写成"评测通过"**。审查者**承重反证**：植入"无成员⇒improved"后 `test_c1` **变红**。
+> **`shadow` ⇒ 只写 `evaluation`**（审查者对 9 张生效面表做行数 + 内容哈希比对**逐字不变**，**同时断言 evaluation 确实写了**防空转）。
+>
+> **审查打回的 1 项阻塞 —— 它否定了本任务的头号不变量"红色＝不许晋升"**：
+> **复评路径绕过六门**（`PURPOSE_REEVALUATION` 分支**只查 `can_transition_knowledge`**，没读 ①–④ 与 ⑥；且 ⑥ 用**现状**而非**落点**状态）
+> ⇒ 审查者探针实测 **`monitored` + ③红 + `improved` ⇒ `monitored → effective`**。
+> **旁证很说明问题**：`gates_ok`（docstring 就写"①–④ 与 ⑥ 是否全绿"）**全仓零消费者** ⇒ **判据写出来却没接线**。
+> 修法：新增 **`gates_all_ok(gates)` 作为"全绿"的唯一判据**，`gates_ok` 改为**调用它**，**晋升与复评共用同一条 `all_ok`**
+> ⇒ "没接线"**结构性不可能再发生**；**降级方向 `worsened → ineffective` 有意不设门**（**止损优先，越红越该降**）。
+> 另修 5 项：**原因码常量当 verdict 用**（只因两串恰好相同才对）／**元组防漂移是空话**（声称存在的断言**不存在**，已补 + 三个反例）／
+> **提示词正文硬编码闭集**（与"单一真源注入"矛盾，已改注入）／补 **②非空基线绿** 与 **⑥第二级绿**（仓库里**零覆盖**）。
+>
+> **登记给后续 Task**：**E7.4** —— ⑧ 的**条目生产者**（读者 = `correction_knowledge WHERE status='ineffective'`；
+> 条目身份 `wi1:knowledge_promotion_failure:knowledge\|<id>`）+ 订正 `KNOWLEDGE_PROMOTION_SEMANTIC_STRETCH` 注记 + 移出 `WRITE_CHANNEL_PENDING_SOURCES`；
+> **生效面接入**（别名/绑定/规则/证据查询/判定先例的**生效**，且**消费方必须再过写路径闸门**）；`subject_ref` 索引（**第三次顺延，本任务仍无该查询形状**）。
+> **E8.3** 版本级回滚端点；**E8.4** 旧表删除前置。**E7.4/E8** `status` 的分类遗留（被归进结构列但两个服务都在写它 ⇒ 列级登记说不出主要效果列的写者）。
+> **如实登记**：`plan_canonical_knowledge` 允许 `active` 作 canonical ⇒ **晋升之后**出现的同指纹候选被**永远**标 `duplicate_of`；
+> `MAX_MEMBERS_PER_EVALUATION=24` ⇒ **成员 >24 的知识永不可晋升**（如实不截断）；**R1 熔断仅登记设计未实现**；**R7 重判**保留不变量。
 ## Task E7.4：关闭重复的人工作业入口
 
 **目标**：一个修正只需做一次。
