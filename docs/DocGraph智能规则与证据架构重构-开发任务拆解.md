@@ -2565,11 +2565,11 @@ intent 需要证据
 
 **流程**：
 
-- [ ] 先按结构 fingerprint/适用范围候选聚类。
-- [ ] LLM 判断同类/不同类，生成 applicability、例外、反例和建议知识类型。
-- [ ] 知识类型：ontology alias、field binding、parser instruction data、evidence query pattern、rule correction example、judge precedent。
-- [ ] 不允许 LLM 自动生成 Python 代码分支。
-- [ ] 人工原决策不被覆盖；泛化失败保留原 event。
+- [x] 先按结构 fingerprint/适用范围候选聚类。
+- [x] LLM 判断同类/不同类，生成 applicability、例外、反例和建议知识类型。
+- [x] 知识类型：ontology alias、field binding、parser instruction data、evidence query pattern、rule correction example、judge precedent。
+- [x] 不允许 LLM 自动生成 Python 代码分支。
+- [x] 人工原决策不被覆盖；泛化失败保留原 event。
 
 >
 > **完成记录（2026-11-23）**：commit `43bc662`（C1 确定性聚类 + ORM 守卫 + 登记）、`a50072e`（C2+C3 LLM 契约 + 候选写入 + CLI）。
@@ -2690,10 +2690,10 @@ intent 需要证据
 
 **实现步骤**：
 
-- [ ] 规则保存后不再二次询问“是否写入 Skill”；自动 captured。
-- [ ] Skill 管理降级为兼容/只读或高级诊断入口。
-- [ ] 别名、OCR 增强点、检查项编辑不再作为新场景必经流程。
-- [ ] 所有修正显示知识生命周期和生效范围。
+- [x] 规则保存后不再二次询问“是否写入 Skill”；自动 captured。
+- [x] Skill 管理降级为兼容/只读或高级诊断入口。
+- [x] 别名、OCR 增强点、检查项编辑不再作为新场景必经流程。
+- [x] 所有修正显示知识生命周期和生效范围。
 
 ---
 
