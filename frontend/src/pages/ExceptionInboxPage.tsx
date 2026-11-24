@@ -336,6 +336,93 @@ export function bulkFailureDetails(error: unknown): {
   }
 }
 
+/**
+ * `off` 档 503 的机读原因（E6.3 C3）逐字码 → **人话注解 + 去哪儿处理**。
+ *
+ * ⚠️ 两条边界（改这里必须守住）：
+ * 1. **只解释，不判定**：本表不决定任何开关行为，也不决定"能不能开"；真正的行为
+ *    一律由后端 `settings_service._resolve_flag`（P1–P8）裁决，码本身**逐字展示**。
+ * 2. **未知码不许猜**：不在表里的 reason（后端将来新增）只显示原码 + 一句"未识别"，
+ *    **绝不**回退成"大概是没开"。
+ *
+ * 码的取值域来自 `backend/app/services/settings_service.py` 的 `REASON_*` 常量。
+ */
+const OFF_REASON_NOTES: Record<string, { note: string; advice: string }> = {
+  MODE_OFF: {
+    note: '该开关声明的值就是 off（默认值）——新链路整档未启用。',
+    advice: '需要租户管理员到「系统设置 → 运行设置 → 实验开关」把「统一例外收件箱」改成 shadow（影子，只读预读）或更高档位，改完回本页点「重试」。',
+  },
+  KILL_SWITCH: {
+    note: '全链路 Kill Switch 打开：十个实验开关一律解析为 off（最高优先级，压过白名单与放量）。',
+    advice: '到「系统设置 → 运行设置」关闭 pipeline.kill_switch 后回本页点「重试」。',
+  },
+  FLAGS_INVALID_MODE_VALUE: {
+    note: '该开关的值不是合法档位（off/shadow/canary/on），后端按 off 处理。',
+    advice: '到「系统设置 → 运行设置 → 实验开关」重设该开关的值。',
+  },
+  SCOPE_MISS_TENANT: {
+    note: '本租户不在 pipeline.tenant_allowlist 内 ⇒ 该开关对本租户一律 off。',
+    advice: '到「系统设置 → 运行设置」把本租户加入租户白名单，或清空白名单。',
+  },
+  SCOPE_MISS_RULE_SET: {
+    note: '本规则集不在该开关的规则集白名单内 ⇒ 本规则集一律 off。',
+    advice: '调整该开关的「规则集白名单」，或清空它。',
+  },
+  SCOPE_MISS_RULE_SET_NULL: {
+    note: '该开关声明了非空规则集白名单，而本页请求不带 rule_set_id（收件箱是租户级视图）⇒ 一律按「名单外」处理、恒为 off。',
+    advice: '这是配置把它挡在门外，不是开关没开：请清空该开关的规则集白名单（或改走租户白名单）。',
+  },
+  CANARY_MISS: {
+    note: 'canary（放量）档本次抽样未命中 ⇒ 本次为 off。',
+    advice: '改用 shadow/on，或调高 pipeline.canary_percent；本页点「重试」不会改变抽样结果。',
+  },
+  DB_ERROR: {
+    note: '读取运行参数失败，后端 fail-closed 按 off 处理（不抛错、不静默放行）。',
+    advice: '查后端日志与数据库连接；本页重试无效时请让运维介入。',
+  },
+  NO_DB: {
+    note: '后端没有可用的数据库会话，按全 off 处理。',
+    advice: '查后端启动状态与数据库连接。',
+  },
+}
+
+/** 503 的 `detail.reason` 原样值（后端未返回 / 非字符串 ⇒ `null`）。 */
+export function offReasonOf(error: unknown): string | null {
+  const detail = getErrorDetail(error)
+  if (!detail || typeof detail !== 'object') return null
+  const reason = (detail as { reason?: unknown }).reason
+  return typeof reason === 'string' && reason ? reason : null
+}
+
+/**
+ * `off` 档横幅的三段文案：`reason` **逐字**、注解、去哪儿处理。
+ *
+ * 后端没给 `reason` 时（旧版本后端 / 非闸门类 503）**如实说"未返回"**，
+ * 不再让用户去猜"两种可能原因"。
+ */
+export function describeOffReason(reason: string | null): {
+  raw: string
+  note: string
+  advice: string
+} {
+  if (!reason) {
+    return {
+      raw: '—（后端未返回 reason）',
+      note: '本次 503 没带机读原因，无法从响应判断是哪一档把它压成 off。',
+      advice: '请本人（或运维）按后端日志确认；若后端较旧，请升级后再看 reason。',
+    }
+  }
+  const known = OFF_REASON_NOTES[reason]
+  if (!known) {
+    return {
+      raw: reason,
+      note: '未识别的 reason 码（后端新增了本页尚未注解的档位）——原样展示，不做推测。',
+      advice: '请按上面的原码查后端 settings_service 的档位解析说明。',
+    }
+  }
+  return { raw: reason, note: known.note, advice: known.advice }
+}
+
 export default function ExceptionInboxPage() {
   const { hasPermission } = useAuth()
   const canManage = hasPermission('rules.manage')
@@ -353,6 +440,8 @@ export default function ExceptionInboxPage() {
 
   const [loading, setLoading] = useState(false)
   const [offMessage, setOffMessage] = useState<string | null>(null)
+  // E6.3 C3 的 `detail.reason`（机读档位原因）——**逐字展示**，前端不猜。
+  const [offReason, setOffReason] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS)
 
@@ -430,6 +519,7 @@ export default function ExceptionInboxPage() {
       setShadow(Boolean(data.shadow))
       setNextCursor(data.next_cursor ?? null)
       setOffMessage(null)
+      setOffReason(null)
       setLoadError(null)
     },
     [],
@@ -441,6 +531,8 @@ export default function ExceptionInboxPage() {
     if (status === 503 || code === 'inbox_disabled') {
       // off ⇒ 整页"未启用"态：**不渲染筛选器与表格**
       setOffMessage(getErrorMessage(error, '收件箱未启用'))
+      // E6.3 C3 起 503 带 `detail.reason`（后端 `_gate` 逐字取 flags.reason）⇒ 按档给不同处置。
+      setOffReason(offReasonOf(error))
       setItems([])
       setClusters([])
       setSources([])
@@ -1085,6 +1177,7 @@ export default function ExceptionInboxPage() {
 
   // ---- off：整页"未启用"态（**不渲染筛选器 / 表格**） ----
   if (off) {
+    const offReasonText = describeOffReason(offReason)
     return (
       <div>
         <PageHeader
@@ -1100,12 +1193,16 @@ export default function ExceptionInboxPage() {
             description={
               <Space direction="vertical" size={6}>
                 <Text>{offMessage}</Text>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  两种可能原因：① 运行参数 `exceptions.inbox_v2_mode` = `off`（默认值）；
-                  ② 该规则集不在服务端白名单内（服务端未传 `rule_set_id`）。
+                <Text style={{ fontSize: 12 }}>
+                  档位原因（后端 <Text code>reason</Text>，逐字）：<Text code>{offReasonText.raw}</Text>
                 </Text>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  后端 503 目前不透出 `reason`（已登记）：本页只能原样展示 message + 列出两种可能。
+                  {offReasonText.note}
+                </Text>
+                <Text style={{ fontSize: 12 }}>{offReasonText.advice}</Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  本页只读展示后端裁决：收件箱在 off 档不读任何来源（零源读），
+                  因此这里不会列出「可能有问题」的条目。
                 </Text>
               </Space>
             }

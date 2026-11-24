@@ -2220,6 +2220,21 @@ intent 需要证据
 > - **E6.1（后端，登记项）**：`build_clusters` 的**簇级** blockers **缺 `recommended_action_not_allowed`**，
 >   而 item 级有 ⇒ 簇级 `bulk_ready=true` 但提交必 409，**判据错位**（本轮零后端改动）。
 > - **E6.3（前端契约）**：来源名旁注明 ⑧ 的**语义拉伸**（`alias_write_skipped` 挂在 `knowledge_promotion_failure` 名下）。
+>
+> **订正记录（2026-11-24，人工测试后）——上面第 1 条的最后半句（503 透出 `reason`）已闭环，并改掉一处"两种原因"的猜测文案**：
+> 后端早在 E6.3 C3 就透出了 `reason`（`routers/exceptions.py::_gate`），但**前端从未消费**它：
+> `ExceptionInboxPage` 的 `off` 态原文写"后端 503 目前不透出 `reason`（已登记）：本页只能原样展示 message + 列出两种可能"——
+> 即"界面在替后端说它没说过的话"（本条登记的失效模式）。本轮补齐：
+> ① 前端按 `detail.reason` **逐字展示 + 分档给处置**（`MODE_OFF` 去改档位、`KILL_SWITCH` 去关总闸、
+> `SCOPE_MISS_*` 去清白名单、`DB_ERROR`/`NO_DB` 找运维），未知码**原样展示 + 明说未识别**（不回退成"大概是没开"），
+> 后端未返回则如实写"—（后端未返回 reason）"；② `inbox_mode_reason` 的"如实边界"注释**写反了**，一并订正——
+> 503 路径不传 `rule_set_id` ⇒ `canonical_rule_set=None`，故 `SCOPE_MISS_RULE_SET_NULL` **可达且恒发生**
+> （该开关只要声明了**非空**规则集白名单，收件箱在该租户下就恒 503），不可达的是 `SCOPE_MISS_RULE_SET`。
+> ③ 新增反向探针用例 `tests/test_exception_inbox.py::test_c1b_rule_set_allowlist_reason_is_reachable`
+> （正向断言 reason 逐字 + **清空白名单后恢复 200/shadow**，否则用例会因"恒 503 也对"失去分辨力）；
+> ④ 前端 T4/T4b/T4c/T4d 四条覆盖已知码 / 异档处置 / 未返回 / 未知码。
+> **运维提醒（新增事实）**：给 `exceptions.inbox_v2_mode` 填非空 `rule_set_allowlist` = 把收件箱永久关在门外
+> （收件箱是租户级视图，没有"某一个规则集"可传）；要限范围请用 `pipeline.tenant_allowlist`。
 
 ## Task E6.3：本体冲突、拒绝负知识与字段绑定治理
 

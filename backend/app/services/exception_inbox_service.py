@@ -2527,9 +2527,20 @@ def inbox_mode_reason(db: Session, tenant_id: uuid.UUID, *, rule_set_id: uuid.UU
     ``KILL_SWITCH``、``SCOPE_MISS_TENANT``、``FLAGS_INVALID_MODE_VALUE`` 等都能把档位压到 off。
     读失败 ⇒ ``DB_ERROR``（与 ``inbox_mode`` 的 fail-closed 同口径）。
 
-    **如实边界**：503 路径（``routers/exceptions.py::_gate``）**不传 ``rule_set_id``** ⇒
-    规则集维度的 ``SCOPE_MISS_RULE_SET`` / ``SCOPE_MISS_RULE_SET_NULL`` 在本端点
-    **不可达**；需要那一维的调用方必须显式传 ``rule_set_id``。
+    **如实边界（2026-11-24 订正 —— 原文写反了）**：503 路径
+    （``routers/exceptions.py::_gate``）**不传 ``rule_set_id``** ⇒ ``_resolve_flag`` 拿到的
+    ``canonical_rule_set`` 恒为 ``None``。因此这两种码**不是**"都不可达"：
+
+    - ``SCOPE_MISS_RULE_SET_NULL`` **可达、且是本路径唯一的规则集维度原因**：只要该开关声明了
+      **非空** ``exceptions.inbox_v2_mode.rule_set_allowlist``，``None`` 永不等于名单里任何
+      UUID（``_resolve_flag`` 的 P5）⇒ 只要 mode ≠ off 就被压成 off，**恒 503**。
+    - ``SCOPE_MISS_RULE_SET``（非空但不匹配）**不可达**：它要求显式传入一个**不在**名单里的
+      ``rule_set_id``，而本端点不传。
+
+    ⇒ **运维含义**：给收件箱开关填任何非空规则集白名单 = 把收件箱在该租户下永久关在门外
+    （收件箱是**租户级**视图，没有"某一个规则集"可传）。要改走 ``pipeline.tenant_allowlist``，
+    或清空该开关的规则集白名单。前端据此**分档显示**（``MODE_OFF`` 去改档位、
+    ``SCOPE_MISS_*`` 去清白名单），不再让用户猜。
     """
 
     from . import settings_service

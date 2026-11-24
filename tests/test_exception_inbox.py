@@ -1729,6 +1729,52 @@ def test_c1_off_returns_503_and_reads_no_source(client, admin_auth, migrated_db)
     assert len(statements) > 0  # 监听器有牙（确实跑过 SQL）
 
 
+def test_c1b_rule_set_allowlist_reason_is_reachable(
+    client, admin_auth, migrated_db
+) -> None:
+    """订正登记：``SCOPE_MISS_RULE_SET_NULL`` 在 503 路径**可达**（不是"不可达"）。
+
+    503 路径（``routers/exceptions.py::_gate``）不传 ``rule_set_id`` ⇒ ``canonical_rule_set``
+    恒为 ``None``，而 ``None`` 永不等于名单里任何 UUID ⇒ 只要该开关声明了**非空**规则集白名单，
+    mode ≠ off 也会被压成 off、**恒 503**。这里用**本租户自己的规则集 id** 填名单，证明
+    "填自己的 id 也没用"（不是"填错了"）。
+
+    判据两块，缺一不可：
+    1. 正向：503 的 ``detail.reason`` 逐字 == ``SCOPE_MISS_RULE_SET_NULL``（前端据此给
+       "去清白名单"而不是"去改档位"的处置）；
+    2. 反向探针：**清空白名单**后同一 mode 立刻恢复 200/shadow ⇒ 挡门的确实是名单本身，
+       而不是别的什么把档位压下去了（否则本用例会因"恒 503 也对"而失去分辨力）。
+    """
+
+    tenant_id = admin_auth.tenant_id
+    allowlist_key = f"{INBOX_MODE}{settings_service.RULE_SET_ALLOWLIST_SUFFIX}"
+    own_rule_set_id = _rule_set(migrated_db, tenant_id).id
+    _write_mode(migrated_db, tenant_id, "shadow")
+    _write_mode(migrated_db, tenant_id, [str(own_rule_set_id)], key=allowlist_key)
+
+    headers = _auth(client, admin_auth)
+    response = client.get("/api/exceptions/inbox", headers=headers)
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["error"] == "inbox_disabled"
+    assert detail["reason"] == "SCOPE_MISS_RULE_SET_NULL", detail
+
+    # 服务层同判据（不经 HTTP）：闸门与 reason 逐字一致
+    assert inbox.inbox_mode(migrated_db, tenant_id) == "off"
+    assert inbox.inbox_mode_reason(migrated_db, tenant_id) == "SCOPE_MISS_RULE_SET_NULL"
+    # 传了 rule_set_id 的调用方拿到的是**另一个**码（非空不匹配）⇒ 两个码不混淆
+    assert (
+        inbox.inbox_mode_reason(migrated_db, tenant_id, rule_set_id=uuid.uuid4())
+        == "SCOPE_MISS_RULE_SET"
+    )
+
+    # 反向探针：清空白名单 ⇒ 同一 mode 恢复 shadow
+    _write_mode(migrated_db, tenant_id, [], key=allowlist_key)
+    recovered = client.get("/api/exceptions/inbox", headers=headers)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["mode"] == "shadow"
+
+
 def test_c2_shadow_get_ok_and_post_409_with_zero_write(client, admin_auth, migrated_db) -> None:
     """``shadow`` ⇒ GET 正常（``shadow: true``、**有源读**）+ 写端点 409 且零源写/零源读。"""
 

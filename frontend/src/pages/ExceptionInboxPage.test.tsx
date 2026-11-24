@@ -373,7 +373,57 @@ describe('T3/T4 模式闸门', () => {
     expect(mocks.resolve).not.toHaveBeenCalled()
   })
 
-  it('T4 off（503）整页未启用态：不渲染筛选器与表格', async () => {
+  it('T4 off（503 + reason=MODE_OFF）整页未启用态：原样展示 reason + 指向开关位置', async () => {
+    mocks.listInbox.mockRejectedValue({
+      response: {
+        status: 503,
+        data: {
+          detail: {
+            error: 'inbox_disabled',
+            reason: 'MODE_OFF',
+            message: '收件箱开关为 off（exceptions.inbox_v2_mode）：不读任何来源',
+          },
+        },
+      },
+    })
+    renderPage()
+
+    expect(await screen.findByText(/收件箱未启用（后端 503）/)).toBeInTheDocument()
+    expect(screen.getByText(/收件箱开关为 off/)).toBeInTheDocument()
+    // E6.3 C3 的 `reason`：**逐字**展示，不再让用户猜"两种可能原因"
+    expect(screen.getByText('MODE_OFF')).toBeInTheDocument()
+    expect(screen.getByText(/该开关声明的值就是 off/)).toBeInTheDocument()
+    expect(screen.getByText(/系统设置 → 运行设置 → 实验开关/)).toBeInTheDocument()
+    expect(screen.queryByText(/两种可能原因/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/不透出 `?reason`?（已登记）/)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('按来源筛选')).not.toBeInTheDocument()
+    expect(screen.queryByText('完整性横幅（未入箱 ≠ 没问题）')).not.toBeInTheDocument()
+    expect(screen.queryByText(/需人决策（后端投影总数 total_projected）/)).not.toBeInTheDocument()
+  })
+
+  it('T4b off 但原因不同 ⇒ 处置不同（白名单把它挡在门外，不是没开）', async () => {
+    mocks.listInbox.mockRejectedValue({
+      response: {
+        status: 503,
+        data: {
+          detail: {
+            error: 'inbox_disabled',
+            reason: 'SCOPE_MISS_RULE_SET_NULL',
+            message: '收件箱开关为 off（exceptions.inbox_v2_mode）：不读任何来源',
+          },
+        },
+      },
+    })
+    renderPage()
+
+    expect(await screen.findByText('SCOPE_MISS_RULE_SET_NULL')).toBeInTheDocument()
+    expect(screen.getByText(/非空规则集白名单/)).toBeInTheDocument()
+    expect(screen.getByText(/这是配置把它挡在门外，不是开关没开/)).toBeInTheDocument()
+    // 与 MODE_OFF 档的处置**不同**：不再提示"去改开关档位"
+    expect(screen.queryByText(/把「统一例外收件箱」改成 shadow/)).not.toBeInTheDocument()
+  })
+
+  it('T4c off 但后端未返回 reason ⇒ 如实说"未返回"，不编造档位', async () => {
     mocks.listInbox.mockRejectedValue({
       response: {
         status: 503,
@@ -387,12 +437,28 @@ describe('T3/T4 模式闸门', () => {
     })
     renderPage()
 
-    expect(await screen.findByText(/收件箱未启用（后端 503）/)).toBeInTheDocument()
-    expect(screen.getByText(/收件箱开关为 off/)).toBeInTheDocument()
-    expect(screen.getByText(/两种可能原因/)).toBeInTheDocument()
-    expect(screen.queryByLabelText('按来源筛选')).not.toBeInTheDocument()
-    expect(screen.queryByText('完整性横幅（未入箱 ≠ 没问题）')).not.toBeInTheDocument()
-    expect(screen.queryByText(/需人决策（后端投影总数 total_projected）/)).not.toBeInTheDocument()
+    expect(await screen.findByText(/—（后端未返回 reason）/)).toBeInTheDocument()
+    expect(screen.getByText(/没带机读原因/)).toBeInTheDocument()
+  })
+
+  it('T4d 未知 reason 码 ⇒ 原样展示 + 明说未识别（不猜测、不回退成"没开"）', async () => {
+    mocks.listInbox.mockRejectedValue({
+      response: {
+        status: 503,
+        data: {
+          detail: {
+            error: 'inbox_disabled',
+            reason: 'FUTURE_REASON_FROM_BACKEND',
+            message: '收件箱开关为 off（exceptions.inbox_v2_mode）：不读任何来源',
+          },
+        },
+      },
+    })
+    renderPage()
+
+    expect(await screen.findByText('FUTURE_REASON_FROM_BACKEND')).toBeInTheDocument()
+    expect(screen.getByText(/未识别的 reason 码/)).toBeInTheDocument()
+    expect(screen.queryByText(/该开关声明的值就是 off/)).not.toBeInTheDocument()
   })
 })
 
