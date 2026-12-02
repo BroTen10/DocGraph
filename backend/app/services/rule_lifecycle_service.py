@@ -1579,6 +1579,7 @@ def evaluate_publish_gate(
     run_id: uuid.UUID | None = None,
     rule_set_id: uuid.UUID | None = None,
     scope: str = "run_and_rule_set",
+    ignored_candidate_ids: Iterable[uuid.UUID] = (),
 ) -> PublishGateResult:
     """发布门禁：未决 blocking Finding + ``waived`` 行的豁免核验 + 本体阻塞事实。
 
@@ -1601,6 +1602,7 @@ def evaluate_publish_gate(
     if scope == "rule_set_only" and rule_set_id is None:
         raise LifecycleValidationError("scope=rule_set_only 必须给出 rule_set_id", code="gate_scope_missing")
 
+    ignored_candidates = {uuid.UUID(str(item)) for item in ignored_candidate_ids}
     violations: list[str] = []
     hits: list[FindingGateHit] = []
     missing_waiver_ids: list[uuid.UUID] = []
@@ -1620,6 +1622,8 @@ def evaluate_publish_gate(
         for hit in open_blocking_findings(
             db, tenant_id=tenant_id, run_id=scope_run, rule_set_id=scope_rule_set
         ):
+            if hit.candidate_id is not None and hit.candidate_id in ignored_candidates:
+                continue
             if hit.id in seen:
                 continue
             seen.add(hit.id)
@@ -1692,6 +1696,11 @@ def evaluate_publish_gate(
     waived_stmt = select(RuleFinding).where(
         RuleFinding.tenant_id == tenant_id, RuleFinding.status == "waived"
     )
+    if ignored_candidates:
+        waived_stmt = waived_stmt.where(
+            (RuleFinding.candidate_id.is_(None))
+            | (RuleFinding.candidate_id.notin_(ignored_candidates))
+        )
     if scope == "run_only":
         waived_stmt = waived_stmt.where(RuleFinding.run_id == run_id)
     elif rule_set_id is not None:
@@ -1765,12 +1774,18 @@ def mark_ready_to_publish(
     scope: str = "run_and_rule_set",
     actor_user_id: uuid.UUID | None = None,
     correlation_id: str | None = None,
+    ignored_candidate_ids: Iterable[uuid.UUID] = (),
 ) -> str:
     """门禁通过才把 run 置 ``ready_to_publish``；否则写 ``denied`` 审计并抛错（状态不变）。"""
 
     correlation_id = _short_correlation_id(correlation_id)
     gate = evaluate_publish_gate(
-        db, tenant_id=tenant_id, run_id=run_id, rule_set_id=rule_set_id, scope=scope
+        db,
+        tenant_id=tenant_id,
+        run_id=run_id,
+        rule_set_id=rule_set_id,
+        scope=scope,
+        ignored_candidate_ids=ignored_candidate_ids,
     )
     if not gate.passed:
         _audit(
@@ -3330,12 +3345,32 @@ def _item_digests(
         if item.rule_revision_id is not None:
             revision = _require_tenant_row(db, RuleRevision, tenant_id, item.rule_revision_id)
             revision_hashes[revision.id] = revision.content_hash
+            ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
+            metadata = ast.get("metadata") if isinstance(ast, Mapping) else None
+            published_from = (
+                metadata.get("published_from") if isinstance(metadata, Mapping) else None
+            )
+            disposition_hash = (
+                str(published_from.get("disposition_facts_hash") or "")
+                if isinstance(published_from, Mapping)
+                else ""
+            )
+            member_hash = revision.content_hash
+            if disposition_hash:
+                member_hash = hashlib.sha256(
+                    canonical_json(
+                        {
+                            "content_hash": revision.content_hash,
+                            "disposition_facts_hash": disposition_hash,
+                        }
+                    ).encode("utf-8")
+                ).hexdigest()
             digests.append(
                 VersionItemDigest(
                     ordinal=item.ordinal,
                     enabled=bool(item.enabled),
                     kind="rule",
-                    content_hash=revision.content_hash,
+                    content_hash=member_hash,
                 )
             )
             continue
@@ -3491,6 +3526,7 @@ def publish_version(
     stale_minutes: int = STALE_PUBLISHING_MINUTES,
     correlation_id: str | None = None,
     allow_ungated_publish: bool = False,
+    ignored_candidate_ids: Iterable[uuid.UUID] = (),
 ) -> VersionPublishResult:
     """发布一个 ``draft`` 版本（**不 commit**，D7）。
 
@@ -3589,6 +3625,7 @@ def publish_version(
             run_id=version.publish_run_id,
             rule_set_id=gate_rule_set_id or version.rule_set_id,
             scope=scope,
+            ignored_candidate_ids=ignored_candidate_ids,
         )
         if not gate.passed:
             _audit(

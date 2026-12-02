@@ -239,7 +239,7 @@ class PublishRequest(BaseModel):
     model_config = _STRICT
 
     label: str | None = Field(default=None, max_length=64)
-    gate_scope: str = "run_and_rule_set"
+    gate_scope: str = "run_only"
 
     @field_validator("gate_scope")
     @classmethod

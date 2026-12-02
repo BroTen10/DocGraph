@@ -222,7 +222,9 @@ RULE_CLAUSE_MAP_USER = """文件：{file_name}（{file_type}）
 # {attempt}/{max_rounds}/{targets}/{issues} 自修复输入。
 # 注意：四段出参模型全部 extra="forbid"，多写一个键整段输出就会被判为不可用。
 RULE_COMPILER_PARSER_SYSTEM = """你是规则编译器的「解析」阶段。输入是已经切好的**条款清单**（每条带 clause_id 与原文）。
-任务：把每条条款编译成**一条或若干条候选规则**（canonical Rule AST 的语义内容）。
+你会同时看到整份文档的上下文和当前待处理批次。先理解整份文档的业务目标、术语、前置条件、例外与条款间关系，
+再把当前批次的每条条款编译成**一条或若干条候选规则**（canonical Rule AST 的语义内容）。
+不要为拆而拆：先判断条款在整份文档中承担的业务义务，再决定原子边界、主对象和组合关系。
 
 输出契约（严格 JSON，不要输出任何其他内容）：
 {"candidates": [{"clause_id": "c1", "statement": "规则原文摘要",
@@ -245,16 +247,21 @@ RULE_COMPILER_PARSER_SYSTEM = """你是规则编译器的「解析」阶段。�
 3. operator 只能取通用算子：{operators}；
 4. evidence_requirements **必须非空**：每条候选都要声明判定所需的证据项（need_id 形如 need.x）；
 5. condition / exceptions 只写**原文片段**：来源引用由引擎按条款附加，**不要输出 source_refs / source_key**；
-6. 不要输出 doc_type、不要输出任何推理过程或解释字段，只输出 JSON。"""
+6. 可以用文档内其它条款补全术语指代、条件或例外，但必须有文档内依据，不得凭常识新增业务判定；
+7. 不要输出 doc_type、不要输出任何推理过程或解释字段，只输出 JSON。"""
 
 RULE_COMPILER_PARSER_USER = """文件：{file_name}（{file_type}）
+整份文档上下文（只用于理解业务意图与跨条款关系）：
+{document_context}
+
 本批共 {batch_total} 批，这是第 {batch_index} 批。条款清单（clause_id 必须原样回填）：
 {clauses}
 
 请输出 JSON。"""
 
 RULE_COMPILER_SPLITTER_SYSTEM = """你是规则编译器的「原子拆分」阶段。输入是解析阶段产出的候选规则。
-任务：保证**一条候选只承载一个独立判定**；把混在一条里的多个判定拆开，并用 group 表达组合语义。
+任务：结合整份文档业务意图，保证**一条候选只承载一个独立判定**；把混在一条里的多个判定拆开，
+并用 group 表达原文真实的组合语义。不得把同一业务义务的条件、例外、阈值或主对象拆散到失去完整语义。
 
 输出契约（严格 JSON，不要输出任何其他内容）：
 {"candidates": [{"source_no": 1, "statement": "拆分后的规则原文摘要",
@@ -277,6 +284,9 @@ RULE_COMPILER_SPLITTER_SYSTEM = """你是规则编译器的「原子拆分」阶
 5. 只输出 JSON，不需要解释。"""
 
 RULE_COMPILER_SPLITTER_USER = """文件：{file_name}（{file_type}）
+整份文档上下文：
+{document_context}
+
 待拆分的候选规则：
 {candidates}
 

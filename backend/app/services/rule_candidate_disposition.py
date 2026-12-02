@@ -122,7 +122,7 @@ def finalize_candidate_disposition(
         disabling_reasons.append("candidate_not_accepted")
     if not facts.validation_passed:
         disabling_reasons.append("validation_failed")
-    if facts.execution_plan_status != "executable":
+    if facts.execution_plan_status == "non_executable":
         disabling_reasons.append("execution_plan_not_executable")
     if facts.unresolved_blocking:
         disabling_reasons.append("unresolved_candidate_finding")

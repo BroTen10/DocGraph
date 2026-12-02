@@ -713,6 +713,8 @@ def project_version(
     expected_nos: set[int] = set()
 
     for item in items:
+        if not item.enabled:
+            continue
         if item.rule_revision_id is None:
             groups_skipped += 1
             continue

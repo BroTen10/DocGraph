@@ -886,9 +886,14 @@ def test_prompt_snapshot_keeps_no_body_and_renders_documented_placeholders() -> 
     for entry in snapshot["templates"].values():
         assert set(entry) == {"sha256", "chars"} and len(entry["sha256"]) == 64
     rendered = render_parser_user(
-        prompts, file_name="alpha.md", file_type="md", clauses_text="[c1] blocks=b1\n原文"
+        prompts,
+        file_name="alpha.md",
+        file_type="md",
+        clauses_text="[c1] blocks=b1\n原文",
+        document_context="[c0] blocks=b0\n整份文档上下文",
     )
     assert "alpha.md" in rendered and "[c1] blocks=b1" in rendered and "原文" in rendered
+    assert "[c0] blocks=b0" in rendered and "整份文档上下文" in rendered
     # 租户模板缺占位符也不中断（缺的渲染为空串）
     lax = CompilerPrompts.resolve({"rule_compiler.parser.user": "只有 {file_name}"})
     assert render_parser_user(lax, file_name="a", file_type="md", clauses_text="x").strip() == "只有 a"
@@ -1006,6 +1011,43 @@ from rule_compiler_world import (  # noqa: E402
 GOLDEN_WARNING_CODES = frozenset(
     {"e21_warn_value_type_unknown", "e21_warn_evidence_requirement_unmapped"}
 )
+
+
+def test_parser_batches_and_splitter_receive_full_document_context(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2：第二批 Parser 与 Splitter 仍能看到第一批条款，而非只理解局部批次。"""
+
+    from app.services import rule_compiler as rc
+
+    monkeypatch.setattr(rc, "PARSER_BATCH_CLAUSES", 1)
+    first = {**RULE_SPEC, "clause_id": "c1", "statement": "first-document-marker"}
+    second = {**RULE_SPEC, "clause_id": "c2", "statement": "second-document-marker"}
+    client = FakeLLM(
+        [
+            parser_response(first),
+            parser_response(second),
+            splitter_response(
+                {**RULE_SPEC, "source_no": 1, "statement": "first-document-marker"},
+                {**RULE_SPEC, "source_no": 2, "statement": "second-document-marker"},
+            ),
+            critic_response(critic_verdict(1), critic_verdict(2)),
+        ],
+        dedup_default="distinct",
+    )
+    compile_for(
+        world,
+        responses=(),
+        texts=("first-document-marker", "second-document-marker"),
+        llm=client,
+    )
+
+    users = [str(call["messages"][-1]["content"]) for call in client.calls]
+    assert len(users) >= 3
+    assert all(
+        "first-document-marker" in prompt and "second-document-marker" in prompt
+        for prompt in users[:3]
+    )
 
 #: 黄金集**跨规则**判定必然产生的批次级码（E2.1 ``validate_batch`` 的确定性产物）。
 GOLDEN_BATCH_CODES = frozenset(

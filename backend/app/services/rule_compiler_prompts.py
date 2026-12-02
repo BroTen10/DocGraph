@@ -179,7 +179,9 @@ def _blocks_of(clause: Any) -> str:
     return ",".join(str(item) for item in ids)
 
 
-def render_clause_block(clauses: Sequence[Any]) -> str:
+def render_clause_block(
+    clauses: Sequence[Any], *, limit: int | None = MAX_RENDER_CHARS
+) -> str:
     """条款清单：``[clause_id] blocks=b1,b2`` + 原文（按输入顺序，**全量**）。"""
 
     lines: list[str] = []
@@ -188,10 +190,13 @@ def render_clause_block(clauses: Sequence[Any]) -> str:
         lines.append(f"[{clause_id}] blocks={_blocks_of(clause) or '-'}")
         lines.append(_text_of(getattr(clause, "text", "")) or "（无原文，仅有块引用）")
         lines.append("")
-    return _clamp("\n".join(lines).strip())
+    rendered = "\n".join(lines).strip()
+    return rendered if limit is None else _clamp(rendered, limit=limit)
 
 
-def render_candidate_block(candidates: Sequence[Any]) -> str:
+def render_candidate_block(
+    candidates: Sequence[Any], *, limit: int | None = MAX_RENDER_CHARS
+) -> str:
     """候选清单：``[no]`` + 规范化 AST JSON（+ 可选原文），供 critic / repair 使用。
 
     ``candidates`` 接受 ``(candidate_no, ast, text?)`` 三元组或
@@ -218,7 +223,8 @@ def render_candidate_block(candidates: Sequence[Any]) -> str:
         if text:
             lines.append(f"原文：{_clamp(text, limit=1200)}")
         lines.append("")
-    return _clamp("\n".join(lines).strip())
+    rendered = "\n".join(lines).strip()
+    return rendered if limit is None else _clamp(rendered, limit=limit)
 
 
 def _field(item: Any, key: str) -> str:
@@ -304,6 +310,7 @@ def render_parser_user(
     file_name: str,
     file_type: str,
     clauses_text: str,
+    document_context: str = "",
     batch_index: int = 1,
     batch_total: int = 1,
 ) -> str:
@@ -313,6 +320,7 @@ def render_parser_user(
             "file_name": file_name,
             "file_type": file_type,
             "clauses": clauses_text,
+            "document_context": document_context,
             "batch_index": batch_index,
             "batch_total": batch_total,
             "operators": OPERATOR_HINTS,
@@ -327,6 +335,7 @@ def render_splitter_user(
     file_type: str,
     candidates_text: str,
     clauses_text: str = "",
+    document_context: str = "",
 ) -> str:
     return render_template(
         prompts.splitter_user,
@@ -335,6 +344,7 @@ def render_splitter_user(
             "file_type": file_type,
             "candidates": candidates_text,
             "clauses": clauses_text,
+            "document_context": document_context,
             "operators": OPERATOR_HINTS,
         },
     )

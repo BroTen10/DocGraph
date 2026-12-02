@@ -1006,6 +1006,7 @@ def _run_parser_stage(capture: CompilerCapture, llm: Any) -> None:
     warnings: list[str] = []
     error_code: str | None = None
     batches = _batched(clauses, PARSER_BATCH_CLAUSES)
+    document_context = render_clause_block(clauses, limit=None)
     calls = 0
     failed_batches = 0
     for index, batch in enumerate(batches, start=1):
@@ -1014,6 +1015,7 @@ def _run_parser_stage(capture: CompilerCapture, llm: Any) -> None:
             file_name=str(getattr(clause_map.clause_map, "file_name", "") or ""),
             file_type=str(getattr(clause_map.clause_map, "file_type", "") or ""),
             clauses_text=render_clause_block(batch),
+            document_context=document_context,
             batch_index=index,
             batch_total=len(batches),
         )
@@ -1232,8 +1234,11 @@ def _run_splitter_stage(capture: CompilerCapture, llm: Any) -> None:
         capture.prompts,
         file_name=str(getattr(getattr(clause_map, "clause_map", None), "file_name", "") or ""),
         file_type=str(getattr(getattr(clause_map, "clause_map", None), "file_type", "") or ""),
-        candidates_text=render_candidate_block(renders),
-        clauses_text=render_clause_block([item["clause"] for item in items if item["clause"]]),
+        candidates_text=render_candidate_block(renders, limit=None),
+        clauses_text=render_clause_block(
+            [item["clause"] for item in items if item["clause"]], limit=None
+        ),
+        document_context=render_clause_block(_clauses_of(clause_map), limit=None),
     )
     outcome = _call_model(
         llm,

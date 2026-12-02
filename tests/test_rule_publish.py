@@ -81,6 +81,8 @@ from app.services import rule_lifecycle_service as lcs  # noqa: E402
 from app.services import rule_projection as proj  # noqa: E402
 from app.services import rule_publish_service as pub  # noqa: E402
 from app.services import rule_service  # noqa: E402
+from app.services import versioned_graph_service as vgs  # noqa: E402
+from app.models.execution_plan import RuleExecutionPlan  # noqa: E402
 from app.services.rule_compiler import COMPILER_EXTRACTOR_VERSION  # noqa: E402
 from app.services.rule_compiler_stages import PARSER_STAGE  # noqa: E402
 from app.services.rule_lifecycle_hash import hash_canonical_ast  # noqa: E402
@@ -107,6 +109,7 @@ from rule_lifecycle_world import (  # noqa: E402
     make_run,
     make_stage,
 )
+from neo4j_fakes import FakeNeo4jClient  # noqa: E402
 
 BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 SERVICES_DIR = BACKEND_DIR / "app" / "services"
@@ -625,6 +628,77 @@ def test_invariant_blocking_findings_red_and_gate_ids_returned() -> None:
     assert report.gate is not None and report.gate.passed is False
 
 
+def test_m4_version_keeps_all_candidates_but_consumers_use_enabled_subset() -> None:
+    """65 enabled + 1 disabled：版本完整记账，计划、live 投影与 Neo4j 只消费可用子集。"""
+
+    asts = [
+        legal_ast(
+            atomic_id=f"atomic.coverage.{index}",
+            statement=f"coverage rule {index}",
+        )
+        for index in range(1, 67)
+    ]
+    env = manual_env(asts=asts)
+    with session_for(env.tenant_id) as db:
+        from app.models import RuleSet
+
+        rule_set = db.get(RuleSet, env.rule_set_id)
+        run = db.get(RuleCompilationRun, env.run_id)
+        make_finding(
+            db,
+            rule_set,
+            run,
+            candidate_id=env.candidate_ids[-1],
+            blocking=True,
+            status="open",
+            reason_code="model_uncertain",
+        )
+        db.commit()
+
+    outcome = manual_publish(env)
+    assert outcome.candidates == 66
+    assert outcome.enabled_count == 65
+    assert outcome.disabled_count == 1
+    assert outcome.projection.created == 65
+
+    with session_for(env.tenant_id) as db:
+        version = db.get(RuleSetVersion, outcome.version_id)
+        items = list(
+            db.execute(
+                select(RuleSetVersionItem).where(
+                    RuleSetVersionItem.rule_set_version_id == outcome.version_id
+                )
+            ).scalars()
+        )
+        plans = list(
+            db.execute(
+                select(RuleExecutionPlan).where(
+                    RuleExecutionPlan.rule_set_id == env.rule_set_id
+                )
+            ).scalars()
+        )
+        assert len(items) == 66
+        assert sum(bool(item.enabled) for item in items) == 65
+        assert len(plans) == 65
+        assert version.stats["candidate_total"] == 66
+        assert version.stats["candidate_enabled"] == 65
+        assert version.stats["candidate_disabled"] == 1
+        assert version.stats["coverage_ratio"] == pytest.approx(65 / 66)
+        assert version.stats["disabled_by_reason"]["model_uncertain"] == 1
+
+    assert len(live_rules(env.tenant_id, env.rule_set_id)) == 65
+    client = FakeNeo4jClient()
+    with session_for(env.tenant_id) as db:
+        graph = vgs.project_version_post_commit(
+            db,
+            tenant_id=env.tenant_id,
+            version_id=outcome.version_id,
+            client=client,
+        )
+    assert graph["status"] == "projected"
+    assert graph["plan_count"] == 65
+
+
 def test_invariant_semantic_dedup_incomplete_blocks_even_after_finding_resolved() -> None:
     """阶段行 ``payload.incomplete=true`` 是**独立事实源**：关掉 Finding 也不能洗白。"""
 
@@ -695,10 +769,8 @@ def test_invariant_ast_validation_red_on_invalid_ast() -> None:
     broken = legal_ast()
     broken.pop("subject")
     env = manual_env(asts=[broken])
-    report = expect_preflight_failure(env, "ast_validation_failed")
-    detail = [item for item in report.violations if item.code == "ast_validation_failed"][0]
-    assert detail.invariant == "ast_validation"
-    assert "e21_subject_missing" in detail.details["error_codes"]
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    assert "validation_failed" in report.violations[0].details["disabled_reason_codes"]
 
 
 def test_invariant_ast_validation_red_on_legacy_mode_or_uncompiled() -> None:
@@ -707,8 +779,10 @@ def test_invariant_ast_validation_red_on_legacy_mode_or_uncompiled() -> None:
     with pytest.raises(pub.PublishPreflightFailed) as excinfo:
         manual_publish(env)
     codes = excinfo.value.report.codes
-    assert "legacy_uncompiled_member" in codes
-    assert "requires_recompile" in codes
+    assert codes == ("no_publishable_candidates",)
+    assert "validation_failed" in excinfo.value.report.violations[0].details[
+        "disabled_reason_codes"
+    ]
 
 
 def test_invariant_ast_validation_green_for_compiler_ast() -> None:
@@ -787,10 +861,10 @@ def test_invariant_execution_route_green_for_every_hint(hint: str, route: str) -
 
 def test_invariant_execution_route_red_on_invalid_hint() -> None:
     env = manual_env(asts=[legal_ast(execution_hint="telepathy")])
-    report = expect_preflight_failure(env, "execution_route_missing")
-    detail = [item for item in report.violations if item.code == "execution_route_missing"][0]
-    assert detail.invariant == "execution_route"
-    assert detail.details["reason"] == "execution_hint_invalid"
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    assert "execution_plan_not_executable" in report.violations[0].details[
+        "disabled_reason_codes"
+    ]
 
 
 def test_invariant_execution_route_red_on_metadata_route_mismatch() -> None:
@@ -849,7 +923,7 @@ def test_invariant_version_snapshot_created_and_hash_matches() -> None:
         assert {
             key: value
             for key, value in stored_stats.items()
-            if key not in pub.PLAN_STATS_KEYS
+            if key not in (*pub.PLAN_STATS_KEYS, *pub.CANDIDATE_DISPOSITION_STATS_KEYS)
         } == dict(recomputed.counts)
         assert stored_stats["plan_census"]["plan_set_hash"] == stored_stats["plan_set_hash"]
         items = list(
@@ -1232,10 +1306,10 @@ def test_group_membership_validation_rejects_bad_threshold() -> None:
         ),
     ]
     env = manual_env(asts=asts)
-    report = expect_preflight_failure(env, "group_membership_invalid")
-    detail = [item for item in report.violations if item.code == "group_membership_invalid"][0]
-    assert detail.details["reason"] == "group_threshold_invalid"
-    assert detail.invariant == "version_snapshot"
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    assert "group_structure_invalid" in report.violations[0].details[
+        "disabled_reason_codes"
+    ]
 
 
 def test_group_revision_and_items_created_on_publish() -> None:
@@ -1310,13 +1384,10 @@ def test_group_execution_hint_inconsistency_is_rejected() -> None:
         ),
     ]
     env = manual_env(asts=asts)
-    report = expect_preflight_failure(env, "group_membership_invalid")
-    reasons = {
-        item.details.get("reason")
-        for item in report.violations
-        if item.code == "group_membership_invalid"
-    }
-    assert "group_execution_hint_inconsistent" in reasons
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    assert "group_structure_invalid" in report.violations[0].details[
+        "disabled_reason_codes"
+    ]
 
 
 def test_duplicate_identity_in_batch_is_rejected() -> None:

@@ -38,7 +38,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Final
 
@@ -56,6 +56,7 @@ from ..models.rule_lifecycle import (
     CandidateRuleRevision,
     RuleCompilationRun,
     RuleCompilationStage,
+    RuleFinding,
     RuleGroupRevision,
     RuleGroupRevisionItem,
     RuleIdentity,
@@ -78,6 +79,10 @@ from .rule_execution_compiler import (
 )
 from .rule_graph_projector import PlanRef, plan_ref_from_row
 from .rule_lifecycle_hash import hash_canonical_ast
+from .rule_candidate_disposition import (
+    CandidateDispositionFacts,
+    finalize_candidate_disposition,
+)
 from .rule_lifecycle_service import (
     GATE_SCOPES,
     ConcurrentStateChange,
@@ -149,6 +154,15 @@ PUBLISH_EFFECTIVE_MODES: tuple[str, ...] = ("off", "shadow", "on")
 #: 是哪些计划"的版本级事实；``assert_version_snapshot`` 只对列计数比全集，对本组键
 #: 逐键校验（见 :func:`_plan_fact_violations`）。
 PLAN_STATS_KEYS: tuple[str, ...] = ("plan_set_hash", "plan_census")
+
+#: M4：候选级处置事实不是成员行计数，但同样必须在发布前定稿并冻结。
+CANDIDATE_DISPOSITION_STATS_KEYS: tuple[str, ...] = (
+    "candidate_total",
+    "candidate_enabled",
+    "candidate_disabled",
+    "coverage_ratio",
+    "disabled_by_reason",
+)
 
 #: 计划编译失败（``non_executable``）⇒ 整个发布回滚。
 #: 原因码是 ``e31_*`` 命名空间，与编译器 Finding 同一词表。
@@ -340,6 +354,23 @@ class PublishMember:
     atomic_id: str | None
     ast: Mapping[str, Any]
     fingerprint: str = ""
+    enabled: bool = True
+    disposition_reason_codes: tuple[str, ...] = ()
+
+    @property
+    def disposition(self) -> str:
+        return "enabled" if self.enabled else "disabled"
+
+    @property
+    def disposition_facts_hash(self) -> str:
+        return hashlib.sha256(
+            canonical_json(
+                {
+                    "disposition": self.disposition,
+                    "reason_codes": list(self.disposition_reason_codes),
+                }
+            ).encode("utf-8")
+        ).hexdigest()
 
     @property
     def execution_hint(self) -> str:
@@ -372,6 +403,8 @@ class PublishMember:
             "atomic_id": self.atomic_id,
             "execution_hint": self.execution_hint or None,
             "execution_route": self.execution_route,
+            "disposition": self.disposition,
+            "reason_codes": list(self.disposition_reason_codes),
             "statement": _text(self.ast.get("statement"))[:240] if isinstance(self.ast, Mapping) else "",
         }
 
@@ -572,7 +605,7 @@ def shadow_artifact_run(db: Session, *, tenant_id: uuid.UUID, run_id: uuid.UUID)
 def _leaf_members(
     db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID, run_id: uuid.UUID
 ) -> tuple[PublishMember, ...]:
-    """叶子候选 = ``status='accepted'`` **且** ``parent_candidate_id`` 无子。
+    """叶子候选的完整版本覆盖（enabled + disabled）。
 
     只有叶子才是"最终结论"：父候选在自修复链上已被子候选取代（E2.3 的 R1 裁决），
     发布父候选会把被取代的中间产物变成正式规则。
@@ -592,7 +625,6 @@ def _leaf_members(
                 CandidateRuleRevision.tenant_id == tenant_id,
                 CandidateRuleRevision.rule_set_id == rule_set_id,
                 CandidateRuleRevision.run_id == run_id,
-                CandidateRuleRevision.status == "accepted",
                 ~has_child,
             )
             .order_by(CandidateRuleRevision.candidate_no.asc(), CandidateRuleRevision.id.asc())
@@ -600,18 +632,114 @@ def _leaf_members(
         .scalars()
         .all()
     )
+    candidate_ids = [row.id for row in rows]
+    active_findings = list(
+        db.execute(
+            select(RuleFinding).where(
+                RuleFinding.tenant_id == tenant_id,
+                RuleFinding.rule_set_id == rule_set_id,
+                RuleFinding.run_id == run_id,
+                RuleFinding.candidate_id.in_(candidate_ids) if candidate_ids else False,
+                RuleFinding.status.in_(("open", "auto_repairing", "escalated")),
+            )
+        ).scalars().all()
+    )
+    findings_by_candidate: dict[uuid.UUID, list[RuleFinding]] = {}
+    for finding in active_findings:
+        if finding.candidate_id is not None:
+            findings_by_candidate.setdefault(finding.candidate_id, []).append(finding)
+
+    outcomes: dict[uuid.UUID, Any] = {}
+    for row in rows:
+        ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        plan = compile_execution_plan(ast)
+        validation = validate_ast(ast, mode="compiler")
+        findings = findings_by_candidate.get(row.id, [])
+        outcomes[row.id] = finalize_candidate_disposition(
+            CandidateDispositionFacts(
+                candidate_id=row.id,
+                rule_set_id=row.rule_set_id,
+                lifecycle_status=str(row.status),
+                validation_passed=not validation.errors and not validation.requires_recompile,
+                execution_plan_status=str(plan.status),
+                unresolved_blocking=any(bool(item.blocking) for item in findings),
+                model_disposition=(
+                    "enable"
+                    if row.status == "accepted"
+                    else "disable"
+                    if row.status == "rejected"
+                    else "uncertain"
+                ),
+                reason_codes=tuple(
+                    dict.fromkeys(
+                        [item.reason_code for item in findings]
+                        + [item.reason_code for item in plan.findings]
+                        + [item.rule_id for item in validation.error_issues]
+                    )
+                ),
+            )
+        )
+
+    # 组语义不能通过删掉坏成员来猜：任一成员禁用时，整组叶子候选禁用。
+    group_rows: dict[str, list[CandidateRuleRevision]] = {}
+    for row in rows:
+        ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        group_id = _text(ast.get("group_id"))
+        if group_id:
+            group_rows.setdefault(group_id, []).append(row)
+    for group_id, grouped in group_rows.items():
+        asts = [
+            row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+            for row in grouped
+        ]
+        kinds = {_text(ast.get("group_kind")) for ast in asts}
+        hints = {_text(ast.get("execution_hint")) for ast in asts}
+        structure_valid = len(grouped) >= 2 and len(kinds) == 1 and next(iter(kinds)) in GROUP_KIND_TO_LOGIC
+        if structure_valid and next(iter(kinds)) == "at_least":
+            thresholds = {
+                ast.get("at_least_n")
+                for ast in asts
+                if isinstance(ast.get("at_least_n"), int)
+                and not isinstance(ast.get("at_least_n"), bool)
+            }
+            structure_valid = (
+                len(thresholds) == 1 and 1 <= next(iter(thresholds)) <= len(grouped)
+            )
+        structure_valid = structure_valid and len(hints) == 1
+        if structure_valid and all(outcomes[row.id].enabled for row in grouped):
+            continue
+        group_reason = "group_member_disabled" if structure_valid else "group_structure_invalid"
+        for row in grouped:
+            outcome = outcomes[row.id]
+            reasons = tuple(dict.fromkeys((*outcome.reason_codes, group_reason)))
+            outcomes[row.id] = replace(
+                outcome,
+                disposition="disabled",
+                reason_codes=reasons,
+            )
+
     members: list[PublishMember] = []
     for row in rows:
         ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        outcome = outcomes[row.id]
         atomic_id = _text(ast.get("atomic_id")) or None
+        rule_key = (
+            f"v2.{atomic_id}"
+            if outcome.enabled and atomic_id
+            else f"v2.candidate.{row.id}"
+            if outcome.enabled
+            else f"v2.disabled.candidate.{row.id}"
+        )
         members.append(
             PublishMember(
                 candidate_id=row.id,
                 candidate_no=int(row.candidate_no),
-                rule_key=f"v2.{atomic_id}" if atomic_id else f"v2.candidate.{row.id}",
+                rule_key=rule_key,
                 atomic_id=atomic_id,
                 ast=ast,
                 fingerprint=_text(row.fingerprint),
+                enabled=bool(outcome.enabled),
+                disposition_reason_codes=tuple(outcome.reason_codes),
             )
         )
     return tuple(members)
@@ -731,6 +859,7 @@ def plan_rows_for_version(
                 RuleSetVersionItem.tenant_id == tenant_id,
                 RuleSetVersionItem.rule_set_version_id == version_id,
                 RuleSetVersionItem.rule_revision_id.isnot(None),
+                RuleSetVersionItem.enabled.is_(True),
             )
             .order_by(RuleSetVersionItem.ordinal.asc())
         )
@@ -1154,7 +1283,7 @@ def evaluate_publish_invariants(
     run_id: uuid.UUID,
     rule_set_id: uuid.UUID | None = None,
     members: Sequence[PublishMember] | None = None,
-    gate_scope: str = "run_and_rule_set",
+    gate_scope: str = "run_only",
 ) -> InvariantReport:
     """发布前预检（**只读**）：① ② ③ ④ ⑤ + 影子材料 / 组成员 / 重复身份。
 
@@ -1178,6 +1307,10 @@ def evaluate_publish_invariants(
             db, tenant_id=tenant_id, rule_set_id=target_rule_set_id, run_id=run_id
         )
     members = tuple(members)
+    enabled_members = tuple(member for member in members if member.enabled)
+    disabled_candidate_ids = tuple(
+        member.candidate_id for member in members if not member.enabled
+    )
 
     # ---- ⑭ 影子材料（E1.3）：在其它不变量之前判（材料都不该发布，别的结论无意义）----
     artifact = db.execute(
@@ -1254,6 +1387,7 @@ def evaluate_publish_invariants(
         run_id=run_id,
         rule_set_id=target_rule_set_id,
         scope=gate_scope,
+        ignored_candidate_ids=disabled_candidate_ids,
     )
     seen_codes: set[str] = set()
     for reason in gate.violations:
@@ -1309,7 +1443,7 @@ def evaluate_publish_invariants(
             )
 
     # ---- ③ 每条规则通过 AST 校验（纯函数，零 DB）----
-    for member in members:
+    for member in enabled_members:
         report = validate_ast(member.ast, mode="compiler")
         if report.errors:
             violations.append(
@@ -1348,8 +1482,8 @@ def evaluate_publish_invariants(
             )
 
     # ---- ⑤ 每条规则有 execution route（事实源 = 计划；静态映射只用于对账降级）----
-    plans = member_plans(members)
-    for member in members:
+    plans = member_plans(enabled_members)
+    for member in enabled_members:
         hint = member.execution_hint
         if hint not in EXECUTION_HINTS:
             violations.append(
@@ -1412,9 +1546,9 @@ def evaluate_publish_invariants(
     # ---- ⑤b 计划 census 对账（**只读**：不等由发布事务硬拒，这里只给 warning）----
     # run 侧没有 census（旧 run / 手搓 run）⇒ ``plan_census_unavailable``：不假装相等，
     # 也不假装漂移——"缺事实"与"事实不等"必须可区分。
-    if members:
+    if enabled_members:
         run_census = _run_side_census(db, tenant_id=tenant_id, run_id=run_id)
-        publish_census = _member_census(members, plans)
+        publish_census = _member_census(enabled_members, plans)
         if run_census is None:
             warnings.append(
                 {
@@ -1438,7 +1572,14 @@ def evaluate_publish_invariants(
             )
 
     # ---- ⑥ 版本成员（叶子候选 + 组一致性 + 批次内身份唯一）----
-    if not members:
+    if not enabled_members:
+        disabled_reason_codes = sorted(
+            {
+                reason
+                for member in members
+                for reason in member.disposition_reason_codes
+            }
+        )
         violations.append(
             InvariantViolation(
                 code="no_publishable_candidates",
@@ -1446,11 +1587,12 @@ def evaluate_publish_invariants(
                 details={
                     "run_id": str(run_id),
                     "rule_set_id": str(target_rule_set_id),
-                    "hint": "发布只认叶子候选（parent_candidate_id 无子 且 status='accepted'）",
+                    "hint": "叶子候选已完整记账，但没有 enabled 可用子集",
+                    "disabled_reason_codes": disabled_reason_codes,
                 },
             )
         )
-    atomic_ids = [_text(member.atomic_id) for member in members]
+    atomic_ids = [_text(member.atomic_id) for member in enabled_members]
     duplicates = sorted({item for item in atomic_ids if item and atomic_ids.count(item) > 1})
     if duplicates:
         violations.append(
@@ -1460,7 +1602,7 @@ def evaluate_publish_invariants(
                 details={"atomic_ids": duplicates[:_MAX_VIOLATION_IDS], "count": len(duplicates)},
             )
         )
-    violations.extend(_group_membership_violations(members))
+    violations.extend(_group_membership_violations(enabled_members))
 
     return InvariantReport(
         tenant_id=tenant_id,
@@ -1520,6 +1662,7 @@ def _open_source_uncovered_ids(
                 model.blocking == True,  # noqa: E712 - PG 归一化后命中部分索引
                 model.status == "open",
                 model.type == "source_uncovered",
+                model.candidate_id.is_(None),
             )
             .limit(_MAX_VIOLATION_IDS)
         )
@@ -1534,7 +1677,7 @@ def _open_source_uncovered_ids(
 
 
 def _inject_publish_metadata(
-    ast: Mapping[str, Any], *, member: PublishMember, run_id: uuid.UUID, route: str
+    ast: Mapping[str, Any], *, member: PublishMember, run_id: uuid.UUID, route: str | None
 ) -> dict[str, Any]:
     """在建 ``RuleRevision`` **之前**把执行路由与出处注入 AST（``metadata`` 不参与哈希）。
 
@@ -1543,7 +1686,7 @@ def _inject_publish_metadata(
     （:func:`_emit_route_downgraded`）。
     """
 
-    if not _text(route):
+    if member.enabled and not _text(route):
         raise LifecycleValidationError(
             f"候选 {member.candidate_no} 的计划没有路由标签",
             code="execution_route_missing",
@@ -1552,11 +1695,17 @@ def _inject_publish_metadata(
     payload = dict(ast)
     metadata = payload.get("metadata")
     metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
-    metadata["execution_route"] = route
+    if member.enabled:
+        metadata["execution_route"] = route
+    else:
+        metadata.pop("execution_route", None)
     metadata["published_from"] = {
         "run_id": str(run_id),
         "candidate_id": str(member.candidate_id),
         "candidate_no": int(member.candidate_no),
+        "disposition": member.disposition,
+        "disposition_reason_codes": list(member.disposition_reason_codes),
+        "disposition_facts_hash": member.disposition_facts_hash,
     }
     payload["metadata"] = metadata
     return payload
@@ -1614,15 +1763,37 @@ def _get_or_create_revision(
     """同内容（``content_hash``）的修订**复用**，内容变了才追加 ``revision_no``（不可变追加）。"""
 
     content_hash = hash_canonical_ast(ast)
-    existing = db.execute(
+    existing_rows = db.execute(
         select(RuleRevision).where(
             RuleRevision.tenant_id == tenant_id,
             RuleRevision.rule_identity_id == identity.id,
             RuleRevision.content_hash == content_hash,
         )
-    ).scalars().first()
-    if existing is not None:
-        return existing, False
+    ).scalars().all()
+    metadata = ast.get("metadata") if isinstance(ast, Mapping) else None
+    published_from = metadata.get("published_from") if isinstance(metadata, Mapping) else None
+    expected_facts_hash = (
+        _text(published_from.get("disposition_facts_hash"))
+        if isinstance(published_from, Mapping)
+        else ""
+    )
+    for existing in existing_rows:
+        existing_ast = (
+            existing.canonical_ast if isinstance(existing.canonical_ast, Mapping) else {}
+        )
+        existing_metadata = existing_ast.get("metadata")
+        existing_published_from = (
+            existing_metadata.get("published_from")
+            if isinstance(existing_metadata, Mapping)
+            else None
+        )
+        existing_facts_hash = (
+            _text(existing_published_from.get("disposition_facts_hash"))
+            if isinstance(existing_published_from, Mapping)
+            else ""
+        )
+        if existing_facts_hash == expected_facts_hash:
+            return existing, False
     revision = RuleRevision(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
@@ -1848,6 +2019,9 @@ def assert_version_snapshot(
     # 哪些计划"的版本级事实——从计数字典里**显式摘出**后逐键校验（见下），任何**未登记**的
     # 额外键仍然是漂移（不许往 stats 里塞无人校验的事实）。
     plan_stats = {key: stored_stats.pop(key, None) for key in PLAN_STATS_KEYS}
+    disposition_stats = {
+        key: stored_stats.pop(key, None) for key in CANDIDATE_DISPOSITION_STATS_KEYS
+    }
     unknown_stats = sorted(set(stored_stats) - set(recomputed.counts))
     if dict(recomputed.counts) != stored_stats or unknown_stats:
         drifted = sorted(
@@ -1863,6 +2037,39 @@ def assert_version_snapshot(
                     "version_id": str(version_id),
                     "reason": "stats_drift",
                     "columns": drifted[:_MAX_VIOLATION_IDS],
+                },
+            )
+        )
+
+    expected_disabled_by_reason: dict[str, int] = {}
+    for member in members or ():
+        if member.enabled:
+            continue
+        for reason_code in member.disposition_reason_codes:
+            expected_disabled_by_reason[reason_code] = (
+                expected_disabled_by_reason.get(reason_code, 0) + 1
+            )
+    expected_disposition_stats = {
+        "candidate_total": len(members or ()),
+        "candidate_enabled": sum(1 for member in members or () if member.enabled),
+        "candidate_disabled": sum(1 for member in members or () if not member.enabled),
+        "coverage_ratio": (
+            sum(1 for member in members or () if member.enabled) / len(members or ())
+            if members
+            else 0.0
+        ),
+        "disabled_by_reason": dict(sorted(expected_disabled_by_reason.items())),
+    }
+    if members is not None and disposition_stats != expected_disposition_stats:
+        violations.append(
+            InvariantViolation(
+                code="version_snapshot_mismatch",
+                invariant="version_snapshot",
+                details={
+                    "version_id": str(version_id),
+                    "reason": "candidate_disposition_stats_drift",
+                    "stored": disposition_stats,
+                    "expected": expected_disposition_stats,
                 },
             )
         )
@@ -1987,6 +2194,8 @@ def assert_version_snapshot(
                     },
                 )
             )
+        if not item.enabled:
+            continue
         # ⑤ 落库后的"路由必须存在且来自计划"：事实源是 ``plan.planner``（E3.1/Q8b），
         # 静态映射 ``ROUTE_BY_HINT[hint]`` 只用于对账降级（非阻塞 Finding），不再定义路由。
         ast = revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
@@ -2016,30 +2225,36 @@ def assert_version_snapshot(
                 }
             )
 
-    # ⑧ 兼容投影标记（逐成员 live 行）
+    enabled_revision_members = [
+        (item, revision) for item, revision in revision_members if item.enabled
+    ]
+
+    # ⑧ 兼容投影标记（只对 enabled 成员要求 live 行）
     identity_rows = {
         identity.id: identity
         for identity in db.execute(
             select(RuleIdentity).where(
                 RuleIdentity.tenant_id == tenant_id,
-                RuleIdentity.id.in_([revision.rule_identity_id for _, revision in revision_members]),
+                RuleIdentity.id.in_(
+                    [revision.rule_identity_id for _, revision in enabled_revision_members]
+                ),
             )
         )
         .scalars()
         .all()
-    } if revision_members else {}
+    } if enabled_revision_members else {}
     live_rows = _load_live_rows(
         db,
         tenant_id=tenant_id,
         rule_set_id=version.rule_set_id,
         rule_nos=[
             int(identity_rows[revision.rule_identity_id].rule_no)
-            for _, revision in revision_members
+            for _, revision in enabled_revision_members
             if revision.rule_identity_id in identity_rows
             and identity_rows[revision.rule_identity_id].rule_no is not None
         ],
     )
-    for item, revision in revision_members:
+    for item, revision in enabled_revision_members:
         identity = identity_rows.get(revision.rule_identity_id)
         if identity is None or identity.rule_no is None:
             violations.append(
@@ -2108,7 +2323,7 @@ def assert_version_snapshot(
         db,
         tenant_id=tenant_id,
         version=version,
-        revision_members=revision_members,
+        revision_members=enabled_revision_members,
         plan_stats=plan_stats,
     )
     violations.extend(plan_violations)
@@ -2157,6 +2372,16 @@ class PublishOutcome:
     groups: int
     revisions_created: int
     groups_created: int
+    enabled_candidates: int | None = None
+    disabled_candidates: int | None = None
+
+    @property
+    def enabled_count(self) -> int:
+        return self.candidates if self.enabled_candidates is None else self.enabled_candidates
+
+    @property
+    def disabled_count(self) -> int:
+        return 0 if self.disabled_candidates is None else self.disabled_candidates
 
     @property
     def created_rules(self) -> int:
@@ -2193,6 +2418,11 @@ class PublishOutcome:
             },
             "counts": {
                 "candidates": int(self.candidates),
+                "enabled": int(self.enabled_count),
+                "disabled": int(self.disabled_count),
+                "coverage_ratio": (
+                    self.enabled_count / self.candidates if self.candidates else 0.0
+                ),
                 "groups": int(self.groups),
                 "revisions_created": int(self.revisions_created),
                 "groups_created": int(self.groups_created),
@@ -2258,7 +2488,7 @@ def publish_run(
     label: str | None = None,
     actor: str | None = None,
     actor_user_id: uuid.UUID | None = None,
-    gate_scope: str = "run_and_rule_set",
+    gate_scope: str = "run_only",
     correlation_id: str | None = None,
 ) -> PublishOutcome | ShadowPublishOutcome:
     """原子发布一个 run（§Q1 的 15 步；``mode='shadow'`` 时只读预检）。
@@ -2364,8 +2594,12 @@ def publish_run(
     fresh_members = _leaf_members(
         db, tenant_id=tenant_id, rule_set_id=rule_set_id, run_id=run_id
     )
-    if [item.candidate_id for item in fresh_members] != [
-        item.candidate_id for item in members
+    if [
+        (item.candidate_id, item.enabled, item.disposition_reason_codes)
+        for item in fresh_members
+    ] != [
+        (item.candidate_id, item.enabled, item.disposition_reason_codes)
+        for item in members
     ]:
         members = fresh_members
         preflight = evaluate_publish_invariants(
@@ -2379,21 +2613,25 @@ def publish_run(
         if not preflight.passed:
             raise PublishPreflightFailed(preflight)
 
+    enabled_members = tuple(member for member in members if member.enabled)
+    disabled_members = tuple(member for member in members if not member.enabled)
+    disabled_candidate_ids = tuple(member.candidate_id for member in disabled_members)
+
     # ---- ③a 执行计划：对**同一批 AST** 再编译一次（纯函数；同输入 ⇒ 同 plan_hash）----
     #   - 任一 ``non_executable`` ⇒ 整体回滚（此处尚未写任何行，拒绝是"零写入"的）；
     #   - census 与 run 侧对账：不等即回滚；run 侧缺 census（旧 run / 手搓 run）时无法比较，
     #     登记 warning（不假装相等，也不假装漂移）。
-    plans = member_plans(members)
+    plans = member_plans(enabled_members)
     not_executable = sorted(
         member.rule_key
-        for member in members
+        for member in enabled_members
         if plans[member.candidate_id].status == "non_executable"
     )
     if not_executable:
         reason_codes = sorted(
             {
                 item.reason_code
-                for member in members
+                for member in enabled_members
                 for item in plans[member.candidate_id].findings
                 if item.blocking
             }
@@ -2408,13 +2646,24 @@ def publish_run(
                 "reason_codes": reason_codes[:_MAX_VIOLATION_IDS],
             },
         )
-    census = _member_census(members, plans)
+    census = _member_census(enabled_members, plans)
     run_census = _run_side_census(db, tenant_id=tenant_id, run_id=run_id)
-    if run_census is not None and run_census != census:
+    run_plans = run_census.get("plans") if isinstance(run_census, Mapping) else None
+    publish_plans = census.get("plans") if isinstance(census, Mapping) else None
+    drifted_enabled_rule_keys = sorted(
+        key
+        for key, value in dict(publish_plans or {}).items()
+        if not isinstance(run_plans, Mapping) or run_plans.get(key) != value
+    )
+    same_plan_keys = isinstance(run_plans, Mapping) and set(run_plans) == set(
+        dict(publish_plans or {})
+    )
+    census_drift = bool(drifted_enabled_rule_keys) or (
+        same_plan_keys and run_census is not None and run_census != census
+    )
+    if run_census is not None and census_drift:
         drifted_rule_keys = sorted(
-            key
-            for key in set(run_census.get("plans") or {}) | set(census.get("plans") or {})
-            if (run_census.get("plans") or {}).get(key) != (census.get("plans") or {}).get(key)
+            key for key in drifted_enabled_rule_keys
         )
         run_set_hash = _text(run_census.get("plan_set_hash")) or "<missing>"
         publish_set_hash = str(census["plan_set_hash"])
@@ -2438,7 +2687,7 @@ def publish_run(
         tenant_id=tenant_id,
         rule_set_id=rule_set_id,
         run_id=run_id,
-        members=members,
+        members=enabled_members,
         plans=plans,
     )
 
@@ -2456,7 +2705,7 @@ def publish_run(
             member.ast,
             member=member,
             run_id=run_id,
-            route=plans[member.candidate_id].planner,
+            route=(plans[member.candidate_id].planner if member.enabled else None),
         )
         revision, created = _get_or_create_revision(
             db,
@@ -2477,6 +2726,8 @@ def publish_run(
     groups_created = 0
     created_group_revision_ids: set[uuid.UUID] = set()
     for group_id, group_members in sorted(_group_members(members).items()):
+        if _group_membership_violations(group_members):
+            continue
         group_revision, created = _get_or_create_group_revision(
             db,
             tenant_id=tenant_id,
@@ -2513,8 +2764,9 @@ def publish_run(
             version_id=version.id,
             rule_revision_id=revisions[member.candidate_id].id,
             ordinal=ordinal,
-            enabled=True,
+            enabled=member.enabled,
         )
+    grouped_members = _group_members(members)
     for group_id in sorted(groups):
         ordinal += 1
         add_version_item(
@@ -2523,12 +2775,25 @@ def publish_run(
             version_id=version.id,
             rule_group_revision_id=groups[group_id].id,
             ordinal=ordinal,
-            enabled=True,
+            enabled=all(item.enabled for item in grouped_members[group_id]),
         )
 
     # ---- ⑨⑩ content_hash 与 stats 必须在 draft→publishing 之前定稿 ----
     refresh_version_content_hash(db, tenant_id=tenant_id, version_id=version.id)
     stats_result = recompute_version_stats(db, version.id, tenant_id=tenant_id, persist=True)
+    disabled_by_reason: dict[str, int] = {}
+    for member in disabled_members:
+        for reason_code in member.disposition_reason_codes:
+            disabled_by_reason[reason_code] = disabled_by_reason.get(reason_code, 0) + 1
+    version.stats = {
+        **dict(version.stats or {}),
+        "candidate_total": len(members),
+        "candidate_enabled": len(enabled_members),
+        "candidate_disabled": len(disabled_members),
+        "coverage_ratio": len(enabled_members) / len(members) if members else 0.0,
+        "disabled_by_reason": dict(sorted(disabled_by_reason.items())),
+    }
+    db.flush()
     # **显式断言，而不是靠调用顺序**：``recompute_version_stats`` 对已发布版本只返回
     # ``persisted=False`` **不抛**，所以一旦将来有人把发布与 stats 的顺序调换，这里会静默
     # 产出空 stats（版本冻结后永远补不回来）。两条断言把它变成发布前的硬门：
@@ -2570,7 +2835,7 @@ def publish_run(
     # ---- ⑩a E3.1/C5：对**已建 RuleRevision** 的同批 AST 再编译一次 ----
     # 同输入必然同 ``plan_hash``（纯函数）；不一致说明"注入 metadata 改变了计划"这类缺陷，
     # 此时宁可整个回滚也不能把对不上的计划写成事实。之后的行与 stats 都用**修订侧**计划。
-    for member in members:
+    for member in enabled_members:
         revision = revisions[member.candidate_id]
         revision_plan = compile_execution_plan(
             revision.canonical_ast if isinstance(revision.canonical_ast, Mapping) else {}
@@ -2586,13 +2851,13 @@ def publish_run(
                 },
             )
         plans[member.candidate_id] = revision_plan
-    census = _member_census(members, plans)
+    census = _member_census(enabled_members, plans)
 
     # ---- ⑩b E3.1/C5：计划行 + 版本级计划事实（**必须在 publishing 之前**）----
     # 计划行只 INSERT（不可变表：UPDATE/DELETE 由 ORM 守卫 + DB 触发器双拒）。同一修订 +
     # 同一编译器重复发布是**幂等冲突**（同内容必然同 plan_hash），故 ON CONFLICT DO NOTHING
     # ——"重发旧内容"复用旧修订时不得因此炸掉整个发布。
-    for member in members:
+    for member in enabled_members:
         revision = revisions[member.candidate_id]
         plan = plans[member.candidate_id]
         db.execute(
@@ -2633,6 +2898,7 @@ def publish_run(
             scope=gate_scope,
             actor_user_id=actor_user_id,
             correlation_id=correlation_id,
+            ignored_candidate_ids=disabled_candidate_ids,
         )
     result = publish_version(
         db,
@@ -2644,6 +2910,7 @@ def publish_run(
         gate_rule_set_id=rule_set_id,
         refresh_hash=False,
         correlation_id=correlation_id,
+        ignored_candidate_ids=disabled_candidate_ids,
     )
 
     # ---- ⑬ 兼容投影：失败 ⇒ 整个发布回滚（不做 degraded）----
@@ -2684,6 +2951,8 @@ def publish_run(
         preflight=preflight,
         snapshot=snapshot,
         candidates=len(members),
+        enabled_candidates=len(enabled_members),
+        disabled_candidates=len(disabled_members),
         groups=len(groups),
         revisions_created=revisions_created,
         groups_created=groups_created,

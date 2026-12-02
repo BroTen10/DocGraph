@@ -593,10 +593,10 @@ def test_publish_rejects_non_executable_and_rolls_back() -> None:
         report = pub.evaluate_publish_invariants(
             db, tenant_id=compiled.tenant_id, run_id=compiled.outcome.run_id
         )
-    assert report.passed, report.as_json()
+    assert report.codes == ("no_publishable_candidates",), report.as_json()
 
     with session_for(compiled.tenant_id) as db:
-        with pytest.raises(pub.PlanCompilationFailed) as excinfo:
+        with pytest.raises(pub.PublishPreflightFailed) as excinfo:
             pub.publish_run(
                 db,
                 tenant_id=compiled.tenant_id,
@@ -606,8 +606,9 @@ def test_publish_rejects_non_executable_and_rolls_back() -> None:
                 actor="tester",
             )
         db.rollback()
-    assert excinfo.value.code == pub.PLAN_NOT_EXECUTABLE_CODE == "e31_plan_not_executable"
-    assert excinfo.value.details["reason_codes"] == ["e31_object_side_missing"]
+    assert "e31_object_side_missing" in excinfo.value.report.violations[0].details[
+        "disabled_reason_codes"
+    ]
     assert version_rows(compiled.tenant_id, compiled.rule_set_id) == []
     assert plan_rows(compiled.tenant_id, rule_set_id=compiled.rule_set_id) == []
     with session_for(compiled.tenant_id) as db:
@@ -917,9 +918,11 @@ def test_post_publish_409_e31_plan_not_executable(api_client, api_admin) -> None
     )
     assert response.status_code == 409, response.text
     detail = response.json()["detail"]
-    assert detail["error"] == "e31_plan_not_executable"
-    # 路由只回 code + message（details 留在服务层）：原因码在这里可见
-    assert "e31_object_side_missing" in detail["message"]
+    assert detail["error"] == "publish_preflight_failed"
+    assert detail["violations"][0]["code"] == "no_publishable_candidates"
+    assert "e31_object_side_missing" in detail["violations"][0]["details"][
+        "disabled_reason_codes"
+    ]
     # 整体回滚：零版本、零计划行
     assert version_rows(api_admin.tenant_id, compiled.rule_set_id) == []
     assert plan_rows(api_admin.tenant_id, rule_set_id=compiled.rule_set_id) == []
@@ -944,7 +947,7 @@ def test_post_publish_409_e31_census_drift(api_client, api_admin) -> None:
 
 
 def test_post_publish_409_preflight_exposes_e31_reason_code(api_client, api_admin) -> None:
-    """run 侧的阻塞 Finding 先被**既有**发布门拦住，违例详情带上 ``e31_*`` 原因码。"""
+    """候选级阻塞 Finding 禁用候选；全禁用时违例详情保留 ``e31_*`` 原因码。"""
 
     compiled = compile_spec(spec=ROLE_ONLY_OBJECT_SPEC, tenant_id=api_admin.tenant_id)
     promote_ontology(api_admin.tenant_id, compiled.outcome.run_id)
@@ -959,7 +962,8 @@ def test_post_publish_409_preflight_exposes_e31_reason_code(api_client, api_admi
     codes = {
         code
         for violation in detail["violations"]
-        for code in violation["details"].get("blocking_finding_reason_codes", [])
+        for code in violation["details"].get("disabled_reason_codes", [])
+        if code.startswith("e31_")
     }
     assert codes == {"e31_object_side_missing"}
     assert plan_rows(api_admin.tenant_id, rule_set_id=compiled.rule_set_id) == []

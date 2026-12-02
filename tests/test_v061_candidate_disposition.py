@@ -16,7 +16,7 @@ def _facts(*, rule_set_id=None, **overrides):
         "rule_set_id": rule_set_id or uuid4(),
         "lifecycle_status": "accepted",
         "validation_passed": True,
-        "execution_plan_status": "executable",
+        "execution_plan_status": "compiled",
         "unresolved_blocking": False,
         "model_disposition": "enable",
         "reason_codes": (),
