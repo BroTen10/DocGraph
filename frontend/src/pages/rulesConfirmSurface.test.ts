@@ -8,7 +8,7 @@ import {
 } from '../types'
 
 /**
- * Task E6.4 / C3：**"V2 页面不再调用旧批量确认"的机械证明**（源扫描守卫）。
+ * M6：最终产品态不再暴露实验档位或四轴工作台；原规则现场继续复用既有写服务。
  *
  * 这句话不能靠人读代码，也不能只靠组件测试（组件测试只覆盖"当前渲染路径"）。
  * 本文件用**源扫描**把整棵 `src/**` 树枚举一遍：
@@ -17,7 +17,7 @@ import {
  *    （**单引号 / 双引号 / 模板串三种写法都算**，见 `CONFIRM_PATTERNS`）的文件；
  * 2. **每个命中文件都必须显式登记**（文件 + 理由 + 退役任务），登记表与扫描结果**双向一致**
  *    （漏登记 ⇒ 红；登记了却没有命中 ⇒ 也红）；
- * 3. V2 面（`ExceptionInboxPage.tsx`、`RuleConfirmationAxes.tsx`）**零命中**；
+ * 3. 历史组件（`ExceptionInboxPage.tsx`、`RuleConfirmationAxes.tsx`）**零命中**；
  * 4. 同一文件顺带守住 E6.4 的**口径回潮**：`utils/defects.ts` 顶部不得再宣称
  *    "确认即视为认可全部缺陷"（见 §D）。
  *
@@ -30,9 +30,8 @@ import {
  *
  * ── 扫描边界（如实声明）──────────────────────────────────────────────────
  * 本文件只扫 `frontend/src`。后端仍保留该端点（`deprecated=True` + Sunset 头），
- * 退役任务登记 **E6.5**；`off` / `shadow` 档旧入口仍可用是 Q11 的**有意裁决**，
- * 因此 `RulesPage.tsx` 的命中是"按档位分派"而非遗漏，其 live 档不渲染由
- * `RulesPage.axes.test.tsx` 的 G1/G2（行为断言：不渲染 + 零调用）负责。
+ * 退役任务登记 **E6.5**；`RulesPage.tsx` 保留 v0.6.0 原现场，但不再读取历史档位
+ * 改变界面或写通道，行为由 `RulesPage.axes.test.tsx` 的最终态断言负责。
  */
 
 /** 读源文件（Vite 原生，零新依赖；见文件头"扫描实现"）。 */
@@ -80,13 +79,8 @@ const REGISTERED_LEGACY_CONFIRM_SURFACES: Array<{
   },
   {
     file: 'src/pages/RulesPage.tsx',
-    why: "Q11 裁决：off/shadow 档旧入口仍可用（写行为与旧版逐字节一致）；live 档不渲染该按钮、handler 也先挡一层（不发明新写路径）",
-    retirement: 'E6.5（等 off/shadow 档也退役时删掉该分支）',
-  },
-  {
-    file: 'src/pages/RulesPage.axes.test.tsx',
-    why: '档位分派测试自身的字面量：它断言的正是"live 档零调用 confirmBatch"（不是产品行为）',
-    retirement: '不退役（测试文件）',
+    why: '重启裁决保留 v0.6.0 原规则现场与既有批量写服务；页面不再按实验档位分派',
+    retirement: 'E6.5（既有写端点正式退役时一并迁移）',
   },
 ]
 
@@ -209,30 +203,25 @@ describe('B 轴② 的 409 码表（前端**逐字登记 + 人手同步**，非�
   })
 })
 
-describe('C live 档不再渲染的旧文案（"缺陷已标记为已处理"三处分派）', () => {
-  /**
-   * ⚠️ **本组是源码子串断言（脆）**：`RulesPage.tsx` 一重构（改量词、拆函数、改文案标点）
-   * 就可能变红，而行为其实没变。它在这里的作用只是**口径守卫**（防止"live 档仍有假话"
-   * 这种回潮），**行为证明以 `RulesPage.axes.test.tsx` 的 E/F/G 组为准**（渲染 + 调用断言）。
-   */
-  it('C1 三处旧入口/文案都接了档位分派（live 分支不再有假话）', () => {
+describe('C 最终产品态源码守卫', () => {
+  it('C1 保留原现场写服务，但不再包含实验档位、四轴或收件箱出口', () => {
     const page = SOURCES.find((entry) => entry.file === 'src/pages/RulesPage.tsx')
     expect(page).toBeDefined()
     const code = String(page?.code)
 
-    // 旧文案仍在（off/shadow 档逐字节旧行为，Q11 有意保留）
+    // 原现场与原写服务仍在。
     expect(code).toContain('缺陷已标记为已处理')
-    // ① 批量确认 handler：live 先挡一层且**不发请求**
-    expect(code).toContain('batch_confirm_retired_in_live_mode')
-    expect(code).toContain('if (axesLive) {')
-    // ② 行内"确认启用/标记已处理"：**live** 不渲染（off/shadow 保留旧入口）
-    expect(code).toContain('const showAction = !axesLive && (needConfirm || openCount > 0)')
-    // ③ 启用 Switch：live 改调 execution 端点（不再 PUT enabled）
-    expect(code).toContain('await rulesApi.setExecution(row.id, checked)')
-    // ④ 页面自报家门：live 横幅（旧批量确认已退役）
-    expect(code).toContain('rules-axes-live-banner')
-    // 新文案里不得再出现"确认即视为认可…缺陷将标记为已处理"这类 live 假话
-    expect(code).toContain('普通确认不再关闭缺陷')
+    expect(code).toContain('rulesApi.confirmBatch(currentId, ids)')
+    for (const retiredSurface of [
+      'axesLive',
+      'batch_confirm_retired_in_live_mode',
+      'rules-axes-live-banner',
+      'rules-axes-shadow-banner',
+      'RuleConfirmationAxes',
+      "navigate('/exceptions')",
+    ]) {
+      expect(code).not.toContain(retiredSurface)
+    }
   })
 })
 

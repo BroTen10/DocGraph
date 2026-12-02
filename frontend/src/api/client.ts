@@ -74,6 +74,8 @@ import type {
   RuleExecutionResponse,
   RuleImportResponse,
   RuleImportRun,
+  RuleFindingListResponse,
+  RuleFindingBulkResolveResponse,
   RuleMutation,
   RuleScenarioOption,
   RuleSet,
@@ -813,6 +815,31 @@ export const exceptionsApi = {
       .get<ExceptionAuditHistoryResponse>(
         `/exceptions/inbox/${encodeURIComponent(workItemId)}/audit-history`,
         { params: { limit } },
+      )
+      .then((r) => r.data),
+}
+
+// ============ 规则现场问题（M5/M6；替代收件箱产品入口） ============
+export const ruleFindingsApi = {
+  list: (
+    ruleSetId: string,
+    params?: { status?: string; type?: string; reason_code?: string; limit?: number },
+  ) =>
+    http
+      .get<RuleFindingListResponse>(`/rule-sets/${ruleSetId}/findings`, { params })
+      .then((r) => r.data),
+  bulkResolve: (
+    ruleSetId: string,
+    payload: {
+      finding_ids: string[]
+      action: 'accept_auto_fix' | 'reject'
+      filters: Record<string, string>
+    },
+  ) =>
+    http
+      .post<RuleFindingBulkResolveResponse>(
+        `/rule-sets/${ruleSetId}/findings/bulk-resolve`,
+        payload,
       )
       .then((r) => r.data),
 }

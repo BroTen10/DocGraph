@@ -10,7 +10,7 @@ import { rulesApi, constantsApi, getErrorMessage, getApiErrorCode, isFormValidat
 import type {
   Rule, RuleSet, RuleSnapshot, DocTypeMeta, ConstantsResponse, RuleImportResponse, ImportTask, DefectItem,
   RuleScenarioOption, ConflictDetectionResponse, CheckIntentItem, RuleImportRun,
-  RuleAxesMode, RuleDefectSummary, RuleWouldRefuse,
+  RuleDefectSummary,
 } from '../types'
 import {
   classifyDefects, hasOpenDefect, isConflictDefect, isResolvedDefect, needsUserAction, openDefects,
@@ -22,11 +22,11 @@ import {
   type CompositionSkill,
 } from '../utils/importSkillComposition'
 import PageHeader from '../components/PageHeader'
-import RuleConfirmationAxes from '../components/RuleConfirmationAxes'
 import { useRuleSet } from '../context/RuleSetContext'
 import { useAuth } from '../auth/AuthContext'
 import SkillTab from './SkillTab'
 import KnowledgeLifecycle from '../components/KnowledgeLifecycle'
+import RuleFindingPanel from '../components/RuleFindingPanel'
 import dayjs from 'dayjs'
 import { useNavigate } from 'react-router-dom'
 
@@ -228,13 +228,6 @@ export default function RulesPage() {
   const [activeRuleFilter, setActiveRuleFilter] = useState<RuleFilterKey>('all')
   /** 后端 `defect-summary`（E6.4 加性带 `mode`/`shadow`/`published_version_*`）。 */
   const [defectSummaryRemote, setDefectSummaryRemote] = useState<RuleDefectSummary | null>(null)
-  /** 四轴抽屉当前规则 id（**存 id 不存行快照**：刷新后自动取新行，不留陈旧副本）。 */
-  const [axesRuleId, setAxesRuleId] = useState<string | null>(null)
-  /**
-   * `shadow` 档的只读上报：`would_refuse[]` 按规则 id 归集（**只在变更响应上有**，
-   * 见 `RuleMutationOut`；`RuleOut`（GET）永远没有这个键）。
-   */
-  const [wouldRefuseByRule, setWouldRefuseByRule] = useState<Record<string, RuleWouldRefuse[]>>({})
 
   const STAGE_TIP: Record<NonNullable<typeof importStage>, string> = {
     parsing: '正在解析文档为文本（PDF/Excel/Word）...',
@@ -285,7 +278,6 @@ export default function RulesPage() {
   useEffect(() => {
     // 切规则集：先清空上一集的档位事实与 would_refuse 上报，再加载（**不留跨集残留**）
     setDefectSummaryRemote(null)
-    setWouldRefuseByRule({})
     load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentId])
@@ -364,31 +356,6 @@ export default function RulesPage() {
 
   /** 页签计数：优先用后端规则集全量统计（当前 rules 可能已被页签过滤） */
   const summary = defectSummaryRemote ?? defectSummary
-
-  /**
-   * 四轴档位（E6.4 / Q11）：**唯一来源 = 后端 `defect-summary.mode`**，前端不自算。
-   *
-   * 取不到（接口失败 / 老后端没有该键）⇒ `'off'`：**完全旧 UI**。
-   * 这是有意的 fail-closed 方向：宁可少渲染新面板（旧入口在 live 档只会拿到 409），
-   * 也不在没有后端事实时冒充 `live`（那会隐藏 off 档用户仍在用的旧入口）。
-   */
-  const axesMode: RuleAxesMode = defectSummaryRemote?.mode === 'live'
-    ? 'live'
-    : defectSummaryRemote?.mode === 'shadow'
-      ? 'shadow'
-      : 'off'
-  const axesLive = axesMode === 'live'
-  /** `shadow` 也渲染面板（只读 + `would_refuse`）；`off` 完全不渲染（Q11）。 */
-  const axesVisible = axesMode !== 'off'
-  const axesRule = useMemo(
-    () => (axesRuleId ? rules.find((r) => r.id === axesRuleId) ?? null : null),
-    [axesRuleId, rules],
-  )
-
-  /** 记录变更响应里**加性**带回来的 shadow 上报（按规则 id 归集）。 */
-  const rememberWouldRefuse = (ruleId: string, entries?: RuleWouldRefuse[] | null) => {
-    setWouldRefuseByRule((previous) => ({ ...previous, [ruleId]: entries ?? [] }))
-  }
 
   /** 缺陷侧边栏计数：按**未处理缺陷条目**统计（与表格逐条展示保持一致） */
   const openDefectCounts = useMemo(() => {
@@ -471,17 +438,8 @@ export default function RulesPage() {
         priority: values.priority,
       }
       if (editing) {
-        // E6.4：live 档普通写**拒收** `enabled`（轴② 的通道是 POST /rules/{id}/execution）
-        // ⇒ 编辑弹窗在 live 档不提交该键，否则每次改文本都会被 409 挡住。
-        const updatePayload: Record<string, unknown> = { ...payload }
-        if (axesLive) delete updatePayload.enabled
-        const updated = await rulesApi.update(editing.id, updatePayload)
-        rememberWouldRefuse(editing.id, updated.would_refuse)
-        message.success(
-          axesLive
-            ? '规则已更新（内容/标签/范围）；执行态请走「四轴」的② 执行'
-            : '规则已更新',
-        )
+        await rulesApi.update(editing.id, payload)
+        message.success('规则已更新')
         // Task E7.4（①）：**不再询问"是否写入 Skill"** —— 同一次修正已由后端自动记账
         // （`rule_service` → `correction_ledger` 无条件追加一行 `correction_events`）
         // 且已在回灌（`rule_import_service` 读 `corrections_digest`）⇒ 零损失。
@@ -529,37 +487,14 @@ export default function RulesPage() {
     }
   }
 
-  /**
-   * 批量确认（**deprecated**；`live` 档后端整体 409 `batch_confirm_retired_in_live_mode`）。
-   *
-   * V2（live）面**不再渲染本入口**，这里再挡一层：即使有别的路径调进来，也**不发请求**。
-   * `off` / `shadow` 保持旧行为与旧文案（`shadow` 额外把 `would_refuse` 收进面板）。
-   */
+  /** 保留 v0.6.0 规则现场的批量确认入口。 */
   const handleBatchConfirm = async (ids?: string[]) => {
     if (!canManageRules) return
     if (!currentId) return
-    if (axesLive) {
-      message.warning(
-        'live 档：批量确认已退役（batch_confirm_retired_in_live_mode）——请在每行的「四轴」里分别执行 ① 接受内容 与 ② 启用执行',
-      )
-      return
-    }
     setConfirming(true)
     try {
-      // 后端确认时已同时置 enabled=true，并把未处理缺陷标记为"已处理"（**仅 off/shadow 档**）
       const resp = await rulesApi.confirmBatch(currentId, ids)
-      const grouped: Record<string, RuleWouldRefuse[]> = {}
-      ;(resp.would_refuse || []).forEach((entry) => {
-        const key = entry.rule_id || ''
-        grouped[key] = [...(grouped[key] || []), entry]
-      })
-      if (Object.keys(grouped).length) setWouldRefuseByRule((previous) => ({ ...previous, ...grouped }))
-      message.success(
-        resp.message +
-          (resp.mode === 'shadow'
-            ? `（shadow 档：写行为与 off 一致；若切 live，${resp.would_refuse.length} 条会被拒绝）`
-            : '，缺陷已标记为已处理并进入「正常规则」'),
-      )
+      message.success(resp.message + '，缺陷已标记为已处理并进入「正常规则」')
       await load()
     } catch (e) {
       message.error('确认失败: ' + getErrorMessage(e))
@@ -1247,26 +1182,12 @@ export default function RulesPage() {
             checked={v}
             onChange={async (checked) => {
               try {
-                if (axesLive) {
-                  // E6.4：live 档执行态**只走轴② 端点**（普通写 PUT 带 `enabled` ⇒ 409）。
-                  // 停用恒放行；启用要求"属于 published version"（未投影 legacy 行 409）。
-                  await rulesApi.setExecution(row.id, checked)
-                  message.success(
-                    checked
-                      ? '执行已启用（轴②：只改执行态；内容接受与缺陷未改动）'
-                      : '执行已停用（轴②；停用恒放行，内容与缺陷未改动）',
-                  )
-                  await load()
-                  return
-                }
                 const payload: Partial<Rule> = { enabled: checked }
-                // 旧档位（off/shadow）：启用即视为用户认可，未确认的规则同时置为已确认，
-                // 后端会把未处理缺陷标记为"已处理"，规则随后进入「正常规则」。
+                // 启用即视为用户认可，未确认的规则同时置为已确认。
                 if (checked && row.status !== 'confirmed') {
                   payload.status = 'confirmed'
                 }
-                const updated = await rulesApi.update(row.id, payload)
-                rememberWouldRefuse(row.id, updated.would_refuse)
+                await rulesApi.update(row.id, payload)
                 const accepted = checked && row.status !== 'confirmed'
                 message.success(
                   accepted
@@ -1305,24 +1226,9 @@ export default function RulesPage() {
         const openCount = openDefects(row.defects).length
         const needConfirm = row.status !== 'confirmed'
         // 已确认但仍有未处理缺陷（例如历史数据/后续新检出）时，仍提供"标记已处理"入口。
-        // **live 档不渲染**：那句文案在 live 下是假话（普通确认不再关缺陷），入口改到「四轴」；
-        // `off`/`shadow` 两档保持旧 UI（shadow 的写行为与 off 逐字节一致）。
-        const showAction = !axesLive && (needConfirm || openCount > 0)
+        const showAction = needConfirm || openCount > 0
         return (
           <Space>
-            {axesVisible && (
-              <Tooltip
-                title={
-                  axesLive
-                    ? '四个独立通道：① 接受内容 / ② 启用执行 / ③ 缺陷（只读）/ ④ waiver（只读）'
-                    : 'shadow 档：面板只读，展示 would_refuse（若切 live 会被拒在哪）'
-                }
-              >
-                <Button size="small" icon={<SettingOutlined />} onClick={() => setAxesRuleId(row.id)}>
-                  四轴
-                </Button>
-              </Tooltip>
-            )}
             {showAction && (
               <Popconfirm
                 title={
@@ -1331,11 +1237,10 @@ export default function RulesPage() {
                     : `将 ${openCount} 条未处理缺陷标记为已处理？规则已确认启用，处理后将进入「正常规则」`
                 }
                 onConfirm={async () => {
-                  const updated = await rulesApi.update(
+                  await rulesApi.update(
                     row.id,
                     needConfirm ? { status: 'confirmed', enabled: true } : { status: 'confirmed' },
                   )
-                  rememberWouldRefuse(row.id, updated.would_refuse)
                   message.success(
                     needConfirm ? '规则已确认并启用，缺陷已标记为已处理' : '缺陷已标记为已处理，规则已进入「正常规则」',
                   )
@@ -1486,38 +1391,11 @@ export default function RulesPage() {
                   ]}
                 />
 
-                {/* E6.4：live 档顶部说明（旧批量确认入口已退役；四轴逐行独立操作） */}
-                {axesLive && (
-                  <Alert
-                    type="info"
-                    showIcon
-                    data-testid="rules-axes-live-banner"
-                    style={{ marginBottom: 12 }}
-                    message="live 档：规则四轴已拆开，本页不再提供「一键确认并启用」"
-                    description="旧批量确认会一次写四轴（内容/执行/缺陷），已在 live 档退役（后端 409 batch_confirm_retired_in_live_mode）。请用每行的「四轴」分别执行 ① 接受内容 与 ② 启用执行；缺陷与 waiver 只在收件箱处置（本页只读展示）。"
-                  />
-                )}
-                {axesMode === 'shadow' && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    data-testid="rules-axes-shadow-banner"
-                    style={{ marginBottom: 12 }}
-                    message="shadow 档：旧入口仍可用（写行为与 off 一致），「四轴」面板只读"
-                    description="面板会展示 would_refuse[]：「若切到 live，这一次写会被拒绝在哪」。切档由后端 rules.lifecycle_v2_mode 决定，本页只读该事实。"
-                  />
-                )}
-
-                {/* 操作用工具栏：只要当前视图还有"未确认 / 有未处理缺陷"的规则就提供一键处理。
-                    **live 档不渲染该入口**（Q11：一次写四轴的语义已退役）。 */}
+                {/* 操作用工具栏：保留 v0.6.0 原现场，不按历史实验档位分派。 */}
                 {canManageRules && <Space style={{ marginBottom: 12 }}>
-                  {!axesLive && actionableRules.length > 0 && (
+                  {actionableRules.length > 0 && (
                     <Popconfirm
-                      title={
-                        axesMode === 'shadow'
-                          ? `确认并启用当前视图中的 ${actionableRules.length} 条规则？shadow 档写行为与 off 一致（缺陷将标记为已处理）；若切到 live，后端会拒绝其中被上报的条目`
-                          : `确认并启用当前视图中的 ${actionableRules.length} 条规则？确认即视为认可其全部缺陷，缺陷将标记为已处理，规则进入「正常规则」并参与图谱构建`
-                      }
+                      title={`确认并启用当前视图中的 ${actionableRules.length} 条规则？确认即视为认可其全部缺陷，缺陷将标记为已处理，规则进入「正常规则」并参与图谱构建`}
                       onConfirm={async () => {
                         await handleBatchConfirm(actionableRules.map((r) => r.id))
                         await load()
@@ -1562,30 +1440,24 @@ export default function RulesPage() {
                         type="warning"
                         showIcon
                         style={{ marginBottom: 12 }}
-                        message={
-                          axesLive
-                            ? `其中 ${rules.filter((r) => r.status !== 'confirmed').length} 条规则尚未接受内容（status != confirmed），不会参与图谱构建；请在每行的「四轴」里执行 ① 接受内容`
-                            : `其中 ${rules.filter((r) => r.status !== 'confirmed').length} 条规则尚未确认，不会参与图谱构建；请点击「一键确认并启用」`
-                        }
+                        message={`其中 ${rules.filter((r) => r.status !== 'confirmed').length} 条规则尚未确认，不会参与图谱构建；请点击「一键确认并启用」`}
                       />
                     )}
                   </>
                 )}
 
-                {/* 问题规则提示（分档：off/shadow 是旧口径；live 下"确认即认可缺陷"是假话） */}
+                {/* 问题规则提示 */}
                 {activeRuleFilter !== 'healthy' && activeRuleFilter !== 'all' && (
                   <Alert
                     type="warning"
                     showIcon
                     style={{ marginBottom: 12 }}
                     message={
-                      axesLive
-                        ? 'live 档：以下规则有未处理缺陷。**普通确认不再关闭缺陷**——缺陷关闭须验证通过（verified_resolved）或走带有效期的风险豁免（收件箱）；本页「缺陷」列只读。'
-                        : activeRuleFilter === 'conflict'
-                          ? '以下规则存在未处理的语义冲突，默认为禁用状态。确认即视为认可该冲突，缺陷将标记为已处理并进入「正常规则」；建议先修正规则文本再确认'
-                          : activeRuleFilter === 'info'
-                            ? '以下规则存在未处理的提示信息（不影响规则执行）。确认后提示将标记为已处理，规则进入「正常规则」'
-                            : '以下规则存在未处理的缺陷，默认为禁用状态。确认即视为认可该缺陷，缺陷将标记为已处理并进入「正常规则」，确认后的规则将参与图谱构建'
+                      activeRuleFilter === 'conflict'
+                        ? '以下规则存在未处理的语义冲突，默认为禁用状态。确认即视为认可该冲突，缺陷将标记为已处理并进入「正常规则」；建议先修正规则文本再确认'
+                        : activeRuleFilter === 'info'
+                          ? '以下规则存在未处理的提示信息（不影响规则执行）。确认后提示将标记为已处理，规则进入「正常规则」'
+                          : '以下规则存在未处理的缺陷，默认为禁用状态。确认即视为认可该缺陷，缺陷将标记为已处理并进入「正常规则」，确认后的规则将参与图谱构建'
                     }
                   />
                 )}
@@ -1603,6 +1475,13 @@ export default function RulesPage() {
                 />
               </Card>
             ),
+          },
+          {
+            key: 'findings',
+            label: '待处理问题',
+            children: currentId ? (
+              <RuleFindingPanel ruleSetId={currentId} canManage={canManageRules} />
+            ) : null,
           },
           {
             key: 'snapshots',
@@ -1706,13 +1585,8 @@ export default function RulesPage() {
                 name="enabled"
                 label="启用"
                 valuePropName="checked"
-                tooltip={
-                  axesLive
-                    ? 'live 档：执行态（轴②）不经普通写修改 —— 本字段不会随保存提交，请用「四轴」的 ② 启用执行'
-                    : undefined
-                }
               >
-                <Switch disabled={axesLive} />
+                <Switch />
               </Form.Item>
             </Col>
           </Row>
@@ -2278,27 +2152,6 @@ export default function RulesPage() {
         )}
       </Drawer>
 
-      {/* ===== E6.4：规则四轴抽屉（四行一卡，四个独立操作，**不是向导**） ===== */}
-      <Drawer
-        open={axesRule !== null}
-        onClose={() => setAxesRuleId(null)}
-        width={720}
-        destroyOnClose
-        title={axesRule ? `规则四轴 · ${axesRule.rule_code}` : '规则四轴'}
-      >
-        {axesRule && (
-          <RuleConfirmationAxes
-            rule={axesRule}
-            mode={axesMode}
-            wouldRefuse={wouldRefuseByRule[axesRule.id] ?? []}
-            publishedVersionId={defectSummaryRemote?.published_version_id ?? null}
-            publishedVersionNo={defectSummaryRemote?.published_version_no ?? null}
-            canManage={canManageRules}
-            onOpenInbox={() => navigate('/exceptions')}
-            onChanged={() => load()}
-          />
-        )}
-      </Drawer>
     </div>
   )
 }

@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
-"""规则版本 API（Task E2.7 / C5）：编译运行、Finding 处置、原子发布、版本读取与 diff。
+"""规则版本 API：编译运行、Finding 处置、原子发布、版本读取与 diff。
 
-9 个端点（§Q5 契约；权限复用既有两档：只读 ``rules.view``、写 ``rules.manage``）：
+11 个端点（权限复用既有两档：只读 ``rules.view``、写 ``rules.manage``）：
 
 1. ``POST /api/rule-sets/{id}/compilations``：起一次编译运行（202；幂等命中 ⇒ ``duplicate``）
 2. ``GET  /api/rule-compilations/{run_id}``：运行详情（阶段 / 候选计数 / 覆盖 / 开关快照）
 3. ``GET  /api/rule-compilations/{run_id}/findings``：Finding 列表（过滤 + 游标）
 4. ``POST /api/rule-findings/{finding_id}/resolve``：处置一条 Finding（人给结论，数据留痕）
 5. ``POST /api/rule-compilations/{run_id}/revalidate``：重跑确定性校验（新 attempt，不新建 run）
-6. ``POST /api/rule-compilations/{run_id}/publish``：原子发布（409 逐条不变量违例 / 503 关开关）
+6. ``POST /api/rule-compilations/{run_id}/publish``：原子发布（409 逐条不变量违例）
 7. ``GET  /api/rule-sets/{id}/versions``：版本列表
 8. ``GET  /api/rule-set-versions/{version_id}``：版本详情（``include=items``）
 9. ``GET  /api/rule-set-versions/{a}/diff/{b}``：按规则身份比对两个版本
+10. ``GET /api/rule-sets/{id}/findings``：当前规则集最新编译的问题现场
+11. ``POST /api/rule-sets/{id}/findings/bulk-resolve``：同原因显式 ID 批量处置
 
 **事务边界**：写端点恰好一次 ``db.commit()``；服务层只 ``flush``（不变量⑦）。跨租户一律
-**404**（不泄露存在性，与 ``ontology_candidates.py`` 同口径）。``rules.publish_v2_mode``
-四态（off / shadow / canary / on）在**请求入口捕获一次**开关快照后决定行为：
-``off`` ⇒ 503 且零写入；``shadow`` ⇒ 只跑预检 + 门禁（不写版本、不投影）。
+**404**（不泄露存在性，与 ``ontology_candidates.py`` 同口径）。重启产品入口固定执行最终态；
+失败版本遗留的 off/shadow/canary 配置只作为历史数据兼容，不参与行为分派。
 """
 
 from __future__ import annotations
@@ -56,6 +57,8 @@ from ..schemas.rule_publish import (
     CompilationStageOut,
     CoverageOut,
     FindingListResponse,
+    FindingBulkResolveRequest,
+    FindingBulkResolveResponse,
     FindingOut,
     FindingResolveRequest,
     FindingResolveResponse,
@@ -93,9 +96,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["规则版本"])
 
-#: 发布写入口的开关 key（E0.3 词表）。
-PUBLISH_MODE_KEY = "rules.publish_v2_mode"
-#: 编译运行（parser V2）的开关 key；``off`` ⇒ 起编译 503。
+#: 编译运行（parser V2）的历史开关 key；产品入口始终将快照收敛为 ``on``。
 PARSER_MODE_KEY = "rules.parser_v2_mode"
 #: 指标事件词表（复用 E0.1；发布自建会话写，失败只 warning）。
 METRIC_STAGE = "import"
@@ -117,6 +118,25 @@ def _flags(db: Session, ctx: AuthContext, *, rule_set_id: uuid.UUID | None = Non
     return settings_service.get_pipeline_flags(
         db, ctx.tenant.id, rule_set_id=rule_set_id
     )
+
+
+def _finalized_flags_snapshot(flags: Any, key: str) -> dict[str, object]:
+    """M6：产品主路径只有最终态；保留旧快照字段仅供历史数据兼容。"""
+
+    payload = dict(flags.to_json())
+    global_block = dict(payload.get("global") or {})
+    global_block["kill_switch"] = False
+    payload["global"] = global_block
+    modes = dict(payload.get("modes") or {})
+    modes[key] = "on"
+    payload["modes"] = modes
+    entries = dict(payload.get("flags") or {})
+    entry = dict(entries.get(key) or {})
+    entry.update({"key": key, "mode": "on", "effective": "on", "reason": "final_product_path"})
+    entries[key] = entry
+    payload["flags"] = entries
+    payload["finalized_product_path"] = True
+    return payload
 
 
 def _iso(value: Any) -> str | None:
@@ -384,17 +404,12 @@ def create_compilation(
 ) -> CompilationCreateResponse:
     """起一次编译运行：**V2 编译链路的生产入口**（`begin_compilation`）。
 
-    ``rules.parser_v2_mode=off`` ⇒ 503（零写入）；未知/停用 Skill ⇒ 400；规则集没有可用
-    来源材料 ⇒ 409。幂等键命中未终结的同配置 run ⇒ ``duplicate=true``（零新增行）。
+    产品主路径固定执行 V2 编译；未知/停用 Skill ⇒ 400；规则集没有可用来源材料 ⇒ 409。
+    幂等键命中未终结的同配置 run ⇒ ``duplicate=true``（零新增行）。
     """
 
     rule_set = _load_rule_set(db, ctx.tenant.id, rule_set_id)
     flags = _flags(db, ctx, rule_set_id=rule_set_id)
-    if flags.effective(PARSER_MODE_KEY) == "off":
-        raise HTTPException(
-            status_code=503,
-            detail={"error": "parser_v2_mode_off", "rule_set_id": str(rule_set_id)},
-        )
 
     skill_ids = [uuid.UUID(str(item)) for item in payload.skill_ids if str(item).strip()] or None
     try:
@@ -465,7 +480,7 @@ def create_compilation(
         content_hash=str(artifact.content_hash),
         file_name=artifact.file_name or "",
         source_type=artifact.source_type,
-        flags_snapshot=flags.to_json(),
+        flags_snapshot=_finalized_flags_snapshot(flags, PARSER_MODE_KEY),
         correlation_id=current_correlation_id(),
         skill_snapshot=tuple(shadow_adapter.skill_identity(skill) for skill in skills),
         validation_specs=rc.validation_specs_from_plan(plan),
@@ -474,9 +489,8 @@ def create_compilation(
     )
     capture = rc.begin_compilation(db, request)
     if capture is None:
-        # 上面已按**生效开关**拦过 off，因此这里只剩"TX1 内部失败"（begin_compilation
-        # 刻意绝不抛：离线/缺 LLM 凭据/写库异常一律返回 None）。报 503 会把"没凭据"
-        # 说成"开关关着"，运维会查错方向 —— 如实 500 并说明。
+        # TX1 内部失败（begin_compilation 刻意绝不抛）：离线、缺 LLM 凭据或写库异常
+        # 一律返回 None。产品入口没有 off 分支，因此如实返回 500。
         db.rollback()
         logger.error(
             "编译初始化失败（TX1 返回 None）: rule_set=%s parser_mode=%s",
@@ -672,6 +686,218 @@ def list_compilation_findings(
         next_cursor=next_cursor,
         total=total,
         truncated=truncated,
+    )
+
+
+# ============================================================================
+# M5/M6：规则现场的条件筛选 + 批量处置（严格 rule_set_id 边界）
+# ============================================================================
+
+
+def _latest_run_for_rule_set(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID
+) -> RuleCompilationRun | None:
+    return db.execute(
+        select(RuleCompilationRun)
+        .where(
+            RuleCompilationRun.tenant_id == tenant_id,
+            RuleCompilationRun.rule_set_id == rule_set_id,
+        )
+        .order_by(RuleCompilationRun.created_at.desc(), RuleCompilationRun.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _finding_facets(
+    db: Session, *, tenant_id: uuid.UUID, rule_set_id: uuid.UUID, run_id: uuid.UUID
+) -> dict[str, dict[str, int]]:
+    facets: dict[str, dict[str, int]] = {"status": {}, "type": {}, "reason_code": {}}
+    for field_name, column in (
+        ("status", RuleFinding.status),
+        ("type", RuleFinding.type),
+        ("reason_code", RuleFinding.reason_code),
+    ):
+        rows = db.execute(
+            select(column, func.count())
+            .where(
+                RuleFinding.tenant_id == tenant_id,
+                RuleFinding.rule_set_id == rule_set_id,
+                RuleFinding.run_id == run_id,
+            )
+            .group_by(column)
+            .order_by(column.asc())
+        ).all()
+        facets[field_name] = {str(value): int(count) for value, count in rows}
+    return facets
+
+
+@router.get("/api/rule-sets/{rule_set_id}/findings", response_model=FindingListResponse)
+def list_rule_set_findings(
+    rule_set_id: uuid.UUID,
+    status: str | None = Query(default=None),
+    type: str | None = Query(default=None),  # noqa: A002
+    reason_code: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=MAX_FINDINGS_LIMIT),
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.view")),
+) -> FindingListResponse:
+    """当前规则集最新编译的 Finding；绝不跨规则集聚合或计数。"""
+
+    _load_rule_set(db, ctx.tenant.id, rule_set_id)
+    run = _latest_run_for_rule_set(
+        db, tenant_id=ctx.tenant.id, rule_set_id=rule_set_id
+    )
+    if run is None:
+        return FindingListResponse(
+            rule_set_id=str(rule_set_id),
+            facets={"status": {}, "type": {}, "reason_code": {}},
+        )
+    conditions = [
+        RuleFinding.tenant_id == ctx.tenant.id,
+        RuleFinding.rule_set_id == rule_set_id,
+        RuleFinding.run_id == run.id,
+    ]
+    if status:
+        conditions.append(RuleFinding.status == status)
+    if type:
+        conditions.append(RuleFinding.type == type)
+    if reason_code:
+        conditions.append(RuleFinding.reason_code == reason_code)
+    stmt = select(RuleFinding).where(*conditions)
+    total = int(
+        db.execute(select(func.count()).select_from(RuleFinding).where(*conditions)).scalar_one()
+    )
+    rows = list(
+        db.execute(
+            stmt.order_by(RuleFinding.created_at.asc(), RuleFinding.id.asc()).limit(limit + 1)
+        ).scalars()
+    )
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    return FindingListResponse(
+        items=[
+            FindingOut(
+                id=str(row.id),
+                type=row.type,
+                severity=row.severity,
+                blocking=bool(row.blocking),
+                status=row.status,
+                reason_code=row.reason_code,
+                target_kind=row.target_kind,
+                target_ref=row.target_ref,
+                candidate_id=str(row.candidate_id) if row.candidate_id else None,
+                cluster_key=row.cluster_key,
+                impact=dict(row.impact or {}),
+                reopen_count=int(row.reopen_count or 0),
+                attempt_count=int(row.attempt_count or 0),
+                created_at=_iso(row.created_at),
+                updated_at=_iso(row.updated_at),
+                resolved_at=_iso(row.resolved_at),
+            )
+            for row in rows
+        ],
+        total=total,
+        truncated=truncated,
+        run_id=str(run.id),
+        rule_set_id=str(rule_set_id),
+        facets=_finding_facets(
+            db,
+            tenant_id=ctx.tenant.id,
+            rule_set_id=rule_set_id,
+            run_id=run.id,
+        ),
+    )
+
+
+@router.post(
+    "/api/rule-sets/{rule_set_id}/findings/bulk-resolve",
+    response_model=FindingBulkResolveResponse,
+)
+def bulk_resolve_rule_set_findings(
+    rule_set_id: uuid.UUID,
+    payload: FindingBulkResolveRequest,
+    db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(require_permission("rules.manage")),
+) -> FindingBulkResolveResponse:
+    """在原规则现场一次处置筛选后的同类 Finding；任一不符则零写入。"""
+
+    _load_rule_set(db, ctx.tenant.id, rule_set_id)
+    try:
+        finding_ids = [uuid.UUID(item) for item in payload.finding_ids]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="finding_ids 必须是 UUID") from exc
+    run = _latest_run_for_rule_set(
+        db, tenant_id=ctx.tenant.id, rule_set_id=rule_set_id
+    )
+    if run is None:
+        raise HTTPException(status_code=409, detail={"error": "compilation_run_missing"})
+    rows = list(
+        db.execute(
+            select(RuleFinding)
+            .where(
+                RuleFinding.tenant_id == ctx.tenant.id,
+                RuleFinding.rule_set_id == rule_set_id,
+                RuleFinding.id.in_(finding_ids),
+            )
+            .with_for_update()
+        ).scalars()
+    )
+    by_id = {row.id: row for row in rows}
+    missing = [str(item) for item in finding_ids if item not in by_id]
+    stale = [str(row.id) for row in rows if row.run_id != run.id]
+    allowed_filters = {"status", "type", "reason_code"}
+    invalid_filters = sorted(set(payload.filters) - allowed_filters)
+    mixed_reasons = sorted({str(row.reason_code) for row in rows}) if len(rows) > 1 else []
+    if len(mixed_reasons) <= 1:
+        mixed_reasons = []
+    mismatched = [
+        str(row.id)
+        for row in rows
+        if any(str(getattr(row, key)) != value for key, value in payload.filters.items())
+    ] if not invalid_filters else []
+    if missing or stale or invalid_filters or mixed_reasons or mismatched:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "bulk_precondition_failed",
+                "missing": missing,
+                "stale_run": stale,
+                "invalid_filters": invalid_filters,
+                "mixed_reasons": mixed_reasons,
+                "filter_mismatch": mismatched,
+            },
+        )
+    resolver_id = str(getattr(ctx.user, "email_normalized", "") or ctx.user.id)[:128]
+    rationale = RationaleSpec(
+        summary="规则现场按已展示筛选条件执行批量处置；无需用户补充额外理由",
+        decided_by="human",
+    )
+    resolved_ids: list[str] = []
+    try:
+        for finding_id in finding_ids:
+            result = lcs.resolve_finding(
+                db,
+                tenant_id=ctx.tenant.id,
+                finding_id=finding_id,
+                action=payload.action,
+                rationale=rationale,
+                resolver_type="human",
+                resolver_id=resolver_id,
+                actor_user_id=ctx.user.id,
+                blocking_policy=lcs.BLOCKING_POLICY_ALLOW,
+            )
+            resolved_ids.append(str(result.finding_id))
+        db.commit()
+    except (lcs.LifecycleValidationError, lcs.IllegalStateTransition, lcs.ConcurrentStateChange) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=_lifecycle_error_detail(exc)) from exc
+    return FindingBulkResolveResponse(
+        rule_set_id=str(rule_set_id),
+        run_id=str(run.id),
+        action=payload.action,
+        resolved=len(resolved_ids),
+        finding_ids=resolved_ids,
     )
 
 
@@ -890,30 +1116,17 @@ def publish_compilation(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> Any:
-    """原子发布（一次事务＝一次 commit）。四态开关在此**一次**判定。"""
+    """原子发布（一次事务＝一次 commit）；产品入口只有最终发布态。"""
 
     run = _load_run(db, ctx.tenant.id, run_id)
-    flags = _flags(db, ctx, rule_set_id=run.rule_set_id)
-    mode = flags.effective(PUBLISH_MODE_KEY)
     correlation_id = current_correlation_id()
-    if mode == "off":
-        db.rollback()
-        raise HTTPException(
-            status_code=503,
-            detail=_publish_error_detail(
-                "publish_v2_mode_off",
-                run_id=str(run.id),
-                rule_set_id=str(run.rule_set_id),
-                flags_snapshot_hash=flags.snapshot_hash,
-            ),
-        )
     try:
         outcome = pub.publish_run(
             db,
             tenant_id=ctx.tenant.id,
             rule_set_id=run.rule_set_id,
             run_id=run.id,
-            mode="shadow" if mode == "shadow" else "on",
+            mode="on",
             label=payload.label,
             actor=str(getattr(ctx.user, "email_normalized", "") or ctx.user.id),
             actor_user_id=ctx.user.id,

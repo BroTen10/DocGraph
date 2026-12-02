@@ -2037,6 +2037,47 @@ export interface KnowledgeMutationResponse {
 }
 
 // ---------------------------------------------------------------------------
+// v0.6.1 M5/M6：规则现场 Finding（当前 rule_set 最新编译，禁止跨集聚合）
+// ---------------------------------------------------------------------------
+
+export interface RuleFindingItem {
+  id: string
+  type: string
+  severity: string
+  blocking: boolean
+  status: string
+  reason_code: string
+  target_kind: string
+  target_ref: string
+  candidate_id: string | null
+  cluster_key: string | null
+  impact: Record<string, unknown>
+  reopen_count: number
+  attempt_count: number
+  created_at: string | null
+  updated_at: string | null
+  resolved_at: string | null
+}
+
+export interface RuleFindingListResponse {
+  items: RuleFindingItem[]
+  next_cursor: string | null
+  total: number
+  truncated: boolean
+  run_id: string | null
+  rule_set_id: string | null
+  facets: Record<'status' | 'type' | 'reason_code', Record<string, number>>
+}
+
+export interface RuleFindingBulkResolveResponse {
+  rule_set_id: string
+  run_id: string
+  action: string
+  resolved: number
+  finding_ids: string[]
+}
+
+// ---------------------------------------------------------------------------
 // Task E7.4 契约守卫（**独立于 `RULE_TYPE_KEY_GUARDS` 的 11**：不动既有的）
 // ---------------------------------------------------------------------------
 

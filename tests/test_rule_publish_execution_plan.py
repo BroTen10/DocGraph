@@ -713,10 +713,10 @@ class CountingNeo4jClient:
         )
 
 
-def test_publish_off_writes_zero_plan_rows_and_zero_neo4j_calls(
+def test_product_publish_ignores_retired_off_mode(
     api_client, api_admin, monkeypatch
 ) -> None:
-    """``publish_v2_mode=off``：**零计划行、零 Neo4j 调用**（并有 on 档对照证明计数器有效）。"""
+    """M6：产品发布入口忽略旧 off 档，仍真实发布并生成执行计划。"""
 
     from app import neo4j_client as neo4j_mod
 
@@ -735,7 +735,7 @@ def test_publish_off_writes_zero_plan_rows_and_zero_neo4j_calls(
     assert len(client.calls) == 1
     baseline_calls = len(client.calls)
 
-    # ---- off 档：路由在**进入发布事务之前**返回 503 ⇒ 零写入、零外部 I/O ----
+    # ---- 旧 off 设置不再控制产品入口 ----
     set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "off"})
     off = compile_spec(spec=RULE_SPEC, tenant_id=api_admin.tenant_id)
     promote_ontology(api_admin.tenant_id, off.outcome.run_id)
@@ -744,11 +744,11 @@ def test_publish_off_writes_zero_plan_rows_and_zero_neo4j_calls(
         headers=auth_headers(api_client, api_admin),
         json={},
     )
-    assert off_response.status_code == 503, off_response.text
-    assert off_response.json()["detail"]["error"] == "publish_v2_mode_off"
-    assert len(client.calls) == baseline_calls  # 一次都没多
-    assert version_rows(off.tenant_id, off.rule_set_id) == []
-    assert plan_rows(off.tenant_id, rule_set_id=off.rule_set_id) == []
+    assert off_response.status_code == 200, off_response.text
+    assert off_response.json()["status"] == "published"
+    assert len(client.calls) == baseline_calls + 1
+    assert len(version_rows(off.tenant_id, off.rule_set_id)) == 1
+    assert len(plan_rows(off.tenant_id, rule_set_id=off.rule_set_id)) == 1
     # 结构性证据：发布服务源码里**没有**任何 Neo4j 调用点（事务内零外部 I/O）
     source = (_SERVICES_DIR / "rule_publish_service.py").read_text(encoding="utf-8")
     assert "write_rule_graph" not in source
@@ -1094,10 +1094,10 @@ def test_post_publish_survives_shadow_projection_entry_failure(
     assert len(plan_rows(api_admin.tenant_id, rule_set_id=compiled.rule_set_id)) == 1
 
 
-def test_post_publish_shadow_mode_skips_projection_with_zero_calls(
+def test_product_publish_ignores_retired_shadow_mode(
     api_client, api_admin, monkeypatch
 ) -> None:
-    """shadow 档不写版本 ⇒ ``skipped`` 且**零客户端调用**。"""
+    """M6：产品发布入口忽略旧 shadow 档并形成最终版本与计划。"""
 
     from app import neo4j_client as neo4j_mod
 
@@ -1114,12 +1114,12 @@ def test_post_publish_shadow_mode_skips_projection_with_zero_calls(
         )
         assert response.status_code == 200, response.text
         body = response.json()
-        assert body.get("shadow") is True
-        assert body["shadow_projection"]["status"] == "skipped"
-        assert body["shadow_projection"]["reason_code"] == "shadow_publish_no_version"
-        assert client.calls == []
-        assert version_rows(api_admin.tenant_id, compiled.rule_set_id) == []
-        assert plan_rows(api_admin.tenant_id, rule_set_id=compiled.rule_set_id) == []
+        assert "shadow" not in body
+        assert body["status"] == "published"
+        assert body["shadow_projection"]["status"] == "projected"
+        assert len(client.calls) == 1
+        assert len(version_rows(api_admin.tenant_id, compiled.rule_set_id)) == 1
+        assert len(plan_rows(api_admin.tenant_id, rule_set_id=compiled.rule_set_id)) == 1
     finally:
         set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on"})
 

@@ -1833,22 +1833,24 @@ def test_post_compilations_creates_run_and_is_idempotent(api_client, api_admin, 
     assert uuid.UUID(again.json()["run_id"]) == new_run_id  # 命中同一幂等键的未终结 run
 
 
-def test_post_compilations_off_returns_503(api_client, api_admin, monkeypatch) -> None:
+def test_post_compilations_ignores_retired_mode_knob(api_client, api_admin, monkeypatch) -> None:
     from app.routers import rule_versions
 
     monkeypatch.setattr(rule_versions, "COMPILATION_RUNNER", lambda capture: None)
     env = api_run(tenant_id=api_admin.tenant_id)
     set_settings(api_admin.tenant_id, {PARSER_MODE_KEY: "off"})
     try:
-        before = table_counts(api_admin.tenant_id)
         response = api_client.post(
             f"/api/rule-sets/{env.rule_set_id}/compilations",
             headers=auth_headers(api_client, api_admin),
-            json={},
+            json={"force": True},
         )
-        assert response.status_code == 503
-        assert response.json()["detail"]["error"] == "parser_v2_mode_off"
-        assert diff_counts(before, table_counts(api_admin.tenant_id)) == {}
+        assert response.status_code == 202, response.text
+        run_id = uuid.UUID(response.json()["run_id"])
+        with session_for(api_admin.tenant_id) as db:
+            snapshot = db.get(RuleCompilationRun, run_id).feature_flags_snapshot
+            assert snapshot["finalized_product_path"] is True
+            assert snapshot["flags"][PARSER_MODE_KEY]["effective"] == "on"
     finally:
         set_settings(api_admin.tenant_id, {PARSER_MODE_KEY: "on"})
 
@@ -1968,6 +1970,135 @@ def test_get_compilation_findings_filters_and_pagination(api_client, api_admin) 
         params={"cursor": "not-a-cursor"},
     )
     assert bad.status_code == 422
+
+
+def test_rule_set_finding_filters_and_bulk_resolution_are_strictly_isolated(
+    api_client, api_admin
+) -> None:
+    env = api_run(tenant_id=api_admin.tenant_id)
+    foreign = api_run(tenant_id=api_admin.tenant_id)
+    with session_for(api_admin.tenant_id) as db:
+        from app.models import RuleSet
+
+        rule_set = db.get(RuleSet, env.rule_set_id)
+        run = db.get(RuleCompilationRun, env.run_id)
+        local = [
+            make_finding(
+                db,
+                rule_set,
+                run,
+                finding_type="uncertainty",
+                reason_code="same_semantic_gap",
+                blocking=True,
+                status="open",
+                target_ref=f"local-{index}",
+            )
+            for index in range(2)
+        ]
+        other_local = make_finding(
+            db,
+            rule_set,
+            run,
+            finding_type="uncertainty",
+            reason_code="ambiguous_scope",
+            blocking=True,
+            status="open",
+            target_ref="local-other-reason",
+        )
+        foreign_set = db.get(RuleSet, foreign.rule_set_id)
+        foreign_run = db.get(RuleCompilationRun, foreign.run_id)
+        foreign_finding = make_finding(
+            db,
+            foreign_set,
+            foreign_run,
+            finding_type="uncertainty",
+            reason_code="same_semantic_gap",
+            blocking=True,
+            status="open",
+            target_ref="foreign",
+        )
+        db.commit()
+        local_ids = [str(item.id) for item in local]
+        other_local_id = str(other_local.id)
+        foreign_id = str(foreign_finding.id)
+
+    headers = auth_headers(api_client, api_admin)
+    listed = api_client.get(
+        f"/api/rule-sets/{env.rule_set_id}/findings",
+        headers=headers,
+        params={"status": "open", "type": "uncertainty", "reason_code": "same_semantic_gap"},
+    )
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["rule_set_id"] == str(env.rule_set_id)
+    assert body["run_id"] == str(env.run_id)
+    assert set(local_ids).issubset({item["id"] for item in body["items"]})
+    assert foreign_id not in {item["id"] for item in body["items"]}
+    assert body["facets"]["reason_code"]["same_semantic_gap"] == 2
+
+    limited = api_client.get(
+        f"/api/rule-sets/{env.rule_set_id}/findings",
+        headers=headers,
+        params={
+            "status": "open",
+            "type": "uncertainty",
+            "reason_code": "same_semantic_gap",
+            "limit": 1,
+        },
+    )
+    assert limited.status_code == 200, limited.text
+    assert len(limited.json()["items"]) == 1
+    assert limited.json()["total"] == 2
+    assert limited.json()["truncated"] is True
+
+    cross = api_client.post(
+        f"/api/rule-sets/{env.rule_set_id}/findings/bulk-resolve",
+        headers=headers,
+        json={
+            "finding_ids": [local_ids[0], foreign_id],
+            "action": "reject",
+            "filters": {"status": "open", "reason_code": "same_semantic_gap"},
+        },
+    )
+    assert cross.status_code == 409
+    with session_for(api_admin.tenant_id) as db:
+        assert db.get(RuleFinding, uuid.UUID(local_ids[0])).status == "open"
+
+    mixed = api_client.post(
+        f"/api/rule-sets/{env.rule_set_id}/findings/bulk-resolve",
+        headers=headers,
+        json={
+            "finding_ids": [local_ids[0], other_local_id],
+            "action": "reject",
+            "filters": {"status": "open", "type": "uncertainty"},
+        },
+    )
+    assert mixed.status_code == 409
+    assert mixed.json()["detail"]["mixed_reasons"] == [
+        "ambiguous_scope",
+        "same_semantic_gap",
+    ]
+
+    resolved = api_client.post(
+        f"/api/rule-sets/{env.rule_set_id}/findings/bulk-resolve",
+        headers=headers,
+        json={
+            "finding_ids": local_ids,
+            "action": "reject",
+            "filters": {
+                "status": "open",
+                "type": "uncertainty",
+                "reason_code": "same_semantic_gap",
+            },
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["resolved"] == 2
+    with session_for(api_admin.tenant_id) as db:
+        assert {
+            db.get(RuleFinding, uuid.UUID(item)).status for item in local_ids
+        } == {"rejected"}
+        assert db.get(RuleFinding, uuid.UUID(foreign_id)).status == "open"
 
 
 # ---------------------------------------------------------------- ④ resolve
@@ -2157,30 +2288,27 @@ def test_post_publish_rejected_returns_per_invariant_violations(api_client, api_
         assert db.get(RuleCompilationRun, env.run_id).status == "resolving"
 
 
-def test_post_publish_off_returns_503_and_writes_nothing(api_client, api_admin) -> None:
+def test_post_publish_ignores_retired_off_mode(api_client, api_admin) -> None:
     env = api_run(tenant_id=api_admin.tenant_id)
     set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "off"})
     try:
-        before = table_counts(api_admin.tenant_id)
         response = api_client.post(
             f"/api/rule-compilations/{env.run_id}/publish",
             headers=auth_headers(api_client, api_admin),
             json={},
         )
-        assert response.status_code == 503
-        assert response.json()["detail"]["error"] == "publish_v2_mode_off"
-        assert diff_counts(before, table_counts(api_admin.tenant_id)) == {}
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "published"
     finally:
         set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on"})
 
 
-def test_post_publish_shadow_writes_no_version_and_returns_would_publish(
+def test_post_publish_ignores_retired_shadow_mode(
     api_client, api_admin
 ) -> None:
     env = api_run(tenant_id=api_admin.tenant_id)
     set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "shadow"})
     try:
-        before = table_counts(api_admin.tenant_id)
         response = api_client.post(
             f"/api/rule-compilations/{env.run_id}/publish",
             headers=auth_headers(api_client, api_admin),
@@ -2188,57 +2316,37 @@ def test_post_publish_shadow_writes_no_version_and_returns_would_publish(
         )
         assert response.status_code == 200, response.text
         body = response.json()
-        assert body["shadow"] is True and body["would_publish"] is True
-        assert body["violations"] == []
-        after = table_counts(api_admin.tenant_id)
-        drifted = diff_counts(before, after)
-        # shadow 只允许写"指标事件"（自建会话）；版本/投影/规则一律零写入
-        assert set(drifted) <= {"refactor_metric_events"}, drifted
+        assert body["status"] == "published"
+        assert "shadow" not in body
         with session_for(api_admin.tenant_id) as db:
-            assert (
+            assert len(
                 db.execute(
-                    select(RuleSetVersion).where(
-                        RuleSetVersion.rule_set_id == env.rule_set_id
-                    )
-                )
-                .scalars()
-                .all()
-                == []
-            )
+                    select(RuleSetVersion).where(RuleSetVersion.rule_set_id == env.rule_set_id)
+                ).scalars().all()
+            ) == 1
     finally:
         set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on"})
 
 
-def test_post_publish_canary_uses_stable_tenant_bucket(api_client, api_admin) -> None:
+def test_post_publish_ignores_retired_canary_bucket(api_client, api_admin) -> None:
     env = api_run(tenant_id=api_admin.tenant_id)
     set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "canary", "pipeline.canary_percent": 0})
     try:
-        zero = api_client.post(
+        response = api_client.post(
             f"/api/rule-compilations/{env.run_id}/publish",
             headers=auth_headers(api_client, api_admin),
             json={},
         )
-        assert zero.status_code == 503
-        # 稳定分桶：同一租户在 0% 下若干次都恒定 miss
-        for _ in range(3):
-            again = api_client.post(
-                f"/api/rule-compilations/{env.run_id}/publish",
-                headers=auth_headers(api_client, api_admin),
-                json={},
-            )
-            assert again.status_code == 503
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "published"
         with session_for(api_admin.tenant_id) as db:
-            assert db.get(RuleCompilationRun, env.run_id).status == "resolving"
+            assert len(
+                db.execute(
+                    select(RuleSetVersion).where(RuleSetVersion.rule_set_id == env.rule_set_id)
+                ).scalars().all()
+            ) == 1
     finally:
-        set_settings(api_admin.tenant_id, {"pipeline.canary_percent": 100})
-    hundred = api_client.post(
-        f"/api/rule-compilations/{env.run_id}/publish",
-        headers=auth_headers(api_client, api_admin),
-        json={},
-    )
-    assert hundred.status_code == 200, hundred.text
-    assert hundred.json()["status"] == "published"
-    set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on", "pipeline.canary_percent": 0})
+        set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on", "pipeline.canary_percent": 0})
 
 
 # ---------------------------------------------------------------- ⑦⑧⑨ 版本读侧

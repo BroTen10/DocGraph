@@ -2303,7 +2303,11 @@ CALL_SITE_REGISTRY: dict[tuple[str, str], list[str]] = {
     ],
     ("services/rule_conflict_detector.py", "resolve_defects"): ["allow_blocking=default"],
     # ⑤-b：两个**用户面**入口必须在 live 档传 ``blocking_policy``；内部链路用默认 allow
-    ("routers/rule_versions.py", "resolve_finding"): ["blocking_policy=arg"],
+    # 单条处置与 M5 原现场批量处置都显式传入 blocking policy。
+    ("routers/rule_versions.py", "resolve_finding"): [
+        "blocking_policy=arg",
+        "blocking_policy=arg",
+    ],
     ("services/exception_inbox_service.py", "resolve_finding"): ["blocking_policy=arg"],
     ("services/ontology_resolver.py", "resolve_finding"): ["blocking_policy=default"],
     # ④：waiver 的唯一写入口在收件箱（live 档必传 mode 以强制第 5 要素）

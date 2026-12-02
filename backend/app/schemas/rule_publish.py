@@ -30,6 +30,8 @@ __all__ = [
     "CompilationStageOut",
     "CoverageOut",
     "FindingListResponse",
+    "FindingBulkResolveRequest",
+    "FindingBulkResolveResponse",
     "FindingOut",
     "FindingResolveRequest",
     "FindingResolveResponse",
@@ -163,6 +165,37 @@ class FindingListResponse(BaseModel):
     next_cursor: str | None = None
     total: int = 0
     truncated: bool = False
+    run_id: str | None = None
+    rule_set_id: str | None = None
+    facets: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+
+class FindingBulkResolveRequest(BaseModel):
+    """规则现场批量处置；筛选条件只用于服务端重验与审计，不代替显式 ID。"""
+
+    model_config = _STRICT
+
+    finding_ids: list[str] = Field(min_length=1, max_length=200)
+    action: Literal["accept_auto_fix", "reject"]
+    filters: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("finding_ids")
+    @classmethod
+    def _finding_ids(cls, value: list[str]) -> list[str]:
+        normalized = list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
+        if not normalized:
+            raise ValueError("finding_ids 不得为空")
+        if len(normalized) != len(value):
+            raise ValueError("finding_ids 不得包含空值或重复值")
+        return normalized
+
+
+class FindingBulkResolveResponse(BaseModel):
+    rule_set_id: str
+    run_id: str
+    action: str
+    resolved: int
+    finding_ids: list[str] = Field(default_factory=list)
 
 
 class FindingResolveRequest(BaseModel):
