@@ -767,6 +767,25 @@ def test_13_below_floor_becomes_provisional_and_creates_no_pending_review(world:
     assert pending_review_count(tenant) == 0
 
 
+def test_13b_live_exact_match_activates_legacy_pending_row(world: World) -> None:
+    """旧导入器先建同名 pending 时，live 本体路径应收敛它而不是制造假冲突。"""
+
+    require_db()
+    tenant = rcw.new_tenant("e26-pending-exact")
+    add_doc_type(tenant, "pending_exact", status="pending_review")
+
+    outcome = resolve_once(tenant, [observe("pending_exact", source_kind="compiler_ast")])
+
+    assert outcome.promoted == 1 and outcome.escalated == 0
+    assert candidate_rows(tenant)[0].status == "active"
+    assert registry_rows(tenant, "pending_exact")[0].status == "active"
+    assert pending_review_count(tenant) == 0
+
+    repeated = resolve_once(tenant, [observe("pending_exact", source_kind="compiler_ast")])
+    assert repeated.promoted == 1 and repeated.provisional == 0
+    assert candidate_rows(tenant)[0].status == "active"
+
+
 def test_14_provisional_promotes_after_observations_and_distinct_sources(world: World) -> None:
     require_db()
     tenant = rcw.new_tenant("e26-promote")

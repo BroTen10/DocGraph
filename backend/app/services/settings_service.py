@@ -30,7 +30,7 @@ import math
 import re
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -1739,6 +1739,52 @@ class PipelineFlagsSnapshot:
             rule_set_allowlists={key: () for key in RULE_SET_ALLOWLIST_KEYS},
             flags=MappingProxyType(flags),
         )
+
+
+def finalized_product_flags_snapshot(
+    flags: PipelineFlagsSnapshot,
+    key: str,
+) -> dict[str, object]:
+    """把一个历史四态快照收敛成指定产品主路径的最终 ``on`` 状态。
+
+    v0.6.1 重启不再把 off/shadow/canary 暴露为产品行为，但数据库里仍可能留有旧
+    配置。入口在启动异步任务前调用本函数，确保导入、编译等同一条真实流程不会因
+    历史实验配置发生分叉；原始设置本身不被改写，历史运行快照仍可读取。
+    """
+
+    payload = finalized_product_flags(flags, key).to_json()
+    payload["finalized_product_path"] = True
+    return payload
+
+
+def finalized_product_flags(
+    flags: PipelineFlagsSnapshot,
+    *keys: str,
+) -> PipelineFlagsSnapshot:
+    """返回指定主路径均为 ``on`` 的不可变快照，供需要对象接口的任务入口使用。"""
+
+    unknown = [key for key in keys if key not in MODE_KEYS]
+    if unknown:
+        raise ValueError(f"unknown pipeline mode keys: {unknown}")
+    entries = dict(flags.flags)
+    for key in keys:
+        current = flags.flag(key)
+        entries[key] = replace(
+            current,
+            mode=MODE_ON,
+            effective=MODE_ON,
+            reason="final_product_path",
+        )
+    updated = replace(
+        flags,
+        kill_switch=False,
+        flags=MappingProxyType(entries),
+    )
+    hash_payload = updated.to_json()
+    hash_payload.pop("config_hash", None)
+    hash_payload.pop("snapshot_hash", None)
+    digest = _sha256_json(hash_payload)
+    return replace(updated, config_hash=digest, snapshot_hash=digest)
 
 
 def get_pipeline_flags(

@@ -243,6 +243,15 @@ def start_review(
     # 读取既作为任务启动上下文、也作为版本固定（pin）的开关来源（R-o3：修掉未传 rule_set_id
     # 导致"规则集白名单永不命中"的既有缺陷），并与任务行同一次 commit 落库。
     flags = get_pipeline_flags(db, tenant_id, rule_set_id=contract.rule_set_id)
+    # v0.6.1 最终产品入口固定使用版本 pin + 版本图读径，不再让历史 off/shadow/canary
+    # 配置把已发布版本静默降回 legacy 审查。
+    from .settings_service import finalized_product_flags
+
+    flags = finalized_product_flags(
+        flags,
+        "review.version_pinned_mode",
+        "graph.projection_v2_mode",
+    )
     flags_snapshot, pipeline_version = capture_task_context(
         db, tenant_id, "review", rule_set_id=contract.rule_set_id, snapshot=flags
     )
@@ -805,30 +814,10 @@ def _run_review_pipeline(
         results.extend(results_from_graph)
         checks_source = "graph"
     elif pinned:
-        # R-check 的**替代方案**（E3.3 审查修复，理由见报告）：
-        #
-        # pinned 档的确定性层就是**版本图**。旧 4 类检查按 ``(doc_type, check_category)``
-        # 取规则，而版本视图的 ``check_category`` 依 ``rule_projection`` 的设计**恒为 None**
-        # （E3.1/E2.7 裁决：类别不是事实源）⇒ 旧检查拿不到任何"版本规则"绑定，只能退化成
-        # 无规则（``rule=None``）的硬编码业务分支：`_check_completeness` 直接 0 条，
-        # 印章/准确性/时间逻辑产出**不带规则**的结论。那就是"静默少审"——pinned 任务会
-        # 显示 completed 而确定性检查实际上没有按版本规则跑。
-        #
-        # 因此这里**显式失败**（零结果行、零 live 回退），而不是留一个空跑分支：
-        # 版本图读不出结果时，宁可让运维看到明确的失败原因，也不给一份"看起来审过了"的报告。
-        raise review_version_pin.ReviewVersionError(
-            "固定版本的图谱未能产出任何确定性结论（旧 4 类检查无法以版本规则绑定运行）",
-            code=review_version_pin.REASON_CHECKS_UNAVAILABLE,
-            details={
-                "version_id": str(pin.version_id) if pin.version_id else None,
-                "graph_id": pinned_graph_id,
-                "compat_edge_count": int(
-                    graph_after_rebuild.compat_edge_count
-                    if graph_after_rebuild is not None
-                    else (pin.graph.compat_edge_count if pin.graph is not None else 0)
-                ),
-            },
-        )
+        # v0.6.1 主路径允许“有执行计划、无 legacy 兼容边”的版本图。旧图消费者在这种
+        # 图上返回空结果时，不回退 live 规则，也不调用按检查类别分派的旧四类硬编码；
+        # 继续交给下方统一判定，让 LLM 读取固定版本启用成员与证据包形成可验证结论。
+        checks_source = "version_plan_unified_judge"
     else:
         # legacy 档：live enabled 规则 + 旧 4 类检查（今天的行为，逐字节不变）
         rules_by_key: dict[tuple[str, str], list[Rule]] = {}

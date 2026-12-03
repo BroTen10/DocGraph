@@ -21,6 +21,7 @@ from ..schemas.rule import RuleImportResponse
 from ..services import (
     graph_builder_service,
     graph_build_progress,
+    settings_service,
     rule_service,
     rule_import_task,
     versioned_graph_service,
@@ -173,6 +174,12 @@ async def import_rules_from_document(
             ctx.tenant.id,
             ctx.user.id,
             file.filename,
+            feature_flags_snapshot=settings_service.finalized_product_flags_snapshot(
+                settings_service.get_pipeline_flags(
+                    db, ctx.tenant.id, rule_set_id=rule_set_id
+                ),
+                "rules.parser_v2_mode",
+            ),
         )
 
         import threading

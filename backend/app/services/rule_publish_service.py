@@ -680,6 +680,55 @@ def _leaf_members(
             )
         )
 
+    # 本体问题与其它候选局部 Finding 采用同一“坏候选隔离”边界：确定性叶子引用
+    # provisional / unresolved / collision ref 时，禁用该叶子，而不是把可用子集整批拦住。
+    # 发布门随后仍按 enabled 子集复核，形成 fail-closed 的双重检查。
+    from ..models import OntologyCandidate
+    from .ontology_resolver import ast_object_refs, fold_name
+
+    ontology_rows = list(
+        db.execute(
+            select(OntologyCandidate).where(
+                OntologyCandidate.tenant_id == tenant_id,
+                OntologyCandidate.last_run_id == run_id,
+            )
+        ).scalars()
+    )
+    ontology_status = {
+        (row.kind, fold_name(row.owner_name), fold_name(row.observed_name)): str(row.status)
+        for row in ontology_rows
+    }
+    resolved_ontology_statuses = {"matched_existing", "active", "merged", "new"}
+    for row in rows:
+        outcome = outcomes[row.id]
+        if not outcome.enabled:
+            continue
+        ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        reason_codes: list[str] = []
+        for object_type, field_name in ast_object_refs(ast):
+            refs = [("doc_type", "", fold_name(object_type))]
+            if field_name:
+                refs.append(("field", fold_name(object_type), fold_name(field_name)))
+            for ref in refs:
+                status = ontology_status.get(ref)
+                if status in resolved_ontology_statuses or status is None:
+                    continue
+                reason_codes.append(
+                    "ontology_ref_escalated"
+                    if status == "escalated_collision"
+                    else "ontology_ref_provisional_deterministic"
+                    if status == "provisional_active"
+                    else "ontology_ref_unresolved"
+                )
+        if reason_codes:
+            outcomes[row.id] = replace(
+                outcome,
+                disposition="disabled",
+                reason_codes=tuple(
+                    dict.fromkeys((*outcome.reason_codes, *reason_codes))
+                ),
+            )
+
     # 组语义不能通过删掉坏成员来猜：任一成员禁用时，整组叶子候选禁用。
     group_rows: dict[str, list[CandidateRuleRevision]] = {}
     for row in rows:
@@ -688,6 +737,10 @@ def _leaf_members(
         if group_id:
             group_rows.setdefault(group_id, []).append(row)
     for group_id, grouped in group_rows.items():
+        # 未拆分的原子候选也会携带来源 group_id；单叶子不是组合规则，不应因
+        # “组成员不足”被误判为坏规则。只有真实多成员组才做整组一致性处置。
+        if len(grouped) == 1:
+            continue
         asts = [
             row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
             for row in grouped
@@ -716,6 +769,25 @@ def _leaf_members(
                 outcome,
                 disposition="disabled",
                 reason_codes=reasons,
+            )
+
+    # atomic_id 是版本内唯一身份。LLM 偶发给两个叶子同一身份时，稳定保留排序最前的
+    # 可用候选，其余作为局部重复禁用；不允许重复身份穿透到版本快照。
+    enabled_by_atomic: dict[str, list[CandidateRuleRevision]] = {}
+    for row in rows:
+        ast = row.canonical_ast if isinstance(row.canonical_ast, Mapping) else {}
+        atomic_id = _text(ast.get("atomic_id"))
+        if atomic_id and outcomes[row.id].enabled:
+            enabled_by_atomic.setdefault(atomic_id, []).append(row)
+    for grouped in enabled_by_atomic.values():
+        for row in grouped[1:]:
+            outcome = outcomes[row.id]
+            outcomes[row.id] = replace(
+                outcome,
+                disposition="disabled",
+                reason_codes=tuple(
+                    dict.fromkeys((*outcome.reason_codes, "duplicate_identity_in_batch"))
+                ),
             )
 
     members: list[PublishMember] = []
@@ -1205,24 +1277,18 @@ def _group_members(
 
 
 def _group_membership_violations(members: Sequence[PublishMember]) -> list[InvariantViolation]:
-    """E2.3 ⑲：RuleGroup 成员与逻辑一致性（成员 ≥2 / 阈值域 / 同批 / hint 一致）。"""
+    """E2.3 ⑲：多成员 RuleGroup 的逻辑一致性。
+
+    编译器会给未拆分的原子候选保留来源 ``group_id``。它只有一个叶子时并不构成
+    跨候选组合，按普通原子规则发布；只有同一组出现两个及以上叶子时才校验组合
+    逻辑、阈值与执行提示。
+    """
 
     violations: list[InvariantViolation] = []
     for group_id, group in sorted(_group_members(members).items()):
+        if len(group) == 1:
+            continue
         kinds = sorted({member.group_kind or "" for member in group})
-        if len(group) < 2:
-            violations.append(
-                InvariantViolation(
-                    code="group_membership_invalid",
-                    invariant="version_snapshot",
-                    details={
-                        "group_id": group_id,
-                        "reason": "group_too_small",
-                        "member_count": len(group),
-                        "rule_keys": [member.rule_key for member in group][:_MAX_VIOLATION_IDS],
-                    },
-                )
-            )
         if len(kinds) != 1 or kinds[0] not in GROUP_KIND_TO_LOGIC:
             violations.append(
                 InvariantViolation(
@@ -1308,8 +1374,17 @@ def evaluate_publish_invariants(
         )
     members = tuple(members)
     enabled_members = tuple(member for member in members if member.enabled)
-    disabled_candidate_ids = tuple(
-        member.candidate_id for member in members if not member.enabled
+    enabled_candidate_ids = {member.candidate_id for member in enabled_members}
+    ignored_candidate_ids = tuple(
+        candidate_id
+        for candidate_id in db.execute(
+            select(CandidateRuleRevision.id).where(
+                CandidateRuleRevision.tenant_id == tenant_id,
+                CandidateRuleRevision.rule_set_id == target_rule_set_id,
+                CandidateRuleRevision.run_id == run_id,
+            )
+        ).scalars()
+        if candidate_id not in enabled_candidate_ids
     )
 
     # ---- ⑭ 影子材料（E1.3）：在其它不变量之前判（材料都不该发布，别的结论无意义）----
@@ -1387,7 +1462,7 @@ def evaluate_publish_invariants(
         run_id=run_id,
         rule_set_id=target_rule_set_id,
         scope=gate_scope,
-        ignored_candidate_ids=disabled_candidate_ids,
+        ignored_candidate_ids=ignored_candidate_ids,
     )
     seen_codes: set[str] = set()
     for reason in gate.violations:
@@ -1427,9 +1502,14 @@ def evaluate_publish_invariants(
     )
     if isinstance(field_validation, Mapping):
         status = _text(field_validation.get("status"))
-        # 计划为空（无 Skill 声明）时**没有** field_validation 键 ⇒ 不算违例；
-        # 有结论且不是 ok（degraded / skipped / stale）⇒ 阻塞。
-        if status and status != "ok":
+        # 空计划的 ``skipped`` 是“没有可执行字段检查”，不是执行降级。编译器会明确写出
+        # plan_nodes/checks/unsupported/unmigrated 全零；缺少这些证明的旧 ``skipped`` 仍按
+        # 保守策略阻塞，避免把真正未执行的校验误当通过。
+        empty_plan_skipped = status == "skipped" and all(
+            int(field_validation.get(key, -1) or 0) == 0
+            for key in ("plan_nodes", "checks", "unsupported", "unmigrated")
+        ) and all(key in field_validation for key in ("plan_nodes", "checks", "unsupported", "unmigrated"))
+        if status and status != "ok" and not empty_plan_skipped:
             violations.append(
                 InvariantViolation(
                     code="field_validation_degraded",
@@ -2616,6 +2696,18 @@ def publish_run(
     enabled_members = tuple(member for member in members if member.enabled)
     disabled_members = tuple(member for member in members if not member.enabled)
     disabled_candidate_ids = tuple(member.candidate_id for member in disabled_members)
+    enabled_candidate_ids = {member.candidate_id for member in enabled_members}
+    ignored_candidate_ids = tuple(
+        candidate_id
+        for candidate_id in db.execute(
+            select(CandidateRuleRevision.id).where(
+                CandidateRuleRevision.tenant_id == tenant_id,
+                CandidateRuleRevision.rule_set_id == rule_set_id,
+                CandidateRuleRevision.run_id == run_id,
+            )
+        ).scalars()
+        if candidate_id not in enabled_candidate_ids
+    )
 
     # ---- ③a 执行计划：对**同一批 AST** 再编译一次（纯函数；同输入 ⇒ 同 plan_hash）----
     #   - 任一 ``non_executable`` ⇒ 整体回滚（此处尚未写任何行，拒绝是"零写入"的）；
@@ -2898,7 +2990,7 @@ def publish_run(
             scope=gate_scope,
             actor_user_id=actor_user_id,
             correlation_id=correlation_id,
-            ignored_candidate_ids=disabled_candidate_ids,
+            ignored_candidate_ids=ignored_candidate_ids,
         )
     result = publish_version(
         db,
@@ -2910,7 +3002,7 @@ def publish_run(
         gate_rule_set_id=rule_set_id,
         refresh_hash=False,
         correlation_id=correlation_id,
-        ignored_candidate_ids=disabled_candidate_ids,
+        ignored_candidate_ids=ignored_candidate_ids,
     )
 
     # ---- ⑬ 兼容投影：失败 ⇒ 整个发布回滚（不做 degraded）----

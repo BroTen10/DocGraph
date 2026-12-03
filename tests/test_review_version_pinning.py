@@ -827,7 +827,7 @@ def test_a4_reference_probe_turns_true_and_pinned_version_is_protected(
 
 
 # ============================================================================
-# B 启动钉版本 / 无版本标 legacy / 严格档 409 / off 不解析 / shadow 只记录
+# B 启动钉版本 / 无版本标 legacy / 严格档 409 / 产品入口忽略历史实验档位
 # ============================================================================
 
 
@@ -852,10 +852,10 @@ def test_b1_start_pins_active_published_version(
     assert task.summary["version"]["graph_id"] == fresh.graph_id
 
 
-def test_b10_off_mode_honours_explicit_version(
+def test_b10_final_product_path_honours_explicit_version(
     world: World, pin_world: PinWorld, graph_ready, inline_pipeline
 ) -> None:
-    """B1 阻塞项①：``mode=off``（默认档）下显式指定版本**不得**被静默降级为 live 规则。
+    """历史 ``off`` 设置不能把最终产品入口从显式版本静默降级为 live 规则。
 
     显式指定版本是**显式用户动作** ⇒ 按 pin 记录并 ``execution=version`` 执行，
     ``pin_source`` 原样保留（否则调用方从响应里看不出"这次到底用了哪版规则"）。
@@ -872,8 +872,8 @@ def test_b10_off_mode_honours_explicit_version(
     assert task.legacy_version_mode is False
     assert task.rule_set_version_id == fresh.version_id
     snapshot = _snapshot(task)
-    assert snapshot["mode"] == "off"  # 快照如实记 off
-    assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION  # 显式动作优先
+    assert snapshot["mode"] == "on"
+    assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION
     assert snapshot["pin_source"] == rvp.PIN_SOURCE_EXPLICIT
     assert snapshot["legacy_reason"] is None
     assert snapshot["graph"]["graph_id"] == fresh.graph_id
@@ -886,10 +886,10 @@ def test_b10_off_mode_honours_explicit_version(
     )
 
 
-def test_b11_off_mode_replay_reproduces_source_pin(
+def test_b11_final_product_replay_reproduces_source_pin(
     world: World, pin_world: PinWorld, graph_ready, inline_pipeline
 ) -> None:
-    """B1 阻塞项②：默认档下重放必须**复现源任务的 pin**，绝不改用当前 live 规则。"""
+    """历史 ``off`` 设置下重放仍必须复现源任务 pin，不改用当前 live 规则。"""
 
     fresh = fresh_pinned_contract(world, pin_world, graph_ready, prefix="e33-off-replay")
     source = _start_on(pin_world, fresh.contract_id)
@@ -910,7 +910,7 @@ def test_b11_off_mode_replay_reproduces_source_pin(
     assert stored.legacy_version_mode is False
     assert stored.rule_set_version_id == fresh.version_id
     snapshot = _snapshot(stored)
-    assert snapshot["mode"] == "off"
+    assert snapshot["mode"] == "on"
     assert snapshot["pin_source"] == rvp.PIN_SOURCE_REPLAY
     assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION
     assert snapshot["graph"]["graph_id"] == fresh.graph_id
@@ -965,41 +965,42 @@ def test_b3_strict_mode_rejects_when_no_version(pin_world: PinWorld, inline_pipe
         set_settings(pin_world.tenant_id, {REQUIRE_KEY: False})
 
 
-def test_b4_mode_off_does_not_resolve(pin_world: PinWorld, graph_ready, inline_pipeline) -> None:
-    """off 档**不解析**（行为与引入前逐字节一致）。
-
-    注意：这里必须 ``explicit=False``——显式指定版本是另一条语义（显式动作优先于 off，
-    见 ``test_b10``）；本用例钉住的是"没有任何显式指定时 off 什么都不解析"。
-    """
+def test_b4_final_product_path_ignores_retired_off_mode(
+    pin_world: PinWorld, graph_ready, inline_pipeline
+) -> None:
+    """最终产品入口没有 off 分叉：无显式版本时仍解析并固定 active 版本。"""
 
     set_settings(pin_world.tenant_id, {MODE_KEY: "off"})
     try:
         task = _start(pin_world, explicit=False)
     finally:
         set_settings(pin_world.tenant_id, {MODE_KEY: "on"})
-    assert task.legacy_version_mode is True
-    assert task.rule_set_version_id is None
+    assert task.legacy_version_mode is False
+    assert task.rule_set_version_id == pin_world.v1
     snapshot = _snapshot(task)
-    assert snapshot["legacy_reason"] == rvp.REASON_MODE_OFF
-    assert snapshot["version"] == {}
-    assert snapshot["pin_source"] == rvp.PIN_SOURCE_NONE
+    assert snapshot["mode"] == "on"
+    assert snapshot["legacy_reason"] is None
+    assert snapshot["version"]["version_id"] == str(pin_world.v1)
+    assert snapshot["pin_source"] == rvp.PIN_SOURCE_ACTIVE
+    assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION
 
 
-def test_b5_shadow_records_pin_but_executes_legacy(
+def test_b5_final_product_path_ignores_retired_shadow_mode(
     world: World, pin_world: PinWorld, graph_ready, inline_pipeline
 ) -> None:
-    # 独立规则集 + 不注入版本 ⇒ shadow 解析到的 active 版本恰好是自己那一版（顺序无关）
+    # 独立规则集 + 不注入版本 ⇒ active 版本恰好是自己那一版（顺序无关）。
     fresh = fresh_pinned_contract(world, pin_world, graph_ready, prefix="e33-shadow")
     set_settings(pin_world.tenant_id, {MODE_KEY: "shadow"})
     try:
         task = _start_on(pin_world, fresh.contract_id)
     finally:
         set_settings(pin_world.tenant_id, {MODE_KEY: "on"})
-    assert task.rule_set_version_id == fresh.version_id  # pin 被记录（可量化分歧）
-    assert task.legacy_version_mode is True  # 执行仍走 legacy
+    assert task.rule_set_version_id == fresh.version_id
+    assert task.legacy_version_mode is False
     snapshot = _snapshot(task)
+    assert snapshot["mode"] == "on"
     assert snapshot["pin_source"] == rvp.PIN_SOURCE_ACTIVE
-    assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_LEGACY
+    assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION
     assert snapshot["graph"]["graph_id"] == fresh.graph_id
     assert snapshot["graph"]["served_version_id"] == str(fresh.version_id)
 
@@ -1203,14 +1204,14 @@ def test_c4_intents_associate_by_rule_key_with_prelim(
     assert all(i["obligation"]["kind"] == "compare" for i in matched)
 
 
-def test_c8_pinned_graph_without_results_fails_explicitly(
+def test_c8_pinned_graph_without_legacy_results_uses_unified_judge(
     pin_world: PinWorld, graph_ready, inline_pipeline, monkeypatch
 ) -> None:
-    """R-check 替代方案：pinned 档图谱读不出结论时**显式失败**，不留空跑分支。
+    """旧图消费者读不出结论时，固定版本成员进入统一 Judge，不回退 live/旧四类。
 
     旧 4 类检查按 ``(doc_type, check_category)`` 取规则，而版本视图的 ``check_category``
     恒为 None（``rule_projection`` 有意置空）⇒ "用版本规则跑旧检查"实际退化成无规则
-    （``rule=None``）的硬编码分支 = 静默少审。这里钉住：宁可 failed + 机读原因码。
+    （``rule=None``）的硬编码分支 = 静默少审。v0.6.1 改为消费固定版本成员与证据包。
     """
 
     def _boom(*args, **kwargs):
@@ -1223,15 +1224,25 @@ def test_c8_pinned_graph_without_results_fails_explicitly(
         "get_compare_relationships",
     ):
         monkeypatch.setattr(graph_ready, name, _boom)
-    task = _start(pin_world)
+    from app.services import review_judge
+
+    seen: list[dict] = []
+
+    def _capture(system_prompt, payload_bundle, bundle, batch, previous_failures):
+        seen.extend(batch)
+        return None
+
+    settings_service_set_judge(pin_world.tenant_id, True)
+    monkeypatch.setattr(review_judge, "_call_judge", _capture)
+    try:
+        task = _start(pin_world)
+    finally:
+        settings_service_set_judge(pin_world.tenant_id, False)
     stored = _task(task.id, pin_world.tenant_id)
-    assert stored.status == "failed"
-    assert rvp.REASON_CHECKS_UNAVAILABLE in (stored.error or "")
-    assert (
-        stored.summary["version"]["failure_reason"] == rvp.REASON_CHECKS_UNAVAILABLE
-    )
-    assert stored.summary["version"]["failure_details"]["graph_id"] == pin_world.v1_graph_id
-    assert _results(task.id, pin_world.tenant_id) == []  # 零结果行、零 live 回退
+    assert stored.status == "completed"
+    assert stored.error is None
+    assert _snapshot(stored)["runtime"]["checks"]["source"] == "version_plan_unified_judge"
+    assert seen and all(item["rule_id"] == pin_world.rule_key for item in seen)
 
 
 def test_c9_disabled_version_member_is_not_sent_to_judge(
@@ -1691,10 +1702,10 @@ def test_e3_rebuild_failure_fails_task_without_live_fallback(
     assert _results(task.id, pin_world.tenant_id) == []  # 零结果行、零 live 回退
 
 
-def test_e4_compat_edge_zero_is_not_served_silently(
-    world: World, pin_world: PinWorld, graph_ready, inline_pipeline
+def test_e4_plan_graph_without_compat_edges_is_served_to_unified_judge(
+    world: World, pin_world: PinWorld, graph_ready, inline_pipeline, monkeypatch
 ) -> None:
-    """版本图没有兼容边 ⇒ 旧消费者读它会静默少审：pinned 档必须显式失败。"""
+    """有 plan、无兼容边的版本图可服务；旧消费者空结果交统一 Judge。"""
 
     semantic_spec = {
         **RULE_SPEC,
@@ -1718,15 +1729,29 @@ def test_e4_compat_edge_zero_is_not_served_silently(
             db, pin_world.tenant_id, pin_world.rule_set_id, explicit_version_id=version_id
         )
     assert pin.graph is not None
-    assert pin.graph.graph_id is None
-    assert pin.graph.reason_code == vgs.REASON_NO_COMPAT_EDGES
+    assert pin.graph.graph_id == graph_id
+    assert pin.graph.reason_code is None
+    assert pin.graph.plan_count == 1
     assert pin.graph.compat_edge_count == 0
-    task = _start(pin_world, rule_set_version_id=version_id)
+    from app.services import review_judge
+
+    seen: list[dict] = []
+
+    def _capture(system_prompt, payload_bundle, bundle, batch, previous_failures):
+        seen.extend(batch)
+        return None
+
+    settings_service_set_judge(pin_world.tenant_id, True)
+    monkeypatch.setattr(review_judge, "_call_judge", _capture)
+    try:
+        task = _start(pin_world, rule_set_version_id=version_id)
+    finally:
+        settings_service_set_judge(pin_world.tenant_id, False)
     stored = _task(task.id, pin_world.tenant_id)
-    assert stored.status == "failed"
-    assert rvp.REASON_GRAPH_REBUILD_FAILED in (stored.error or "")
-    assert _results(task.id, pin_world.tenant_id) == []
-    assert graph_id  # 图确实存在，只是"缺兼容边"不被静默服务
+    assert stored.status == "completed"
+    assert stored.error is None
+    assert _snapshot(stored)["runtime"]["checks"]["source"] == "version_plan_unified_judge"
+    assert seen and all(item["clause"] == semantic_spec["statement"] for item in seen)
 
 
 def test_e5_ledger_failed_but_verified_graph_is_served_without_legacy_fallback(

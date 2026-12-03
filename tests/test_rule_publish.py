@@ -212,8 +212,8 @@ def script_for(count: int) -> list[Any]:
 def promote_ontology(tenant_id: uuid.UUID, run_id: uuid.UUID) -> int:
     """把本 run 观测到的本体候选从 ``observed/provisional_active`` 提升为 ``active``。
 
-    这是"人已裁决 / 已晋升"的等价物（E2.6：provisional ref 出现在**叶子确定性候选**里
-    时**必须**阻塞发布——见 ``test_invariant_ontology_refs_red_then_green``）。
+    这是"人已裁决 / 已晋升"的等价物。未晋升的本体引用只禁用对应候选；当全部
+    候选都因此禁用时，发布门以 ``no_publishable_candidates`` 拒绝空子集。
     """
 
     with session_for(tenant_id) as db:
@@ -760,6 +760,24 @@ def test_invariant_field_validation_ok_does_not_block() -> None:
     assert "field_validation_degraded" not in report.codes
 
 
+def test_invariant_empty_field_validation_plan_skipped_does_not_block() -> None:
+    env = manual_env(
+        asts=[legal_ast()],
+        validator_payload={
+            "field_validation": {
+                "status": "skipped",
+                "plan_digest": "x" * 8,
+                "plan_nodes": 0,
+                "checks": 0,
+                "unsupported": 0,
+                "unmigrated": 0,
+            }
+        },
+    )
+    report = preflight(env)
+    assert "field_validation_degraded" not in report.codes
+
+
 # ============================================================================
 # ③ AST validation
 # ============================================================================
@@ -798,12 +816,26 @@ def test_invariant_ast_validation_green_for_compiler_ast() -> None:
 
 def test_invariant_ontology_refs_red_then_green() -> None:
     env = publishable(promote=False)
-    report = expect_preflight_failure(env, "ontology_ref_provisional_deterministic")
-    detail = [
-        item for item in report.violations if item.code == "ontology_ref_provisional_deterministic"
-    ][0]
-    assert detail.invariant == "ontology_refs"
-    assert detail.details["ontology_blockers"]
+    with session_for(env.tenant_id) as db:
+        rows = list(
+            db.execute(
+                select(OntologyCandidate).where(
+                    OntologyCandidate.tenant_id == env.tenant_id,
+                    OntologyCandidate.last_run_id == env.run_id,
+                )
+            ).scalars()
+        )
+        assert rows
+        for row in rows:
+            row.status = "provisional_active"
+        db.commit()
+
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    detail = report.violations[0]
+    assert detail.invariant == "version_snapshot"
+    assert "ontology_ref_provisional_deterministic" in detail.details[
+        "disabled_reason_codes"
+    ]
 
     assert promote_ontology(env.tenant_id, env.run_id) > 0
     green = env.preflight()
@@ -824,8 +856,10 @@ def test_invariant_ontology_refs_red_on_escalated_collision() -> None:
         ).scalars().first()
         row.status = "escalated_collision"
         db.commit()
-    report = expect_preflight_failure(env, "ontology_ref_escalated")
-    assert "ontology_ref_escalated" in report.codes
+    report = expect_preflight_failure(env, "no_publishable_candidates")
+    assert "ontology_ref_escalated" in report.violations[0].details[
+        "disabled_reason_codes"
+    ]
     assert pub.PLAN_ALIAS_CODES["ontology_collision_escalated"] == "ontology_ref_escalated"
 
 
@@ -1390,10 +1424,24 @@ def test_group_execution_hint_inconsistency_is_rejected() -> None:
     ]
 
 
-def test_duplicate_identity_in_batch_is_rejected() -> None:
+def test_duplicate_identity_in_batch_keeps_one_stable_candidate() -> None:
     asts = [legal_ast(atomic_id="atomic.same"), legal_ast(atomic_id="atomic.same", statement="dup")]
     env = manual_env(asts=asts)
-    expect_preflight_failure(env, "duplicate_identity_in_batch")
+    outcome = manual_publish(env)
+    assert outcome.candidates == 2
+    assert outcome.enabled_count == 1
+    assert outcome.disabled_count == 1
+    with session_for(env.tenant_id) as db:
+        items = list(
+            db.execute(
+                select(RuleSetVersionItem)
+                .where(RuleSetVersionItem.rule_set_version_id == outcome.version_id)
+                .order_by(RuleSetVersionItem.ordinal)
+            ).scalars()
+        )
+        version = db.get(RuleSetVersion, outcome.version_id)
+    assert [item.enabled for item in items] == [True, False]
+    assert version.stats["disabled_by_reason"]["duplicate_identity_in_batch"] == 1
 
 
 # ============================================================================
@@ -1452,6 +1500,19 @@ def test_publish_off_raises_and_writes_nothing() -> None:
 
 def test_publish_shadow_writes_no_version_and_returns_would_publish() -> None:
     env = publishable(promote=False)
+    with session_for(env.tenant_id) as db:
+        rows = list(
+            db.execute(
+                select(OntologyCandidate).where(
+                    OntologyCandidate.tenant_id == env.tenant_id,
+                    OntologyCandidate.last_run_id == env.run_id,
+                )
+            ).scalars()
+        )
+        assert rows
+        for row in rows:
+            row.status = "provisional_active"
+        db.commit()
     before = table_counts(env.tenant_id)
     with session_for(env.tenant_id) as db:
         outcome = pub.publish_run(
@@ -1464,7 +1525,10 @@ def test_publish_shadow_writes_no_version_and_returns_would_publish() -> None:
         db.rollback()
     assert isinstance(outcome, pub.ShadowPublishOutcome)
     assert outcome.would_publish is False
-    assert "ontology_ref_provisional_deterministic" in outcome.report.codes
+    assert "no_publishable_candidates" in outcome.report.codes
+    assert "ontology_ref_provisional_deterministic" in outcome.report.violations[0].details[
+        "disabled_reason_codes"
+    ]
     assert diff_counts(before, table_counts(env.tenant_id)) == {}
 
     green = publishable()
@@ -2265,27 +2329,37 @@ def test_post_publish_returns_version_and_projection_counts(api_client, api_admi
         assert version.publish_run_id == env.run_id
 
 
-def test_post_publish_rejected_returns_per_invariant_violations(api_client, api_admin) -> None:
+def test_post_publish_isolates_ontology_collision_and_publishes_subset(
+    api_client, api_admin
+) -> None:
     set_settings(api_admin.tenant_id, {PUBLISH_MODE_KEY: "on"})
-    env = api_run(tenant_id=api_admin.tenant_id, promote=False)
-    before = table_counts(api_admin.tenant_id)
+    env = api_run(tenant_id=api_admin.tenant_id, count=2)
+    with session_for(api_admin.tenant_id) as db:
+        row = db.execute(
+            select(OntologyCandidate).where(
+                OntologyCandidate.tenant_id == api_admin.tenant_id,
+                OntologyCandidate.last_run_id == env.run_id,
+                OntologyCandidate.kind == "field",
+                OntologyCandidate.observed_name == "alpha_amount_2",
+            )
+        ).scalars().one()
+        row.status = "escalated_collision"
+        db.commit()
     response = api_client.post(
         f"/api/rule-compilations/{env.run_id}/publish",
         headers=auth_headers(api_client, api_admin),
         json={},
     )
-    assert response.status_code == 409, response.text
-    detail = response.json()["detail"]
-    assert detail["error"] == "publish_preflight_failed"
-    assert detail["run_id"] == str(env.run_id)
-    codes = {item["code"] for item in detail["violations"]}
-    assert "ontology_ref_provisional_deterministic" in codes
-    assert all(
-        item["invariant"] in pub.INVARIANT_NAMES for item in detail["violations"]
-    ), detail["violations"]
-    assert diff_counts(before, table_counts(api_admin.tenant_id)) == {}
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "published"
+    assert body["counts"]["candidates"] == 2
+    assert body["counts"]["enabled"] == 1
+    assert body["counts"]["disabled"] == 1
+    assert body["counts"]["coverage_ratio"] == pytest.approx(0.5)
     with session_for(api_admin.tenant_id) as db:
-        assert db.get(RuleCompilationRun, env.run_id).status == "resolving"
+        version = db.get(RuleSetVersion, uuid.UUID(body["version_id"]))
+        assert version.stats["disabled_by_reason"]["ontology_ref_escalated"] == 1
 
 
 def test_post_publish_ignores_retired_off_mode(api_client, api_admin) -> None:
@@ -2369,6 +2443,8 @@ def test_version_list_detail_and_diff(api_client, api_admin) -> None:
     assert body["items"][0]["id"] == version_id
     assert body["items"][0]["status"] == "published"
     assert body["items"][0]["stats"]["item_total"] == 2
+    assert body["items"][0]["stats"]["candidate_enabled"] == 1
+    assert body["items"][0]["stats"]["candidate_disabled"] == 1
 
     filtered = api_client.get(
         f"/api/rule-sets/{env.rule_set_id}/versions",
@@ -2383,7 +2459,8 @@ def test_version_list_detail_and_diff(api_client, api_admin) -> None:
     assert detail.status_code == 200, detail.text
     items = detail.json()["items"]
     assert len(items) == 2
-    assert all(item["kind"] == "rule" and item["enabled"] for item in items)
+    assert all(item["kind"] == "rule" for item in items)
+    assert [item["enabled"] for item in items] == [True, False]
     assert all(item["ast_summary"]["statement"] for item in items)
     assert {item["ast_summary"]["execution_hint"] for item in items} == {"deterministic"}
 

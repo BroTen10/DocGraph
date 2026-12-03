@@ -1750,28 +1750,34 @@ def _run_critic_stage(
             )
         )
     if missing:
-        capture.findings.append(
+        # 缺失 verdict 是候选级不确定性：该候选默认禁用，但不能伪装成运行级
+        # 故障去阻塞同批已经判清的候选。每个缺失项独立落 Finding，发布时可按
+        # enabled/disabled 子集精确隔离。
+        capture.findings.extend(
             FindingDraft(
                 finding_type="uncertainty",
                 reason_code="critic_verdict_missing",
                 severity="error",
                 blocking=True,
-                target_kind="run",
-                target_ref=capture.run_ref,
-                discriminator="critic_verdict_missing",
+                target_kind="candidate",
+                target_ref=(
+                    capture.ref_for(candidate_no).target_ref
+                    if capture.ref_for(candidate_no) is not None
+                    else capture.run_ref
+                ),
+                discriminator=f"critic_verdict_missing:{candidate_no}",
                 evidence=(
                     {
                         "kind": "critic_dimension",
-                        "ref": {
-                            "missing_candidate_nos": missing[:_MAX_PAYLOAD_ITEMS],
-                            "stage": "critic",
-                        },
+                        "ref": {"candidate_no": candidate_no, "stage": "critic"},
                     },
                 ),
-                impact={"missing": len(missing), "candidates": len(targets)},
+                impact={"missing": 1, "candidates": len(targets)},
                 recommended_action="recompile",
+                candidate_no=candidate_no,
                 stage="critic",
             )
+            for candidate_no in missing
         )
     critic_drafts = findings_from_critic_output(
         {"verdicts": verdicts}, refs=capture.candidate_refs(known)
@@ -2201,30 +2207,35 @@ def _run_repair_stage(
     }
     reason_code = error_code or ("repair_output_missing" if missing else None)
     if missing and error_code is None:
-        capture.findings.append(
-            FindingDraft(
-                finding_type="missing_value",
-                reason_code="repair_output_missing",
-                severity="error",
-                blocking=True,
-                target_kind="run",
-                target_ref=capture.run_ref,
-                discriminator=f"repair_output_missing:{attempt}",
-                evidence=(
-                    {
-                        "kind": "repair_attempt",
-                        "ref": {
-                            "missing_candidate_nos": missing[:_MAX_PAYLOAD_ITEMS],
-                            "attempt": attempt,
-                            "stage": "self_repair",
+        # 修复漏项是候选局部失败：逐候选留账并让 disposition 禁用它，不能把一个
+        # LLM 漏项升级成整批 run 阻塞，从而拖死已经可执行的其它候选。
+        for candidate_no in missing:
+            ref = capture.ref_for(int(candidate_no))
+            capture.findings.append(
+                FindingDraft(
+                    finding_type="missing_value",
+                    reason_code="repair_output_missing",
+                    severity="error",
+                    blocking=True,
+                    target_kind="candidate",
+                    target_ref=ref.target_ref if ref is not None else f"candidate.{candidate_no}",
+                    discriminator=f"repair_output_missing:{attempt}:{candidate_no}",
+                    evidence=(
+                        {
+                            "kind": "repair_attempt",
+                            "ref": {
+                                "candidate_no": int(candidate_no),
+                                "attempt": attempt,
+                                "stage": "self_repair",
+                            },
                         },
-                    },
-                ),
-                impact={"missing": len(missing), "attempt": attempt},
-                recommended_action="recompile",
-                stage="self_repair",
+                    ),
+                    impact={"missing": 1, "attempt": attempt},
+                    recommended_action="recompile",
+                    stage="self_repair",
+                    candidate_no=int(candidate_no),
+                )
             )
-        )
     _write_stage(
         capture,
         StageRecord(

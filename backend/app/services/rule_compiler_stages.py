@@ -169,7 +169,7 @@ DEDUP_PAIRS_PER_CALL_MIN = 4
 DEDUP_PAIRS_PER_CALL_MAX = 40
 
 #: 编译流水线版本（进 run.pipeline_version 与配置哈希）。
-COMPILER_PIPELINE_VERSION = "compiler-v2"
+COMPILER_PIPELINE_VERSION = "compiler-v2.4"
 
 #: v4（E2.6）：新增 ``ontology_resolution`` 阶段 —— 四个本体 KNOB（自动匹配阈值 /
 #: 召回下限 / 召回 top_k / provisional 晋升观测数）与两把本体提示词模板都是配置哈希的

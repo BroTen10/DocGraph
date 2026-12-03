@@ -899,8 +899,9 @@ def resolve_version_graph(
             version_id=version.id,
         )
     if row.status == "projected":
-        if int(row.compat_edge_count) <= 0:
-            # R2：版本图没有兼容边 ⇒ 旧消费者读它会**静默少审**，宁可回退 legacy
+        if int(row.compat_edge_count) <= 0 and int(row.plan_count) <= 0:
+            # 既没有兼容边也没有版本执行计划才不可读。v0.6.1 的主路径由 plan 驱动，
+            # 只有 plan 的新图不应仅因“旧消费者兼容边为 0”被降回 legacy。
             return _legacy_resolution(
                 db,
                 tenant_id=tenant_id,
@@ -934,7 +935,9 @@ def resolve_version_graph(
         projector_version=projector_version,
     )
     reason = row.reason_code or REASON_PROJECTION_NOT_READY
-    if fallback_row is None or int(fallback_row.compat_edge_count) <= 0:
+    if fallback_row is None or (
+        int(fallback_row.compat_edge_count) <= 0 and int(fallback_row.plan_count) <= 0
+    ):
         return _legacy_resolution(
             db,
             tenant_id=tenant_id,

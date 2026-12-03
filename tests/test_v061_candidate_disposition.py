@@ -8,6 +8,7 @@ from app.services.rule_candidate_disposition import (
     finalize_candidate_disposition,
     partition_candidates,
 )
+from app.services.rule_publish_service import PublishMember, _group_membership_violations
 
 
 def _facts(*, rule_set_id=None, **overrides):
@@ -139,3 +140,19 @@ def test_cross_rule_set_candidates_are_rejected_before_partitioning() -> None:
 
     with pytest.raises(DispositionContractError, match="禁止跨规则集混合"):
         partition_candidates(rule_set_id=target_rule_set_id, candidates=(foreign,))
+
+
+def test_single_atomic_leaf_with_source_group_id_is_not_treated_as_broken_group() -> None:
+    member = PublishMember(
+        candidate_id=uuid4(),
+        candidate_no=1,
+        rule_key="v2.atomic.one",
+        atomic_id="atomic.one",
+        ast={
+            "group_id": "group.source_clause",
+            "group_kind": "and",
+            "execution_hint": "deterministic",
+        },
+    )
+
+    assert _group_membership_violations((member,)) == []

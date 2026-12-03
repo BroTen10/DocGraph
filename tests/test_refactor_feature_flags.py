@@ -218,6 +218,32 @@ def test_ten_mode_flags_default_off(migrated_db, flags_world: FlagWorld) -> None
     assert snapshot.live_keys() == ()
     assert snapshot.shadow_keys() == ()
     assert snapshot.kill_switch is False
+
+
+def test_finalized_product_flags_force_only_requested_paths_on() -> None:
+    snapshot = settings_service.PipelineFlagsSnapshot.all_off(
+        tenant_id=uuid4(),
+        rule_set_id=uuid4(),
+    )
+
+    finalized = settings_service.finalized_product_flags(
+        snapshot,
+        "review.version_pinned_mode",
+        "graph.projection_v2_mode",
+    )
+    exported = settings_service.finalized_product_flags_snapshot(
+        snapshot,
+        PARSER_MODE_KEY,
+    )
+
+    assert snapshot.effective("review.version_pinned_mode") == "off"
+    assert finalized.effective("review.version_pinned_mode") == "on"
+    assert finalized.effective("graph.projection_v2_mode") == "on"
+    assert finalized.effective(PARSER_MODE_KEY) == "off"
+    assert finalized.snapshot_hash != snapshot.snapshot_hash
+    assert exported["modes"][PARSER_MODE_KEY] == "on"
+    assert exported["flags"][PARSER_MODE_KEY]["effective"] == "on"
+    assert exported["finalized_product_path"] is True
     assert snapshot.allow_full_on is False
     assert snapshot.canary_percent == 0.0
     assert snapshot.tenant_allowlist == ()

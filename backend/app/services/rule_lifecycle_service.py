@@ -1624,6 +1624,11 @@ def evaluate_publish_gate(
         ):
             if hit.candidate_id is not None and hit.candidate_id in ignored_candidates:
                 continue
+            # 本体 Finding 是现场展示/处置账本；发布门以同一解析器下方的
+            # ontology_publish_blockers_for_run 为唯一事实源，并按 enabled 子集过滤。
+            # 否则 candidate_id=NULL 的旧本体 Finding 会再次把坏候选升级成整批阻塞。
+            if hit.candidate_id is None and hit.target_kind == "ontology":
+                continue
             if hit.id in seen:
                 continue
             seen.add(hit.id)
@@ -1680,10 +1685,23 @@ def evaluate_publish_gate(
             ontology_publish_blockers_for_run,
         )
 
+        included_candidate_ids = tuple(
+            candidate_id
+            for candidate_id in db.execute(
+                select(CandidateRuleRevision.id).where(
+                    CandidateRuleRevision.tenant_id == tenant_id,
+                    CandidateRuleRevision.run_id == run_id,
+                )
+            ).scalars()
+            if candidate_id not in ignored_candidates
+        )
         ontology_blockers = tuple(
             dict(item)
             for item in ontology_publish_blockers_for_run(
-                db, tenant_id=tenant_id, run_id=run_id
+                db,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                candidate_revision_ids=included_candidate_ids,
             )
         )
         for code in dict.fromkeys(

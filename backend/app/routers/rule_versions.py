@@ -120,25 +120,6 @@ def _flags(db: Session, ctx: AuthContext, *, rule_set_id: uuid.UUID | None = Non
     )
 
 
-def _finalized_flags_snapshot(flags: Any, key: str) -> dict[str, object]:
-    """M6：产品主路径只有最终态；保留旧快照字段仅供历史数据兼容。"""
-
-    payload = dict(flags.to_json())
-    global_block = dict(payload.get("global") or {})
-    global_block["kill_switch"] = False
-    payload["global"] = global_block
-    modes = dict(payload.get("modes") or {})
-    modes[key] = "on"
-    payload["modes"] = modes
-    entries = dict(payload.get("flags") or {})
-    entry = dict(entries.get(key) or {})
-    entry.update({"key": key, "mode": "on", "effective": "on", "reason": "final_product_path"})
-    entries[key] = entry
-    payload["flags"] = entries
-    payload["finalized_product_path"] = True
-    return payload
-
-
 def _iso(value: Any) -> str | None:
     return value.isoformat() if value else None
 
@@ -480,7 +461,9 @@ def create_compilation(
         content_hash=str(artifact.content_hash),
         file_name=artifact.file_name or "",
         source_type=artifact.source_type,
-        flags_snapshot=_finalized_flags_snapshot(flags, PARSER_MODE_KEY),
+        flags_snapshot=settings_service.finalized_product_flags_snapshot(
+            flags, PARSER_MODE_KEY
+        ),
         correlation_id=current_correlation_id(),
         skill_snapshot=tuple(shadow_adapter.skill_identity(skill) for skill in skills),
         validation_specs=rc.validation_specs_from_plan(plan),

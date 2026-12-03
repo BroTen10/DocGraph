@@ -233,6 +233,8 @@ def test_repair_output_missing_is_reported(world: World) -> None:
     findings = _codes(compiled)
     assert "repair_output_missing" in findings
     assert findings["repair_output_missing"].blocking is True
+    assert findings["repair_output_missing"].target_kind == "candidate"
+    assert findings["repair_output_missing"].candidate_id == compiled.candidate(2).id
     assert compiled.stage_payload("self_repair", attempt=1)["missing_candidates"] == [2]
 
 
@@ -562,6 +564,8 @@ def test_missing_critic_verdict_never_accepts(world: World) -> None:
     reasons = _codes(compiled)
     assert "critic_verdict_missing" in reasons
     assert reasons["critic_verdict_missing"].blocking is True
+    assert reasons["critic_verdict_missing"].target_kind == "candidate"
+    assert reasons["critic_verdict_missing"].candidate_id == compiled.candidate(2).id
     assert "2" in json.dumps(reasons["critic_verdict_missing"].impact, ensure_ascii=False)
     missing = compiled.candidate(2)
     assert missing is not None and missing.status == "escalated"

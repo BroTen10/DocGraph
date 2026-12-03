@@ -972,6 +972,29 @@ def decide_resolution(
     if best.conflict or mapping_conflict:
         return _escalate("ontology_alias_conflict")
 
+    # live 解析可能紧跟在导入解析之后执行：导入器会先把 LLM 提取的概念建成一条
+    # ``pending_review`` 注册行，编译器再从原始条款独立提取同一 ref。精确同名且无冲突
+    # 是两阶段数据结论，不是“命中一个不可用的别名目标”；继续送入歧义带会导致 1.0
+    # 精确命中反而升级为 collision。这里收敛为 active，并保留候选证据与召回分量。
+    exact_self_match = (
+        best.score >= resolved_auto
+        and fold_name(best.canonical) == fold_name(observed.observed_name)
+        and best.basis != "partial"
+        and not best.active
+    )
+    if exact_self_match:
+        return ResolutionDecision(
+            action="active",
+            status="active",
+            canonical=best.canonical,
+            registry_id=best.registry_id,
+            confidence=float(best.score),
+            confidence_gap=outcome.gap,
+            basis=best.basis,
+            options=options,
+            candidates=candidates_payload,
+        )
+
     gap_ok = outcome.gap is None or outcome.gap >= AUTO_MATCH_MIN_GAP
     if (
         best.score >= resolved_auto
@@ -2418,8 +2441,19 @@ def _ensure_registry_row(
     if existing is None:
         existing = registry.rows.get((observed.kind, name))
     if existing is not None:
+        # live 是最终产品路径；同名 pending 行由本体状态机确认后直接成为读取侧可用
+        # 注册项，provisional 风险只保留在 ontology_candidates，不制造第二套人工确认流。
+        if getattr(existing, "status", None) == "pending_review":
+            existing.status = "active"
+            db.flush()
         return existing
-    source = "rule_import" if observed.source_kind in ("rule_import", "compiler_ast") else "manual"
+    # 保留“导入解析”与“编译器观察”的来源差异，供两阶段精确确认使用；把二者都压成
+    # rule_import 会丢失独立流水线阶段这一事实，并让 provisional 无法安全收敛。
+    source = (
+        observed.source_kind
+        if observed.source_kind in ("rule_import", "compiler_ast")
+        else "manual"
+    )
     if observed.kind == "doc_type":
         row = DocumentType(
             tenant_id=tenant_id,
@@ -2721,6 +2755,7 @@ def resolve_observations(
         # 但它确实是"这个 ref 已经落地的概念"，单独记下来（同一概念的再次观察 = 延续）
         self_canonical: str | None = None
         self_registry_id: Any = None
+        self_confirmed_by_import = False
         kept_targets = []
         for item in registry.targets.get(ref.kind, ()):
             is_self = (
@@ -2732,6 +2767,9 @@ def resolve_observations(
                 if self_canonical is None:
                     self_canonical = item.canonical
                     self_registry_id = item.registry_id
+                    self_confirmed_by_import = bool(
+                        item.active and "rule_import" in tuple(item.context or ())
+                    )
                 continue
             kept_targets.append(item)
         targets = tuple(kept_targets)
@@ -2755,6 +2793,42 @@ def resolve_observations(
             promote_after=promote_after,
             mapping_conflict=_mapping_conflict(row, canonical),
         )
+        # active 是单调终态：同一 ref 在同 run 的修复轮或后续 run 再次出现时，注册目标
+        # 会被上面的 self 过滤排除，不能因此被“无其它召回候选”误降回 provisional。
+        if (
+            row is not None
+            and str(getattr(row, "status", "")) == "active"
+            and self_canonical is not None
+        ):
+            decision = ResolutionDecision(
+                action="active",
+                status="active",
+                canonical=self_canonical,
+                registry_id=self_registry_id,
+                confidence=1.0,
+                basis="alias",
+                options=decision.options,
+                candidates=decision.candidates,
+            )
+        elif (
+            row is not None
+            and str(getattr(row, "status", "")) == "provisional_active"
+            and ref.source_kind == "compiler_ast"
+            and self_canonical is not None
+            and self_confirmed_by_import
+        ):
+            # 规则导入 LLM 已登记 active 注册事实，编译器又从原始条款独立抽取出同名 ref：
+            # 两阶段精确一致足以收敛 provisional，无需人工逐条确认。
+            decision = ResolutionDecision(
+                action="active",
+                status="active",
+                canonical=self_canonical,
+                registry_id=self_registry_id,
+                confidence=1.0,
+                basis="alias",
+                options=decision.options,
+                candidates=decision.candidates,
+            )
         # 覆盖冲突：该叫法已被**别的** live 概念占用（别名索引是权威）⇒ 一律交裁决
         claimed = registry.alias_index.get((ref.kind, ref.normalized))
         if (
@@ -3750,7 +3824,11 @@ def _active_registry_folds(db: Any, *, tenant_id: uuid.UUID, kind: str) -> set[s
 
 
 def ontology_publish_blockers_for_run(
-    db: Any, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+    db: Any,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    candidate_revision_ids: Iterable[uuid.UUID] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """发布门输入（E2.7 接线）：本 run 观察到的 ref 里哪些**不能**作为高风险执行依据。
 
@@ -3778,12 +3856,15 @@ def ontology_publish_blockers_for_run(
         ).scalars()
     )
     deterministic: set[tuple[str, str, str]] = set()
-    revisions = db.execute(
-        select(CandidateRuleRevision).where(
+    revision_stmt = select(CandidateRuleRevision).where(
             CandidateRuleRevision.tenant_id == tenant_id,
             CandidateRuleRevision.run_id == run_id,
         )
-    ).scalars()
+    if candidate_revision_ids is not None:
+        revision_stmt = revision_stmt.where(
+            CandidateRuleRevision.id.in_(tuple(candidate_revision_ids))
+        )
+    revisions = db.execute(revision_stmt).scalars()
     for revision in revisions:
         for object_type, field_name in _ast_refs(revision.canonical_ast):
             deterministic.add(("doc_type", "", fold_name(object_type)))
@@ -3804,6 +3885,19 @@ def ontology_publish_blockers_for_run(
     }
     blockers: list[dict[str, Any]] = []
     for row in candidates:
+        row_ref = (
+            "field",
+            fold_name(row.owner_name),
+            fold_name(row.observed_name),
+        ) if row.kind == "field" else (
+            row.kind,
+            "",
+            fold_name(row.observed_name),
+        )
+        # 可用子集发布只检查 enabled 叶子实际引用的本体；坏候选已经 disabled，
+        # 其本体问题保留在 Finding/候选账本里，但不能继续阻塞其它候选。
+        if candidate_revision_ids is not None and row_ref not in deterministic:
+            continue
         if row.status in ("escalated_collision",):
             blockers.append(
                 {
