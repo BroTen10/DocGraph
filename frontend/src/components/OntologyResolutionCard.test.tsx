@@ -62,6 +62,10 @@ vi.mock('../auth/AuthContext', () => ({
   }),
 }))
 
+vi.mock('../context/RuleSetContext', () => ({
+  useRuleSet: () => ({ currentId: 'rs-1', current: { id: 'rs-1', name: '测试规则集' } }),
+}))
+
 function makeCandidate(overrides: Partial<OntologyCandidate> = {}): OntologyCandidate {
   return {
     id: 'cand-1',
@@ -573,17 +577,14 @@ describe('两页嵌入（C4）', () => {
     await waitFor(() => expect(mocks.listInbox).toHaveBeenCalledTimes(1))
   })
 
-  it('CheckIntentsPage：页面级卡片只拉 check_intent 一类', async () => {
+  it('CheckIntentsPage：只加载当前规则集，且不暴露租户全局候选裁决入口', async () => {
     const { checkIntentsApi } = await import('../api/client')
     vi.spyOn(checkIntentsApi, 'list').mockResolvedValue([])
     const { default: CheckIntentsPage } = await import('../pages/CheckIntentsPage')
 
     render(<CheckIntentsPage />)
-    expect(await screen.findByTestId('ontology-resolution-card')).toBeInTheDocument()
-    expect(screen.getByText('检查项本体候选（人工裁决）')).toBeInTheDocument()
-    await waitFor(() =>
-      expect(mocks.list).toHaveBeenCalledWith({ kind: 'check_intent', limit: 200 }),
-    )
-    expect(mocks.list).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(checkIntentsApi.list).toHaveBeenCalledWith('rs-1'))
+    expect(screen.queryByTestId('ontology-resolution-card')).not.toBeInTheDocument()
+    expect(mocks.list).not.toHaveBeenCalled()
   })
 })

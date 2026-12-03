@@ -278,7 +278,13 @@ def test_review_thread_binds_correlation(world: World, monkeypatch) -> None:
     monkeypatch.setattr(review_service, "_run_review_pipeline", fake_pipeline)
     with _session(world.tenant_a) as db:
         task = review_service.start_review(
-            db, world.tenant_a, uuid4(), world.contract_a, correlation_id=cid
+            db,
+            world.tenant_a,
+            uuid4(),
+            world.contract_a,
+            correlation_id=cid,
+            # 本用例只验证线程上下文，不构造发布版本；显式走历史兼容读径。
+            force_legacy=True,
         )
     assert task.correlation_id == cid
     assert done.wait(5)

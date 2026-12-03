@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -19,9 +20,128 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import constants as C
-from ..models import CheckIntent, Rule, RuleSet
+from ..models import CheckIntent, Rule, RuleSet, RuleSetCheckIntent
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ScopedCheckIntent:
+    """租户级本体 + 规则集级成员状态的只读投影视图。"""
+
+    registry: CheckIntent
+    membership: RuleSetCheckIntent
+
+    @property
+    def id(self):
+        return self.registry.id
+
+    @property
+    def name(self):
+        return self.registry.name
+
+    @property
+    def description(self):
+        return self.registry.description
+
+    @property
+    def aliases(self):
+        return list(
+            dict.fromkeys(
+                [*(self.registry.aliases or []), *(self.membership.aliases or [])]
+            )
+        )
+
+    @property
+    def sort_order(self):
+        return self.registry.sort_order
+
+    @property
+    def source(self):
+        return self.membership.source
+
+    @property
+    def status(self):
+        return self.membership.status
+
+    @property
+    def created_at(self):
+        return self.membership.created_at
+
+    @property
+    def updated_at(self):
+        return self.membership.updated_at
+
+    @property
+    def rule_set_id(self):
+        return self.membership.rule_set_id
+
+
+def _rule_set(db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID) -> RuleSet:
+    row = db.execute(
+        select(RuleSet).where(
+            RuleSet.id == rule_set_id,
+            RuleSet.tenant_id == tenant_id,
+        )
+    ).scalars().first()
+    if row is None:
+        raise LookupError("规则集不存在")
+    return row
+
+
+def _membership(
+    db: Session,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    intent_id: uuid.UUID,
+) -> RuleSetCheckIntent | None:
+    return db.execute(
+        select(RuleSetCheckIntent).where(
+            RuleSetCheckIntent.tenant_id == tenant_id,
+            RuleSetCheckIntent.rule_set_id == rule_set_id,
+            RuleSetCheckIntent.check_intent_id == intent_id,
+        )
+    ).scalars().first()
+
+
+def _ensure_membership(
+    db: Session,
+    tenant_id: uuid.UUID,
+    rule_set_id: uuid.UUID,
+    intent: CheckIntent,
+    *,
+    status: str,
+    source: str,
+    run_id: uuid.UUID | None = None,
+) -> tuple[RuleSetCheckIntent, bool]:
+    _rule_set(db, tenant_id, rule_set_id)
+    # 全局 status 表示“该概念是否已进入租户本体”，不是某规则集是否启用它。
+    # 任一规则集确认即可把 pending 概念提升为 active；其他规则集的成员状态不变。
+    if status == "active" and intent.status == "pending_review":
+        intent.status = "active"
+    row = _membership(db, tenant_id, rule_set_id, intent.id)
+    if row is not None:
+        if run_id is not None:
+            row.last_run_id = run_id
+        return row, False
+    row = RuleSetCheckIntent(
+        tenant_id=tenant_id,
+        rule_set_id=rule_set_id,
+        check_intent_id=intent.id,
+        status=status,
+        source=source,
+        aliases=[],
+        first_run_id=run_id,
+        last_run_id=run_id,
+    )
+    db.add(row)
+    rule_set = _rule_set(db, tenant_id, rule_set_id)
+    categories = list(rule_set.check_categories or [])
+    if intent.name not in categories:
+        rule_set.check_categories = [*categories, intent.name]
+    db.flush()
+    return row, True
+
 
 #: 内置四类检查项的默认排序
 _BUILTIN_SORT = {
@@ -72,8 +192,27 @@ def list_intents(
     tenant_id: uuid.UUID,
     *,
     status: str | None = None,
-) -> list[CheckIntent]:
+    rule_set_id: uuid.UUID | None = None,
+) -> list[CheckIntent | ScopedCheckIntent]:
     """列出检查项（按 sort_order、name 排序）。"""
+    if rule_set_id is not None:
+        _rule_set(db, tenant_id, rule_set_id)
+        stmt = (
+            select(CheckIntent, RuleSetCheckIntent)
+            .join(
+                RuleSetCheckIntent,
+                (RuleSetCheckIntent.check_intent_id == CheckIntent.id)
+                & (RuleSetCheckIntent.tenant_id == CheckIntent.tenant_id),
+            )
+            .where(
+                CheckIntent.tenant_id == tenant_id,
+                RuleSetCheckIntent.rule_set_id == rule_set_id,
+            )
+        )
+        if status:
+            stmt = stmt.where(RuleSetCheckIntent.status == status)
+        rows = db.execute(stmt.order_by(CheckIntent.sort_order, CheckIntent.name)).all()
+        return [ScopedCheckIntent(registry=intent, membership=member) for intent, member in rows]
     stmt = select(CheckIntent).where(CheckIntent.tenant_id == tenant_id)
     if status:
         stmt = stmt.where(CheckIntent.status == status)
@@ -84,18 +223,22 @@ def list_intents(
     )
 
 
-def active_intent_names(db: Session, tenant_id: uuid.UUID) -> list[str]:
+def active_intent_names(
+    db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID | None = None
+) -> list[str]:
     """已确认（active）的检查项名称，按展示顺序。"""
     return [
         row.name
-        for row in list_intents(db, tenant_id, status="active")
+        for row in list_intents(db, tenant_id, status="active", rule_set_id=rule_set_id)
     ]
 
 
-def build_intent_alias_index(db: Session, tenant_id: uuid.UUID) -> dict[str, str]:
+def build_intent_alias_index(
+    db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID | None = None
+) -> dict[str, str]:
     """别名 → 规范名索引（只取 active 与 pending_review，rejected 不参与归一）。"""
     index: dict[str, str] = {}
-    for row in list_intents(db, tenant_id):
+    for row in list_intents(db, tenant_id, rule_set_id=rule_set_id):
         if row.status == "rejected":
             continue
         index.setdefault(row.name, row.name)
@@ -110,12 +253,13 @@ def normalize_intent_name(
     db: Session,
     name: object,
     tenant_id: uuid.UUID | None = None,
+    rule_set_id: uuid.UUID | None = None,
 ) -> str:
     """检查项名称 → 规范名。未命中任何规范名/别名时原样返回（交由登记流程处理）。"""
     s = str(name).strip() if name is not None else ""
     if not s or tenant_id is None:
         return s
-    return build_intent_alias_index(db, tenant_id).get(s, s)
+    return build_intent_alias_index(db, tenant_id, rule_set_id).get(s, s)
 
 
 def find_intent(
@@ -155,13 +299,28 @@ def resolve_or_register(
     Returns:
         (规范名, 是否为本次新登记)。空名称原样返回 (\"\", False)。
     """
-    canonical = normalize_intent_name(db, name, tenant_id)
+    canonical = normalize_intent_name(db, name, tenant_id, rule_set_id)
     if not canonical:
         return "", False
-    if find_intent(db, tenant_id, canonical) is not None:
-        return canonical, False
+    existing = find_intent(db, tenant_id, canonical)
+    membership_status = (
+        "active" if auto_confirm or str(mode or "") == "live" else "pending_review"
+    )
+    if existing is not None:
+        if rule_set_id is None:
+            return canonical, False
+        _, created = _ensure_membership(
+            db,
+            tenant_id,
+            rule_set_id,
+            existing,
+            status=membership_status,
+            source=source_kind,
+            run_id=run_id,
+        )
+        return canonical, created
     if str(mode or "") == "live":
-        return _resolve_or_register_via_ontology(
+        resolved, concept_created = _resolve_or_register_via_ontology(
             db,
             tenant_id,
             canonical,
@@ -169,24 +328,46 @@ def resolve_or_register(
             rule_set_id=rule_set_id,
             source_kind=source_kind,
         )
+        intent = find_intent(db, tenant_id, resolved)
+        if intent is None or rule_set_id is None:
+            return resolved, concept_created
+        _, member_created = _ensure_membership(
+            db,
+            tenant_id,
+            rule_set_id,
+            intent,
+            status="active",
+            source=source_kind,
+            run_id=run_id,
+        )
+        return resolved, concept_created or member_created
     logger.info(
         "本体解析未接管（mode=%s，deferred）：检查项 %s 走旧链路登记 %s",
         mode,
         canonical,
         "active" if auto_confirm else "pending_review",
     )
-    db.add(
-        CheckIntent(
-            tenant_id=tenant_id,
-            name=canonical,
-            description=None,
-            aliases=[],
-            sort_order=100,
-            source="rule_import",
-            status="active" if auto_confirm else "pending_review",
-        )
+    intent = CheckIntent(
+        tenant_id=tenant_id,
+        name=canonical,
+        description=None,
+        aliases=[],
+        sort_order=100,
+        source="rule_import",
+        status="active" if auto_confirm else "pending_review",
     )
+    db.add(intent)
     db.flush()
+    if rule_set_id is not None:
+        _ensure_membership(
+            db,
+            tenant_id,
+            rule_set_id,
+            intent,
+            status=membership_status,
+            source=source_kind,
+            run_id=run_id,
+        )
     return canonical, True
 
 
@@ -255,13 +436,16 @@ def _resolve_or_register_via_ontology(
     return observed_name, True
 
 
-def count_rules_by_intent(db: Session, tenant_id: uuid.UUID) -> dict[str, int]:
+def count_rules_by_intent(
+    db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID | None = None
+) -> dict[str, int]:
     """统计每个检查项被多少条规则使用（改名/删除前的风险提示）。"""
-    rows = db.execute(
-        select(Rule.check_category, func.count(Rule.id))
-        .where(Rule.tenant_id == tenant_id, Rule.check_category.is_not(None))
-        .group_by(Rule.check_category)
-    ).all()
+    stmt = select(Rule.check_category, func.count(Rule.id)).where(
+        Rule.tenant_id == tenant_id, Rule.check_category.is_not(None)
+    )
+    if rule_set_id is not None:
+        stmt = stmt.where(Rule.rule_set_id == rule_set_id)
+    rows = db.execute(stmt.group_by(Rule.check_category)).all()
     return {str(k): int(v) for k, v in rows if k}
 
 
@@ -273,26 +457,40 @@ def create_intent(
     description: str | None = None,
     sort_order: int = 100,
     status: str = "active",
-) -> CheckIntent:
+    rule_set_id: uuid.UUID | None = None,
+) -> CheckIntent | ScopedCheckIntent:
     """新建检查项（**不再接受别名参数**：别名只能由本体解析或 Resolution 产生）。"""
 
     canonical = str(name).strip()
     if not canonical:
         raise ValueError("检查项名称不能为空")
-    if find_intent(db, tenant_id, canonical) is not None:
+    row = find_intent(db, tenant_id, canonical)
+    if row is None:
+        row = CheckIntent(
+            tenant_id=tenant_id,
+            name=canonical,
+            description=description,
+            aliases=[],
+            sort_order=sort_order,
+            source="manual",
+            status=status,
+        )
+        db.add(row)
+        db.flush()
+    elif rule_set_id is None:
         raise ValueError(f"检查项「{canonical}」已存在")
-    row = CheckIntent(
-        tenant_id=tenant_id,
-        name=canonical,
-        description=description,
-        aliases=[],
-        sort_order=sort_order,
-        source="manual",
-        status=status,
-    )
-    db.add(row)
+    member = None
+    if rule_set_id is not None:
+        member, created = _ensure_membership(
+            db, tenant_id, rule_set_id, row, status=status, source="manual"
+        )
+        if not created:
+            raise ValueError(f"当前规则集已包含检查项「{canonical}」")
     db.commit()
     db.refresh(row)
+    if member is not None:
+        db.refresh(member)
+        return ScopedCheckIntent(row, member)
     return row
 
 
@@ -305,7 +503,8 @@ def update_intent(
     description: str | None = None,
     sort_order: int | None = None,
     status: str | None = None,
-) -> Optional[CheckIntent]:
+    rule_set_id: uuid.UUID | None = None,
+) -> Optional[CheckIntent | ScopedCheckIntent]:
     """更新检查项。改名会同步改写存量规则的 check_category / intents / 规则集清单。
 
     **不再接受别名参数**：人不可直接维护全局别名表（改名保留旧名作别名由
@@ -319,10 +518,29 @@ def update_intent(
     ).scalars().first()
     if row is None:
         return None
+    member = (
+        _membership(db, tenant_id, rule_set_id, row.id)
+        if rule_set_id is not None
+        else None
+    )
+    if rule_set_id is not None and member is None:
+        return None
 
     old_name = row.name
     new_name = str(name).strip() if name is not None else None
     if new_name and new_name != old_name:
+        if rule_set_id is not None:
+            memberships = db.execute(
+                select(func.count(RuleSetCheckIntent.id)).where(
+                    RuleSetCheckIntent.tenant_id == tenant_id,
+                    RuleSetCheckIntent.check_intent_id == row.id,
+                )
+            ).scalar_one()
+            if int(memberships or 0) > 1:
+                raise ValueError(
+                    "该规范检查项被多个规则集使用，不能在单个规则集页面全局改名；"
+                    "请使用规则集内合并或本体治理入口"
+                )
         if find_intent(db, tenant_id, new_name) is not None:
             raise ValueError(f"检查项「{new_name}」已存在，如需合并请在原检查项里删掉另一个")
         row.name = new_name
@@ -333,26 +551,42 @@ def update_intent(
     if status is not None:
         if status not in ("active", "pending_review", "rejected"):
             raise ValueError(f"未知状态: {status}")
-        row.status = status
+        if member is not None:
+            member.status = status
+            if status == "active" and row.status == "pending_review":
+                row.status = "active"
+        else:
+            row.status = status
     db.flush()
 
     if new_name and new_name != old_name:
-        moved = rewrite_intent_refs(db, tenant_id, old_name, new_name)
+        moved = rewrite_intent_refs(
+            db, tenant_id, old_name, new_name, rule_set_id=rule_set_id
+        )
         logger.info("检查项改名: %s → %s（改写 %d 条引用）", old_name, new_name, moved)
 
     db.commit()
     db.refresh(row)
+    if member is not None:
+        db.refresh(member)
+        return ScopedCheckIntent(row, member)
     return row
 
 
 def rewrite_intent_refs(
-    db: Session, tenant_id: uuid.UUID, old_name: str, new_name: str
+    db: Session,
+    tenant_id: uuid.UUID,
+    old_name: str,
+    new_name: str,
+    *,
+    rule_set_id: uuid.UUID | None = None,
 ) -> int:
     """把存量规则里的旧检查项名改写为新名（check_category / intents / scope.intents）。"""
     changed = 0
-    rules = db.execute(
-        select(Rule).where(Rule.tenant_id == tenant_id)
-    ).scalars().all()
+    rules_stmt = select(Rule).where(Rule.tenant_id == tenant_id)
+    if rule_set_id is not None:
+        rules_stmt = rules_stmt.where(Rule.rule_set_id == rule_set_id)
+    rules = db.execute(rules_stmt).scalars().all()
     for rule in rules:
         touched = False
         if rule.check_category == old_name:
@@ -373,9 +607,10 @@ def rewrite_intent_refs(
             changed += 1
 
     # 规则集声明清单同步
-    for rs in db.execute(
-        select(RuleSet).where(RuleSet.tenant_id == tenant_id)
-    ).scalars().all():
+    sets_stmt = select(RuleSet).where(RuleSet.tenant_id == tenant_id)
+    if rule_set_id is not None:
+        sets_stmt = sets_stmt.where(RuleSet.id == rule_set_id)
+    for rs in db.execute(sets_stmt).scalars().all():
         cats = list(rs.check_categories or [])
         if old_name in cats:
             merged: list[str] = []
@@ -393,7 +628,9 @@ def merge_intent(
     tenant_id: uuid.UUID,
     source_id: uuid.UUID,
     target_id: uuid.UUID,
-) -> Optional[CheckIntent]:
+    *,
+    rule_set_id: uuid.UUID | None = None,
+) -> Optional[CheckIntent | ScopedCheckIntent]:
     """把 source 检查项合并进 target：改写存量引用，source 标记为 rejected 并留作别名。"""
     if source_id == target_id:
         raise ValueError("不能合并到自身")
@@ -411,6 +648,43 @@ def merge_intent(
         return None
 
     from . import ontology_resolver as onto
+
+    source_member = target_member = None
+    if rule_set_id is not None:
+        source_member = _membership(db, tenant_id, rule_set_id, source.id)
+        target_member = _membership(db, tenant_id, rule_set_id, target.id)
+        if source_member is None or target_member is None:
+            return None
+        rewrite_intent_refs(
+            db,
+            tenant_id,
+            source.name,
+            target.name,
+            rule_set_id=rule_set_id,
+        )
+        # 结论只在本规则集生效：别名写成员行，不写租户级注册表（否则会跨场景污染）。
+        # 仍走唯一别名写入器与闸门；收据表按 observed_name 唯一（租户级），这里
+        # 不复用 ``resolution`` 收据，来源记为 ``binding_promotion``（人工把源术语
+        # 绑定到本规则集的目标概念）。
+        additions = [
+            (str(alias).strip(), target.name)
+            for alias in [source.name, *(source_member.aliases or [])]
+            if str(alias).strip() and str(alias).strip() != target.name
+        ]
+        onto.apply_alias_mutation(
+            db,
+            row=target_member,
+            kind="check_intent",
+            additions=additions,
+            origin="binding_promotion",
+            resolver_type="human",
+            authorized=additions,
+        )
+        source_member.status = "rejected"
+        db.commit()
+        db.refresh(target)
+        db.refresh(target_member)
+        return ScopedCheckIntent(target, target_member)
 
     rewrite_intent_refs(db, tenant_id, source.name, target.name)
     # 旧名留作别名（保证后续导入写时归一到 target）——**人工动作写成 Resolution**，
@@ -466,7 +740,11 @@ def merge_intent(
 
 
 def delete_intent(
-    db: Session, tenant_id: uuid.UUID, intent_id: uuid.UUID
+    db: Session,
+    tenant_id: uuid.UUID,
+    intent_id: uuid.UUID,
+    *,
+    rule_set_id: uuid.UUID | None = None,
 ) -> bool:
     """删除检查项。仍被规则引用时拒绝删除（避免规则变成无主检查项）。"""
     row = db.execute(
@@ -476,15 +754,27 @@ def delete_intent(
     ).scalars().first()
     if row is None:
         return False
-    used = count_rules_by_intent(db, tenant_id).get(row.name, 0)
+    used = count_rules_by_intent(db, tenant_id, rule_set_id).get(row.name, 0)
     if used:
         raise ValueError(f"检查项「{row.name}」仍被 {used} 条规则使用，请先改名或合并")
-    db.delete(row)
+    if rule_set_id is not None:
+        member = _membership(db, tenant_id, rule_set_id, row.id)
+        if member is None:
+            return False
+        rule_set = _rule_set(db, tenant_id, rule_set_id)
+        rule_set.check_categories = [
+            item for item in (rule_set.check_categories or []) if item != row.name
+        ]
+        db.delete(member)
+    else:
+        db.delete(row)
     db.commit()
     return True
 
 
-def alias_counts(db: Session, tenant_id: uuid.UUID) -> dict[str, int]:
+def alias_counts(
+    db: Session, tenant_id: uuid.UUID, rule_set_id: uuid.UUID | None = None
+) -> dict[str, int]:
     """只读统计：``规范名 → 别名条数``（治理页展示别名规模；**不提供写入**）。
 
     别名本身由本体解析（``ontology_resolver``）唯一写入，人只提供 Resolution。
@@ -492,5 +782,5 @@ def alias_counts(db: Session, tenant_id: uuid.UUID) -> dict[str, int]:
 
     return {
         row.name: len([item for item in (row.aliases or []) if str(item).strip()])
-        for row in list_intents(db, tenant_id)
+        for row in list_intents(db, tenant_id, rule_set_id=rule_set_id)
     }

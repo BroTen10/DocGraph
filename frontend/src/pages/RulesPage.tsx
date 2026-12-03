@@ -255,7 +255,7 @@ export default function RulesPage() {
         ruleSetsApi.get(currentId),
         rulesApi.getDefectSummary(currentId).catch(() => null),
         // 检查项注册表：决定矩阵列与"未分类"归属；失败不阻塞规则列表
-        checkIntentsApi.list().catch(() => [] as CheckIntentItem[]),
+        checkIntentsApi.list(currentId).catch(() => [] as CheckIntentItem[]),
       ])
       setRules(r)
       setSnapshots(s)

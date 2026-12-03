@@ -828,7 +828,7 @@ def _known_check_categories(
 
     names: list[str] = []
     seen: set[str] = set()
-    for name in active_intent_names(db, tenant_id):
+    for name in active_intent_names(db, tenant_id, rule_set_id):
         name = str(name).strip()
         if name and name not in seen:
             seen.add(name)
@@ -1434,7 +1434,7 @@ def import_rules_from_text(
         resolve_or_register as register_check_intent,
     )
 
-    intent_alias_index = build_intent_alias_index(db, tenant_id)
+    intent_alias_index = build_intent_alias_index(db, tenant_id, rule_set_id)
     # 惰性读取：只在真的发现未登记检查项时才查设置，避免无谓的额外查询
     _auto_confirm_cache: bool | None = None
 

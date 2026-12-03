@@ -130,6 +130,12 @@ def init_db() -> None:
     from .migrations.ontology_candidates_v1 import apply_ontology_candidates_v1_migration
 
     apply_ontology_candidates_v1_migration(engine)
+    # 检查项本体保持租户级；确认/启用状态按规则集隔离，并回填历史 check_categories。
+    from .migrations.rule_set_check_intents_v1 import (
+        apply_rule_set_check_intents_v1_migration,
+    )
+
+    apply_rule_set_check_intents_v1_migration(engine)
     # 发布路径索引（Task E2.7 / C3）：2 个幂等只增索引，rules 表零列变更
     from .migrations.rule_publish_v1 import apply_rule_publish_v1_migration
 

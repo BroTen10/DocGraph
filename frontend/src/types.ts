@@ -1144,6 +1144,8 @@ export interface BuildInfo {
 /** 检查项（检查意图）注册表条目 */
 export interface CheckIntentItem {
   id: string
+  /** 本条状态/别名所属的规则集；规范概念本身仍为租户级共享。 */
+  rule_set_id?: string | null
   name: string
   description: string | null
   aliases: string[]

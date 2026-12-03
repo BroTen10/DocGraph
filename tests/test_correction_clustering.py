@@ -1778,6 +1778,9 @@ def test_g4_no_new_migration_module() -> None:
         "rule_graph_projection_v1",
         "rule_lifecycle_v2",
         "rule_publish_v1",
+        # v0.6.1 RST-09 登记：检查项确认/启用按规则集隔离（新表 + 由既有
+        # ``rule_sets.check_categories`` 幂等回填）；等值断言仍是"加性登记、非放宽"。
+        "rule_set_check_intents_v1",
         "security_v1",
     ], names
 

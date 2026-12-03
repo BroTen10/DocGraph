@@ -99,6 +99,7 @@ from .rule import Rule
 from .rule_import_run import RuleImportRun
 from .rule_parse_skill import RuleParseSkill
 from .rule_set import RuleSet
+from .rule_set_check_intent import RuleSetCheckIntent
 from .rule_snapshot import RuleSnapshot
 from .document_type import DocumentType
 from .field_binding import FieldBinding
@@ -152,6 +153,7 @@ __all__ = [
     "CanonicalFact",
     "CandidateRuleRevision",
     "CheckIntent",
+    "RuleSetCheckIntent",
     "Contract",
     "CorrectionEvent",
     "CorrectionKnowledge",

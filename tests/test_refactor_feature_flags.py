@@ -1270,6 +1270,8 @@ def test_review_task_captures_flags_snapshot(
         uuid4(),
         flags_world.contract_a,
         correlation_id="flags-review-1",
+        # 本用例只验证快照捕获，不构造发布版本；显式走历史兼容读径。
+        force_legacy=True,
     )
     assert done.wait(5)
 
@@ -1405,7 +1407,11 @@ def test_task_creation_survives_snapshot_failure(
         review_service, "_run_review_thread", lambda *a, **k: review_done.set()
     )
     review_task = review_service.start_review(
-        migrated_db, flags_world.tenant_a, uuid4(), flags_world.contract_a
+        migrated_db,
+        flags_world.tenant_a,
+        uuid4(),
+        flags_world.contract_a,
+        force_legacy=True,
     )
     assert review_done.wait(5)
     stored_review = _stored_review_task(migrated_db, review_task.id)

@@ -890,6 +890,9 @@ def judge_corrections_digest(
         line = f"- 人工把「{before}」纠正为「{after}」"
         if context:
             line += f"：{context}"
+        rationale = _short(event.human_rationale or "", context_chars)
+        if rationale:
+            line += f"；人工理由：{rationale}"
         line += f"（人工纠正 {int(recurrence.get(event.semantic_fingerprint, 1))} 次）"
         extra = _applicability_line(event.applicability)
         if used + len(line) + len(extra) > max_chars:

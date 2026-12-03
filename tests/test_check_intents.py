@@ -20,7 +20,10 @@ from sqlalchemy import select
 from conftest import authenticate
 
 from app import constants as C
-from app.models import CheckIntent, Rule, RuleSet
+from app.models import CheckIntent, Rule, RuleSet, RuleSetCheckIntent
+from app.migrations.rule_set_check_intents_v1 import (
+    apply_rule_set_check_intents_v1_migration,
+)
 from app.services import check_intent_service
 from app.services.rule_import_service import _known_check_categories, import_rules_from_text
 
@@ -243,6 +246,148 @@ def test_known_check_categories_feeds_only_active(migrated_db, seeded_tenant) ->
     assert set(C.CHECK_CATEGORIES).issubset(set(names))
 
 
+def test_check_intents_are_isolated_by_rule_set(migrated_db, admin_auth) -> None:
+    """费用规则集发现的待确认项，不得出现在贸易规则集或影响其确认状态。"""
+    tenant_id = admin_auth.tenant_id
+    expense = _make_rule_set(migrated_db, tenant_id)
+    trade = _make_rule_set(migrated_db, tenant_id)
+
+    expense_pending = check_intent_service.create_intent(
+        migrated_db,
+        tenant_id,
+        name="报销金额一致性",
+        status="pending_review",
+        rule_set_id=expense.id,
+    )
+    trade_active = check_intent_service.create_intent(
+        migrated_db,
+        tenant_id,
+        name="信息准确性",
+        status="active",
+        rule_set_id=trade.id,
+    )
+
+    assert [
+        row.name
+        for row in check_intent_service.list_intents(
+            migrated_db, tenant_id, rule_set_id=expense.id
+        )
+    ] == [expense_pending.name]
+    assert [
+        row.name
+        for row in check_intent_service.list_intents(
+            migrated_db, tenant_id, rule_set_id=trade.id
+        )
+    ] == [trade_active.name]
+
+    check_intent_service.update_intent(
+        migrated_db,
+        tenant_id,
+        expense_pending.id,
+        status="active",
+        rule_set_id=expense.id,
+    )
+    registry_row = check_intent_service.find_intent(
+        migrated_db, tenant_id, expense_pending.name
+    )
+    assert registry_row is not None and registry_row.status == "active"
+    assert check_intent_service.active_intent_names(
+        migrated_db, tenant_id, trade.id
+    ) == ["信息准确性"]
+
+
+def test_rule_count_and_merge_are_rule_set_scoped(migrated_db, admin_auth) -> None:
+    tenant_id = admin_auth.tenant_id
+    expense = _make_rule_set(migrated_db, tenant_id)
+    trade = _make_rule_set(migrated_db, tenant_id)
+    source = check_intent_service.create_intent(
+        migrated_db, tenant_id, name="金额核验", rule_set_id=expense.id
+    )
+    target = check_intent_service.create_intent(
+        migrated_db, tenant_id, name="信息准确性", rule_set_id=expense.id
+    )
+    check_intent_service.create_intent(
+        migrated_db, tenant_id, name="金额核验", rule_set_id=trade.id
+    )
+    check_intent_service.create_intent(
+        migrated_db, tenant_id, name="信息准确性", rule_set_id=trade.id
+    )
+    expense_rule = _add_rule(
+        migrated_db, tenant_id, expense.id, check_category="金额核验"
+    )
+    trade_rule = _add_rule(
+        migrated_db, tenant_id, trade.id, check_category="金额核验"
+    )
+
+    assert check_intent_service.count_rules_by_intent(
+        migrated_db, tenant_id, expense.id
+    ) == {"金额核验": 1}
+    check_intent_service.merge_intent(
+        migrated_db,
+        tenant_id,
+        source.id,
+        target.id,
+        rule_set_id=expense.id,
+    )
+    migrated_db.refresh(expense_rule)
+    migrated_db.refresh(trade_rule)
+    assert expense_rule.check_category == "信息准确性"
+    assert trade_rule.check_category == "金额核验"
+    assert check_intent_service.normalize_intent_name(
+        migrated_db, "金额核验", tenant_id, expense.id
+    ) == "信息准确性"
+    assert check_intent_service.normalize_intent_name(
+        migrated_db, "金额核验", tenant_id, trade.id
+    ) == "金额核验"
+
+
+def test_known_check_categories_never_reads_other_rule_set(
+    migrated_db, admin_auth
+) -> None:
+    tenant_id = admin_auth.tenant_id
+    expense = _make_rule_set(migrated_db, tenant_id)
+    trade = _make_rule_set(migrated_db, tenant_id)
+    check_intent_service.create_intent(
+        migrated_db,
+        tenant_id,
+        name="报销单金额一致性",
+        status="active",
+        rule_set_id=expense.id,
+    )
+    check_intent_service.create_intent(
+        migrated_db,
+        tenant_id,
+        name="信息准确性",
+        status="active",
+        rule_set_id=trade.id,
+    )
+
+    assert _known_check_categories(migrated_db, tenant_id, trade.id) == ["信息准确性"]
+
+
+def test_membership_migration_backfills_rule_set_categories(
+    migrated_db, admin_auth
+) -> None:
+    tenant_id = admin_auth.tenant_id
+    check_intent_service.create_intent(
+        migrated_db, tenant_id, name="历史检查项", status="pending_review"
+    )
+    rule_set = _make_rule_set(
+        migrated_db, tenant_id, check_categories=["历史检查项"]
+    )
+
+    from app.database import engine
+
+    apply_rule_set_check_intents_v1_migration(engine)
+    member = migrated_db.execute(
+        select(RuleSetCheckIntent).where(
+            RuleSetCheckIntent.rule_set_id == rule_set.id,
+            RuleSetCheckIntent.tenant_id == tenant_id,
+        )
+    ).scalar_one()
+    assert member.status == "pending_review"
+
+
 # ============ 导入集成（假 LLM + 真库）============
 
 
@@ -384,12 +529,15 @@ def test_import_does_not_flag_known_fields(migrated_db, admin_auth) -> None:
 # ============ HTTP 层：检查项管理 API ============
 
 
-def test_check_intent_api_crud(client, admin_auth) -> None:
+def test_check_intent_api_crud(client, admin_auth, migrated_db) -> None:
     headers = authenticate(client, admin_auth)
+    rule_set = _make_rule_set(migrated_db, admin_auth.tenant_id)
+    params = {"rule_set_id": str(rule_set.id)}
 
     created = client.post(
         "/api/check-intents",
         headers=headers,
+        params=params,
         json={"name": "金额一致性", "sort_order": 50},
     )
     assert created.status_code == 201, created.text
@@ -400,28 +548,34 @@ def test_check_intent_api_crud(client, admin_auth) -> None:
     rejected = client.post(
         "/api/check-intents",
         headers=headers,
+        params=params,
         json={"name": "另一个项", "aliases": ["金额校验"]},
     )
     assert rejected.status_code == 422
 
-    listed = client.get("/api/check-intents", headers=headers)
+    listed = client.get("/api/check-intents", headers=headers, params=params)
     assert listed.status_code == 200
     assert any(x["name"] == "金额一致性" for x in listed.json())
 
     renamed = client.put(
         f"/api/check-intents/{intent_id}",
         headers=headers,
+        params=params,
         json={"name": "金额核对"},
     )
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["name"] == "金额核对"
 
     target = client.post(
-        "/api/check-intents", headers=headers, json={"name": "信息准确性"}
+        "/api/check-intents",
+        headers=headers,
+        params=params,
+        json={"name": "信息准确性"},
     ).json()
     merged = client.post(
         f"/api/check-intents/{intent_id}/merge",
         headers=headers,
+        params=params,
         json={"target_id": target["id"]},
     )
     assert merged.status_code == 200, merged.text
@@ -430,15 +584,21 @@ def test_check_intent_api_crud(client, admin_auth) -> None:
 
     # 合并后源检查项已弃用且无引用 → 可删除
     assert client.delete(
-        f"/api/check-intents/{intent_id}", headers=headers
+        f"/api/check-intents/{intent_id}", headers=headers, params=params
     ).status_code == 200
 
 
-def test_check_intent_api_rejects_duplicate_name(client, admin_auth) -> None:
+def test_check_intent_api_rejects_duplicate_name(client, admin_auth, migrated_db) -> None:
     headers = authenticate(client, admin_auth)
-    client.post("/api/check-intents", headers=headers, json={"name": "重复项"})
+    rule_set = _make_rule_set(migrated_db, admin_auth.tenant_id)
+    params = {"rule_set_id": str(rule_set.id)}
+    client.post(
+        "/api/check-intents", headers=headers, params=params, json={"name": "重复项"}
+    )
 
-    again = client.post("/api/check-intents", headers=headers, json={"name": "重复项"})
+    again = client.post(
+        "/api/check-intents", headers=headers, params=params, json={"name": "重复项"}
+    )
 
     assert again.status_code == 400
-    assert "已存在" in again.json()["detail"]
+    assert "已包含" in again.json()["detail"]

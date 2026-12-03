@@ -8,8 +8,8 @@ import type { ColumnsType } from 'antd/es/table'
 import { checkIntentsApi, getErrorMessage } from '../api/client'
 import type { CheckIntentItem } from '../types'
 import { useAuth } from '../auth/AuthContext'
+import { useRuleSet } from '../context/RuleSetContext'
 import PageHeader from '../components/PageHeader'
-import OntologyResolutionCard from '../components/OntologyResolutionCard'
 
 const { Text } = Typography
 
@@ -23,9 +23,6 @@ const { Text } = Typography
 export const CHECK_INTENTS_ADVANCED_NOTE =
   '本页属「高级配置」：新场景不必经此。规则导入时大模型会自动发现并登记检查项；' +
   '只有 LLM 判不了（同一检查项的两种叫法）时才需要在这里用「合并」给出结论。'
-
-/** 本页只裁决检查项候选；常量数组保证 `React.memo` 的 props 身份稳定。 */
-const CHECK_INTENT_KINDS = ['check_intent']
 
 const SOURCE_LABEL: Record<string, string> = {
   seed: '内置',
@@ -46,6 +43,7 @@ const SOURCE_LABEL: Record<string, string> = {
  */
 export default function CheckIntentsPage() {
   const { hasPermission } = useAuth()
+  const { currentId, current: currentRuleSet } = useRuleSet()
   const canManage = hasPermission('rules.manage')
 
   const [activeTab, setActiveTab] = useState('active')
@@ -65,16 +63,20 @@ export default function CheckIntentsPage() {
   const [mergeTargetId, setMergeTargetId] = useState<string | undefined>(undefined)
 
   const load = useCallback(async () => {
+    if (!currentId) {
+      setItems([])
+      return
+    }
     setLoading(true)
     try {
-      const rows = await checkIntentsApi.list()
+      const rows = await checkIntentsApi.list(currentId)
       setItems(rows)
     } catch (e) {
       message.error('加载检查项失败: ' + getErrorMessage(e))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [currentId])
 
   useEffect(() => { void load() }, [load])
 
@@ -104,10 +106,11 @@ export default function CheckIntentsPage() {
   }
 
   const submitEdit = async () => {
+    if (!currentId) return
     const values = await form.validateFields()
     try {
       if (editing) {
-        await checkIntentsApi.update(editing.id, {
+        await checkIntentsApi.update(currentId, editing.id, {
           name: values.name,
           description: values.description || null,
           sort_order: values.sort_order,
@@ -119,7 +122,7 @@ export default function CheckIntentsPage() {
             : '已保存',
         )
       } else {
-        await checkIntentsApi.create({
+        await checkIntentsApi.create(currentId, {
           name: values.name,
           description: values.description || null,
           sort_order: values.sort_order,
@@ -135,8 +138,9 @@ export default function CheckIntentsPage() {
   }
 
   const setStatus = async (row: CheckIntentItem, status: string) => {
+    if (!currentId) return
     try {
-      await checkIntentsApi.update(row.id, { status })
+      await checkIntentsApi.update(currentId, row.id, { status })
       message.success(status === 'active' ? `已确认「${row.name}」` : `已停用「${row.name}」`)
       await load()
     } catch (e) {
@@ -145,9 +149,9 @@ export default function CheckIntentsPage() {
   }
 
   const submitMerge = async () => {
-    if (!mergeSource || !mergeTargetId) return
+    if (!currentId || !mergeSource || !mergeTargetId) return
     try {
-      await checkIntentsApi.merge(mergeSource.id, mergeTargetId)
+      await checkIntentsApi.merge(currentId, mergeSource.id, mergeTargetId)
       message.success('已合并，存量规则引用已改写到目标检查项')
       setMergeOpen(false)
       setMergeSource(null)
@@ -159,8 +163,9 @@ export default function CheckIntentsPage() {
   }
 
   const remove = async (row: CheckIntentItem) => {
+    if (!currentId) return
     try {
-      await checkIntentsApi.delete(row.id)
+      await checkIntentsApi.delete(currentId, row.id)
       message.success('已删除')
       await load()
     } catch (e) {
@@ -266,7 +271,7 @@ export default function CheckIntentsPage() {
     <div>
       <PageHeader
         title="检查项"
-        subtitle="检查项（检查意图）注册表：规则导入发现的检查项先进入待确认，确认后才参与规则矩阵分列与执行分派；支持改名、合并、别名归一"
+        subtitle={`当前规则集「${currentRuleSet?.name ?? '未选择'}」的检查项：确认、合并和统计只影响当前规则集`}
       />
 
       <Alert
@@ -322,22 +327,6 @@ export default function CheckIntentsPage() {
           pagination={false}
         />
       </Card>
-
-      {/*
-        Task E6.3 C4：检查项本体候选（人工裁决）。
-        别名由服务生成（只读展示在上方表格），人只在这里给结论；
-        动作集合逐字来自后端 allowed_actions，本页不新建写通道。
-      */}
-      <div style={{ marginTop: 16 }}>
-        <OntologyResolutionCard
-          kinds={CHECK_INTENT_KINDS}
-          title="检查项本体候选（人工裁决）"
-          onResolved={load}
-          // 本页 canManage 与卡片同源（rules.manage）⇒ 显式把页面口径传下去
-          // （卡片缺该权限时也自行只读，这里是双保险，不放宽任何权限）
-          readOnly={!canManage}
-        />
-      </div>
 
       <Modal
         title={editing ? `编辑检查项：${editing.name}` : '新建检查项'}

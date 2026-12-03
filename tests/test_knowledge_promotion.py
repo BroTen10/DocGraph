@@ -100,6 +100,9 @@ FORBIDDEN_EFFECT_WRITES = frozenset(
 #: E7.1 冻结的迁移模块清单（E7.3 **零新模块**）。E8.2 I1 是**首例**"后来任务往既有冻结
 #: 清单加模块"：清单是"新模块必须有意识地被看见"的绊线（等值断言，加一行仍未放宽），
 #: 本次模块是 ``legacy_alias_seed_backfill``（纯数据回填、零 DDL，见 plan §I1）。
+#: v0.6.1 RST-09 登记第二例：``rule_set_check_intents_v1``（检查项确认/启用按规则集隔离，
+#: 新表 + 由既有 ``rule_sets.check_categories`` 幂等回填；不并入其它模块是因为它是独立的
+#: schema 对象与独立回填语义）。
 FROZEN_MIGRATION_MODULES = [
     "__init__",
     "backfill_rule_versions_v0",
@@ -113,6 +116,7 @@ FROZEN_MIGRATION_MODULES = [
     "rule_graph_projection_v1",
     "rule_lifecycle_v2",
     "rule_publish_v1",
+    "rule_set_check_intents_v1",
     "security_v1",
 ]
 

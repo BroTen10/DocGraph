@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -78,6 +79,150 @@ JUDGE_BATCH_SIZE = 8
 JUDGE_MAX_RETRIES = 2
 
 _VERDICTS = ("pass", "fail", "unverifiable")
+
+
+def _rule_requested_fields(intents: list[dict]) -> tuple[str, ...]:
+    """收集规则本身声明需要的字段。
+
+    字段名来自 LLM 编译后的规则意图，而不是人工维护的关键词表；
+    这个集合只限定“本次需要索引哪些原文事实”，不参与结论判定。
+    """
+
+    fields: list[str] = []
+    for intent in intents:
+        for need in intent.get("evidence_needed") or []:
+            if not isinstance(need, dict):
+                continue
+            field_name = str(need.get("field") or "").strip()
+            if field_name and field_name not in fields:
+                fields.append(field_name)
+    return tuple(fields)
+
+
+def _raw_key_values(text: str, field_name: str) -> list[tuple[str, int, str]]:
+    """在 OCR 原文中定位通用的 ``字段:值`` 片段。
+
+    只接受规则已声明的完整字段名，且必须有明确分隔符；这是对 OCR
+    原文的通用结构化投影，不猜同义词、不猜文档类型、不产生判定。
+    """
+
+    if not text or not field_name:
+        return []
+    label = re.escape(field_name)
+    # 值截止于下一个“空白 + 字段名 + 分隔符”或行尾。
+    pattern = re.compile(
+        rf"(?:^|\s){label}\s*[:：=]\s*(?P<value>.+?)"
+        rf"(?=(?:\s+[\w\u4e00-\u9fff（）()/.\-·]{{1,40}}\s*[:：=])|$)"
+    )
+    found: list[tuple[str, int, str]] = []
+    seen: set[str] = set()
+    for line_no, raw_line in enumerate(str(text).splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        for match in pattern.finditer(line):
+            value = match.group("value").strip().rstrip("，,;；")
+            if not value or value in seen:
+                continue
+            seen.add(value)
+            found.append((value, line_no, line))
+    return found
+
+
+def _enrich_legacy_bundle_from_rule_fields(
+    bundle: dict, docs: list[Document], intents: list[dict]
+) -> int:
+    """把原文中“规则需要但 OCR 结构化字段漏提”的事实加入 V1 证据包。
+
+    仅作 legacy 证据包的就地补索引；无损 V2 有自己的检索/裁决链路。
+    补入后仍必须经过 Judge 语义判断与 Python 验证门重算。
+    """
+
+    requested = _rule_requested_fields(intents)
+    if not requested:
+        return 0
+    docs_by_name = {str(doc.file_name): doc for doc in docs}
+    added = 0
+    index = bundle.setdefault("index", {})
+    for entry in bundle.get("docs") or []:
+        if not isinstance(entry, dict):
+            continue
+        doc = docs_by_name.get(str(entry.get("file_name") or ""))
+        if doc is None:
+            continue
+        facts = entry.setdefault("facts", [])
+        existing = {str(fact.get("key") or "") for fact in facts if isinstance(fact, dict)}
+        for field_name in requested:
+            if field_name in existing:
+                continue
+            for value, line_no, raw_line in _raw_key_values(doc.ocr_text or "", field_name):
+                fact = {
+                    "key": field_name,
+                    "value": value,
+                    "raw": raw_line,
+                    "line": line_no,
+                    "source": "ocr_key_value_recovery",
+                }
+                facts.append(fact)
+                index.setdefault(field_name, []).append(
+                    {
+                        "doc": entry.get("file_name"),
+                        "doc_type": entry.get("doc_type"),
+                        "value": value,
+                    }
+                )
+                added += 1
+            if any(
+                isinstance(fact, dict) and str(fact.get("key") or "") == field_name
+                for fact in facts
+            ):
+                existing.add(field_name)
+    if added:
+        stats = bundle.setdefault("stats", {})
+        stats["facts"] = sum(
+            len(entry.get("facts") or [])
+            for entry in bundle.get("docs") or []
+            if isinstance(entry, dict)
+        )
+        stats["facts_with_raw"] = sum(
+            1
+            for entry in bundle.get("docs") or []
+            if isinstance(entry, dict)
+            for fact in entry.get("facts") or []
+            if isinstance(fact, dict) and fact.get("raw")
+        )
+        stats["ocr_key_value_recovered"] = added
+    return added
+
+
+def _rewrite_unique_document_type_operand(bundle: dict, operand: Any) -> Any:
+    """验证前把类型名不一致但证据来源唯一的操作数改写为实际类型。"""
+
+    if not isinstance(operand, dict):
+        return operand
+    if "date_diff" in operand and isinstance(operand.get("date_diff"), dict):
+        return {
+            **operand,
+            "date_diff": {
+                key: _rewrite_unique_document_type_operand(value,)
+                if key in ("from", "to") else value
+                for key, value in operand["date_diff"].items()
+            },
+        }
+    cite = str(operand.get("cite") or "").strip()
+    requested_type = str(operand.get("doc_type") or "").strip()
+    if not cite or not requested_type:
+        return operand
+    candidates = []
+    for entry in bundle.get("docs") or []:
+        for fact in entry.get("facts") or []:
+            key = str(fact.get("key") or "")
+            if key == cite or key.rstrip("（元）") == cite.rstrip("（元"):
+                candidates.append((str(entry.get("doc_type") or ""), entry.get("file_name")))
+    actual_types = {kind for kind, _name in candidates if kind}
+    if len(actual_types) != 1 or requested_type in actual_types:
+        return operand
+    return {**operand, "doc_type": next(iter(actual_types))}
 
 
 class JudgeReport:
@@ -369,6 +514,12 @@ def verify_verdict(
         checks = []
     failed_checks = 0
     for check in checks:
+        if isinstance(check, dict):
+            check = dict(check)
+            if "left" in check:
+                check["left"] = _rewrite_unique_document_type_operand(bundle, check["left"])
+            if "right" in check:
+                check["right"] = _rewrite_unique_document_type_operand(bundle, check["right"])
         outcome = evaluate_check(bundle, check)
         if not outcome.get("ok"):
             errors.append(f"check_failed:{outcome.get('reason')}")
@@ -679,7 +830,7 @@ def _shadow_probe_v2(
 def judge_system_prompt(db: Optional[Session], tenant_id: Optional[uuid.UUID], base_prompt: str) -> str:
     """判定系统提示词 = 配置的提示词 + 人工纠正回灌。
 
-    人工纠正只作为**数据**注入（"人工把不通过纠正为通过：<规则摘要>"），
+    人工纠正只作为**数据**注入（结论变化 + 规则摘要 + 人工理由），
     不在 Python 里为任何情形写死判定分支；账本读取失败时退回原提示词。
     """
     if db is None or tenant_id is None:
@@ -695,7 +846,9 @@ def judge_system_prompt(db: Optional[Session], tenant_id: Optional[uuid.UUID], b
         return base_prompt
     return (
         base_prompt
-        + "\n\n### 人工纠正过的判定（同类情形按人工结论判，不要重复出错）\n"
+        + "\n\n### 人工纠正过的判定记录\n"
+        + "先理解人工理由并核对当前证据；若理由要求补充或重读证据，应先补证，"
+        + "不得只复刻历史结论。仅在事实与适用范围一致时参考人工结论。\n"
         + digest
     )
 
@@ -806,6 +959,11 @@ def run_unified_judgement(
     if not intents:
         report.enabled = False
         return report
+    if not v2_authoritative:
+        # legacy 投影可能因旧 OCR 字段模板漏掉规则后来要求的字段。
+        # 在送审前按“规则声明的需求”补索引 OCR 原文，使模型引用与
+        # 机器重算看到同一份证据；不为任何客户/单据/规则写专用分支。
+        _enrich_legacy_bundle_from_rule_fields(bundle, docs, intents)
 
     override_deterministic = True
     if db is not None and tenant_id is not None:

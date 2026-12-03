@@ -587,7 +587,7 @@ class _FakeResult:
         return []
 
     def first(self):
-        return None
+        return self._scalar
 
     def scalar_one_or_none(self):
         return self._scalar
@@ -602,7 +602,9 @@ class _FakeDB:
             for description in _statement.column_descriptions
         ):
             return _FakeResult(
-                scalar=SimpleNamespace(tenant_id=uuid.UUID(int=1))
+                scalar=SimpleNamespace(
+                    tenant_id=uuid.UUID(int=1), check_categories=[]
+                )
             )
         return _FakeResult()
 

@@ -553,7 +553,7 @@ export const reviewsApi = {
   byDoc: (taskId: string) => http.get<ReviewResultByDoc>(`/reviews/${taskId}/by-doc`).then((r) => r.data),
   /**
    * 问题状态流转与**人工纠正判定结论**（批次 9 + 修正闭环）。
-   * 传 result 表示人工改判：改判会进人工修正账本并回灌判定提示词，同类问题不再判错。
+   * 传 result 表示人工改判：结论、理由与证据引用会进入修正账本，供后续判定改进。
    * Task E6.5：`applicability` = 人工改判的**适用范围**（闭集五值，由后端
    * `summary.escalation.applicability_values` 下发）；它逐字进纠正账本并被判定提示词读到。
    */
@@ -613,23 +613,39 @@ export const versionApi = {
 }
 
 export const checkIntentsApi = {
-  /** 检查项注册表列表（可按状态过滤） */
-  list: (params?: { status?: string }) =>
-    http.get<CheckIntentItem[]>('/check-intents', { params }).then((r) => r.data),
-  /** 新建检查项 */
-  create: (data: CheckIntentCreate) =>
-    http.post<CheckIntentItem>('/check-intents', data).then((r) => r.data),
-  /** 更新（改名会同步改写存量规则的引用；别名用于后续导入写时归一） */
-  update: (id: string, data: CheckIntentUpdate) =>
-    http.put<CheckIntentItem>(`/check-intents/${id}`, data).then((r) => r.data),
-  /** 合并进目标检查项 */
-  merge: (id: string, targetId: string) =>
+  /** 当前规则集的检查项成员列表（可按状态过滤） */
+  list: (ruleSetId: string, params?: { status?: string }) =>
     http
-      .post<CheckIntentItem>(`/check-intents/${id}/merge`, { target_id: targetId })
+      .get<CheckIntentItem[]>('/check-intents', {
+        params: { rule_set_id: ruleSetId, ...params },
+      })
+      .then((r) => r.data),
+  /** 新建检查项 */
+  create: (ruleSetId: string, data: CheckIntentCreate) =>
+    http
+      .post<CheckIntentItem>('/check-intents', data, { params: { rule_set_id: ruleSetId } })
+      .then((r) => r.data),
+  /** 更新（改名会同步改写存量规则的引用；别名用于后续导入写时归一） */
+  update: (ruleSetId: string, id: string, data: CheckIntentUpdate) =>
+    http
+      .put<CheckIntentItem>(`/check-intents/${id}`, data, {
+        params: { rule_set_id: ruleSetId },
+      })
+      .then((r) => r.data),
+  /** 合并进目标检查项 */
+  merge: (ruleSetId: string, id: string, targetId: string) =>
+    http
+      .post<CheckIntentItem>(
+        `/check-intents/${id}/merge`,
+        { target_id: targetId },
+        { params: { rule_set_id: ruleSetId } },
+      )
       .then((r) => r.data),
   /** 删除（仍被规则引用时会拒绝） */
-  delete: (id: string) =>
-    http.delete(`/check-intents/${id}`).then((r) => r.data),
+  delete: (ruleSetId: string, id: string) =>
+    http
+      .delete(`/check-intents/${id}`, { params: { rule_set_id: ruleSetId } })
+      .then((r) => r.data),
 }
 
 export const docTypesApi = {

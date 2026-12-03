@@ -33,6 +33,7 @@ import json
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 _TEST_DIR = Path(__file__).resolve().parent
@@ -920,7 +921,9 @@ def test_b11_final_product_replay_reproduces_source_pin(
     ) == _result_fingerprint(source_rows)
 
 
-def test_b2_no_published_version_marks_legacy(pin_world: PinWorld, inline_pipeline) -> None:
+def test_b2_no_published_version_pins_latest_built_graph_snapshot(
+    pin_world: PinWorld, inline_pipeline
+) -> None:
     with session_for(pin_world.tenant_id) as db:
         empty_set = new_rule_set(db, pin_world.tenant_id, prefix="e33-empty2")
         contract = Contract(
@@ -929,16 +932,52 @@ def test_b2_no_published_version_marks_legacy(pin_world: PinWorld, inline_pipeli
             contract_no=f"E33-EMPTY-{uuid.uuid4().hex[:6]}",
         )
         db.add(contract)
+        older = RuleSnapshot(
+            tenant_id=pin_world.tenant_id,
+            rule_set_id=empty_set.id,
+            snapshot_time=datetime(2026, 1, 1),
+            rule_count=0,
+            rules_json=[],
+            graph_id=f"graph_e33_old_{uuid.uuid4().hex[:8]}",
+        )
+        latest = RuleSnapshot(
+            tenant_id=pin_world.tenant_id,
+            rule_set_id=empty_set.id,
+            snapshot_time=datetime(2026, 1, 2),
+            rule_count=0,
+            rules_json=[],
+            graph_id=f"graph_e33_latest_{uuid.uuid4().hex[:8]}",
+        )
+        db.add_all([older, latest])
         db.commit()
         contract_id = contract.id
+        latest_snapshot_id = latest.id
     with session_for(pin_world.tenant_id) as db:
         task = review_service.start_review(
             db, pin_world.tenant_id, uuid.uuid4(), contract_id
         )
-    assert task.legacy_version_mode is True
-    assert task.rule_set_version_id is None
-    assert _snapshot(task)["legacy_reason"] == rvp.REASON_NO_PUBLISHED
-    assert _snapshot(task)["version"] == {}
+        task_id = task.id
+    stored = _task(task_id, pin_world.tenant_id)
+    assert stored.legacy_version_mode is True
+    assert stored.rule_set_version_id is None
+    assert stored.snapshot_id == latest_snapshot_id
+    assert _snapshot(stored)["legacy_reason"] == rvp.REASON_NO_PUBLISHED
+    assert _snapshot(stored)["legacy_snapshot_id"] == str(latest_snapshot_id)
+
+    # 已创建任务的图谱 pin 不随后续构图漂移。
+    with session_for(pin_world.tenant_id) as db:
+        db.add(
+            RuleSnapshot(
+                tenant_id=pin_world.tenant_id,
+                rule_set_id=empty_set.id,
+                snapshot_time=datetime(2026, 1, 3),
+                rule_count=0,
+                rules_json=[],
+                graph_id=f"graph_e33_future_{uuid.uuid4().hex[:8]}",
+            )
+        )
+        db.commit()
+    assert _task(task_id, pin_world.tenant_id).snapshot_id == latest_snapshot_id
 
 
 def test_b3_strict_mode_rejects_when_no_version(pin_world: PinWorld, inline_pipeline) -> None:
@@ -983,6 +1022,12 @@ def test_b4_final_product_path_ignores_retired_off_mode(
     assert snapshot["version"]["version_id"] == str(pin_world.v1)
     assert snapshot["pin_source"] == rvp.PIN_SOURCE_ACTIVE
     assert snapshot["execution"]["read_mode"] == rvp.EXECUTION_VERSION
+    for key in (
+        "evidence.v2_mode",
+        "review.evidence_plan_v2_mode",
+        "review.evidence_bundle_v2_mode",
+    ):
+        assert task.feature_flags_snapshot["flags"][key] == "on"
 
 
 def test_b5_final_product_path_ignores_retired_shadow_mode(
@@ -1963,7 +2008,7 @@ def test_g1_compat_matrix(world: World, pin_world: PinWorld, graph_ready, inline
     assert (row3.legacy_version_mode, row3.rule_set_version_id) == (True, None)
     assert _snapshot(row3)["legacy_reason"] == rvp.REASON_EXPLICIT_SNAPSHOT
 
-    # 行 4：两者都无（规则集没有 published 版本）
+    # 行 4：两者都无（规则集没有 published 版本）⇒ 显式 legacy 兼容
     with session_for(pin_world.tenant_id) as db:
         empty_set = new_rule_set(db, pin_world.tenant_id, prefix="e33-matrix-empty")
         contract = Contract(
@@ -1978,9 +2023,10 @@ def test_g1_compat_matrix(world: World, pin_world: PinWorld, graph_ready, inline
         row4 = review_service.start_review(
             db, pin_world.tenant_id, uuid.uuid4(), contract_id
         )
+        row4_id = row4.id
+    row4 = _task(row4_id, pin_world.tenant_id)
     assert (row4.legacy_version_mode, row4.rule_set_version_id) == (True, None)
     assert _snapshot(row4)["legacy_reason"] == rvp.REASON_NO_PUBLISHED
-    assert _snapshot(row4)["version"] == {} and _snapshot(row4)["graph"] == {}
 
 
 # ============================================================================

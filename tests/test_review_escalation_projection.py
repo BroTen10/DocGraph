@@ -47,6 +47,7 @@ from sqlalchemy import select  # noqa: E402
 
 from app.models import (  # noqa: E402
     Contract,
+    CorrectionEvent,
     Document,
     LlmCorrection,
     ReviewResult,
@@ -542,6 +543,58 @@ def test_b2_on_classifies_five_shapes_and_counts_with_one_function(db) -> None:
         assert row["escalation"]["writable"] is expected
 
 
+def test_b2b_related_docs_include_missing_side_and_judge_citations(db) -> None:
+    """跨文档比较不能因一侧缺字段，就把该侧原件从对照附件中移除。"""
+
+    tenant, task, source = _world(db, mode="on")
+    target = _document(db, tenant.id, task.contract, doc_type="送货单")
+    source.file_name = "报关单.pdf"
+    target.file_name = "送货单.pdf"
+    row = _review_result(
+        db,
+        task,
+        source,
+        detail={
+            "evidence": {
+                "source": {"docs": [{"doc_id": str(source.id)}]},
+                "target": {
+                    "docs": [],
+                    "missing_fields": [
+                        {"field": "动态字段", "doc_files": [target.file_name]}
+                    ],
+                },
+            },
+            "judge": {
+                "citations": [{"doc": target.file_name, "key": "动态字段"}],
+            },
+        },
+    )
+    db.commit()
+
+    payload = _by_rule(db, tenant.id, task.id)
+    item = next(item for item in payload["results"] if item["id"] == str(row.id))
+    assert {doc["doc_id"] for doc in item["related_docs"]} == {
+        str(source.id),
+        str(target.id),
+    }
+
+    review_service.update_result_status(
+        db,
+        tenant.id,
+        row.id,
+        verdict="pass",
+        note="应先补读缺失证据再判定",
+    )
+    event = db.execute(
+        select(CorrectionEvent).where(
+            CorrectionEvent.tenant_id == tenant.id,
+            CorrectionEvent.subject_ref["target_id"].astext == str(row.id),
+        )
+    ).scalars().one()
+    assert {ref.get("document_id") for ref in event.evidence_refs} >= {str(source.id)}
+    assert {ref.get("file_name") for ref in event.evidence_refs} >= {target.file_name}
+
+
 def test_b3_legacy_unverifiable_is_counted_and_not_queued(db) -> None:
     """R7：legacy 缺件（``unverifiable`` 无升级信号）**不入队**，但**如实计数 + 逐字说明**。"""
 
@@ -1031,9 +1084,21 @@ def test_d1_applicability_reaches_the_correction_digest(db) -> None:
     assert correction.scope == "review_judge" and correction.field == "result"
     assert "适用范围：this_rule" in (correction.context or "")
 
+    event = db.execute(
+        select(CorrectionEvent).where(
+            CorrectionEvent.tenant_id == tenant.id,
+            CorrectionEvent.subject_ref["target_id"].astext == str(row.id),
+        )
+    ).scalars().one()
+    assert event.human_rationale == "容差内"
+    assert event.evidence_refs == [
+        {"document_id": str(document.id), "role": "primary"}
+    ]
+
     digest = correction_ledger.judge_corrections_digest(db, tenant.id)
     assert "适用范围：this_rule" in digest, digest
     assert "人工把「不通过」纠正为「通过」" in digest
+    assert "人工理由：容差内" in digest
     # 既有内容（规则摘要）仍被回灌
     assert "发票金额必须等于报销单金额" in digest
 

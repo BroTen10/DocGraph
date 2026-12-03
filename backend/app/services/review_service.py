@@ -251,6 +251,9 @@ def start_review(
         flags,
         "review.version_pinned_mode",
         "graph.projection_v2_mode",
+        "evidence.v2_mode",
+        "review.evidence_plan_v2_mode",
+        "review.evidence_bundle_v2_mode",
     )
     flags_snapshot, pipeline_version = capture_task_context(
         db, tenant_id, "review", rule_set_id=contract.rule_set_id, snapshot=flags
@@ -273,12 +276,42 @@ def start_review(
         snapshot_id=snapshot_id,
         snapshot_extra=snapshot_extra,
         force_legacy=force_legacy,
+        # 不在产品入口强制覆盖严格档：当前构图链路的发布物仍是
+        # RuleSnapshot，因此无 V2 published version 时需保留显式 legacy 兼容语义。
+        # 需要强制 V2 版本的部署仍可通过
+        # review.version_pinned_require_version=true 拒绝启动。
+        require_version=None,
     )
+    # “图谱构建完成即生效”的兼容契约：如果尚无 V2 发布版本，
+    # 将本规则集最近一次成功构建的 legacy 图谱快照固定到任务。
+    # 这防止 worker 执行期间再次构图而读到另一张图，也不会把快照伪装成
+    # 具有完整执行计划的 V2 published version。
+    effective_snapshot_id = snapshot_id
+    pin_snapshot = dict(pin.snapshot)
+    if (
+        effective_snapshot_id is None
+        and pin.legacy_version_mode
+        and pin.legacy_reason == review_version_pin.REASON_NO_PUBLISHED
+    ):
+        latest_snapshot = db.execute(
+            select(RuleSnapshot)
+            .where(
+                RuleSnapshot.tenant_id == tenant_id,
+                RuleSnapshot.rule_set_id == contract.rule_set_id,
+                RuleSnapshot.graph_id.is_not(None),
+            )
+            .order_by(RuleSnapshot.snapshot_time.desc())
+            .limit(1)
+        ).scalars().first()
+        if latest_snapshot is not None:
+            effective_snapshot_id = latest_snapshot.id
+            pin_snapshot["legacy_snapshot_id"] = str(latest_snapshot.id)
+
     # 创建任务（pin 与任务行同一次 commit）
     task = ReviewTask(
         tenant_id=tenant_id,
         contract_id=contract_id,
-        snapshot_id=snapshot_id,
+        snapshot_id=effective_snapshot_id,
         status="running",
         progress=0,
         stage="初始化",
@@ -289,7 +322,7 @@ def start_review(
         feature_flags_snapshot=flags_snapshot,
         rule_set_version_id=pin.version_id,
         graph_projection_id=pin.projection_id,
-        pipeline_snapshot=pin.snapshot,
+        pipeline_snapshot=pin_snapshot,
         legacy_version_mode=pin.legacy_version_mode,
     )
     db.add(task)
@@ -308,7 +341,7 @@ def start_review(
                 tenant_id,
                 task_id,
                 contract_id,
-                snapshot_id,
+                effective_snapshot_id,
             )
 
     t = threading.Thread(target=_run_in_thread, name=f"review-{task_id}", daemon=True)
@@ -1919,22 +1952,96 @@ def _load_document_lookup(
 
 
 def _evidence_docs(detail: dict | None) -> list[dict]:
-    """从 result.detail.evidence 中提取参与比对的文档名/ID。
+    """从结果证据中提取所有参与比对的文档名/ID。
 
-    兼容旧证据只记录 doc_name 的情况；新证据会同时记录 doc_id。
+    “字段缺失”也是证据事实，不能因为文档落在 ``missing_fields`` 或 Judge 引用里，
+    就从原件对照中消失。兼容旧证据只记录文件名，以及 V2 引用只记录 document_id。
     """
     if not isinstance(detail, dict):
         return []
-    evidence = detail.get("evidence") or {}
-    if not isinstance(evidence, dict):
-        return []
     out: list[dict] = []
-    for side in ("source", "target"):
-        entry = evidence.get(side) or {}
-        docs = entry.get("docs") if isinstance(entry, dict) else None
-        if isinstance(docs, list):
-            out.extend(d for d in docs if isinstance(d, dict))
+
+    def add_ref(value: object) -> None:
+        if isinstance(value, str) and value.strip():
+            out.append({"file_name": value.strip()})
+            return
+        if not isinstance(value, dict):
+            return
+        doc_id = value.get("doc_id") or value.get("document_id")
+        name = value.get("doc_name") or value.get("file_name") or value.get("doc")
+        if doc_id or name:
+            out.append({
+                "doc_id": str(doc_id) if doc_id else None,
+                "file_name": str(name) if name else None,
+            })
+
+    def add_missing_fields(value: object) -> None:
+        if not isinstance(value, list):
+            return
+        for missing in value:
+            if not isinstance(missing, dict):
+                continue
+            files = missing.get("doc_files") or []
+            if isinstance(files, list):
+                for file_ref in files:
+                    add_ref(file_ref)
+
+    evidence = detail.get("evidence") or {}
+    if isinstance(evidence, dict):
+        for side in ("source", "target"):
+            entry = evidence.get(side) or {}
+            if not isinstance(entry, dict):
+                continue
+            docs = entry.get("docs")
+            if isinstance(docs, list):
+                for doc in docs:
+                    add_ref(doc)
+            add_missing_fields(entry.get("missing_fields"))
+
+    # 一些 legacy 结果把缺口直接放在 detail 顶层。
+    add_missing_fields(detail.get("missing_fields"))
+
+    judge = detail.get("judge") or {}
+    if isinstance(judge, dict):
+        for key in ("citations", "citation_resolution"):
+            refs = judge.get(key)
+            if isinstance(refs, list):
+                for ref in refs:
+                    add_ref(ref)
+    citations = detail.get("citations")
+    if isinstance(citations, list):
+        for ref in citations:
+            add_ref(ref)
     return out
+
+
+def _correction_evidence_refs(result: ReviewResult) -> list[dict]:
+    """给人工修正事件保存可追溯的文档证据引用（领域中立、去重）。"""
+
+    refs: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
+    if result.doc_id:
+        refs.append({"document_id": str(result.doc_id), "role": "primary"})
+        seen_ids.add(str(result.doc_id))
+    for item in _evidence_docs(result.detail):
+        doc_id = str(item.get("doc_id") or "")
+        file_name = str(item.get("file_name") or "")
+        if not doc_id and not file_name:
+            continue
+        if (doc_id and doc_id in seen_ids) or (file_name and file_name in seen_names):
+            continue
+        if doc_id:
+            seen_ids.add(doc_id)
+        if file_name:
+            seen_names.add(file_name)
+        ref: dict = {"role": "review_evidence"}
+        if doc_id:
+            ref["document_id"] = doc_id
+        if file_name:
+            ref["file_name"] = file_name
+        refs.append(ref)
+    return refs
 
 
 def _result_to_item(
@@ -2238,6 +2345,7 @@ def update_result_status(
                     applicability=applicability,
                     context=_judge_correction_context(result),
                     note=note,
+                    evidence_refs=_correction_evidence_refs(result),
                     by_user_id=by_user_id,
                 )
             except Exception:  # pragma: no cover - 记账失败不影响结论落库

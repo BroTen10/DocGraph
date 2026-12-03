@@ -34,6 +34,7 @@ class CheckIntentOut(BaseModel):
     rule_count: int = 0
     created_at: str | None = None
     updated_at: str | None = None
+    rule_set_id: str | None = None
 
     class Config:
         from_attributes = True
@@ -77,11 +78,13 @@ def _to_out(row, rule_counts: dict[str, int]) -> CheckIntentOut:
         rule_count=rule_counts.get(row.name, 0),
         created_at=row.created_at.isoformat() if row.created_at else None,
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
+        rule_set_id=str(row.rule_set_id) if getattr(row, "rule_set_id", None) else None,
     )
 
 
 @router.get("", response_model=list[CheckIntentOut])
 def list_check_intents(
+    rule_set_id: uuid.UUID = Query(..., description="当前规则集；成员与状态按此隔离"),
     status: str | None = Query(
         default=None, description="按状态过滤：active / pending_review / rejected"
     ),
@@ -89,14 +92,20 @@ def list_check_intents(
     ctx: AuthContext = Depends(require_permission("rules.view")),
 ) -> list[CheckIntentOut]:
     """列出检查项注册表（含每个检查项被多少条规则使用）。"""
-    rows = check_intent_service.list_intents(db, ctx.tenant.id, status=status)
-    counts = check_intent_service.count_rules_by_intent(db, ctx.tenant.id)
+    try:
+        rows = check_intent_service.list_intents(
+            db, ctx.tenant.id, status=status, rule_set_id=rule_set_id
+        )
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    counts = check_intent_service.count_rules_by_intent(db, ctx.tenant.id, rule_set_id)
     return [_to_out(row, counts) for row in rows]
 
 
 @router.post("", response_model=CheckIntentOut, status_code=201)
 def create_check_intent(
     payload: CheckIntentCreate,
+    rule_set_id: uuid.UUID = Query(...),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> CheckIntentOut:
@@ -109,16 +118,23 @@ def create_check_intent(
             description=payload.description,
             sort_order=payload.sort_order,
             status=payload.status,
+            rule_set_id=rule_set_id,
         )
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _to_out(row, check_intent_service.count_rules_by_intent(db, ctx.tenant.id))
+    counts = check_intent_service.count_rules_by_intent(
+        db, ctx.tenant.id, rule_set_id
+    )
+    return _to_out(row, counts)
 
 
 @router.put("/{intent_id}", response_model=CheckIntentOut)
 def update_check_intent(
     intent_id: uuid.UUID,
     payload: CheckIntentUpdate,
+    rule_set_id: uuid.UUID = Query(...),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> CheckIntentOut:
@@ -132,18 +148,23 @@ def update_check_intent(
             description=payload.description,
             sort_order=payload.sort_order,
             status=payload.status,
+            rule_set_id=rule_set_id,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if row is None:
         raise HTTPException(status_code=404, detail="检查项不存在")
-    return _to_out(row, check_intent_service.count_rules_by_intent(db, ctx.tenant.id))
+    counts = check_intent_service.count_rules_by_intent(
+        db, ctx.tenant.id, rule_set_id
+    )
+    return _to_out(row, counts)
 
 
 @router.post("/{intent_id}/merge", response_model=CheckIntentOut)
 def merge_check_intent(
     intent_id: uuid.UUID,
     payload: CheckIntentMergeRequest,
+    rule_set_id: uuid.UUID = Query(...),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> CheckIntentOut:
@@ -155,24 +176,34 @@ def merge_check_intent(
     """
     try:
         row = check_intent_service.merge_intent(
-            db, ctx.tenant.id, intent_id, payload.target_id
+            db,
+            ctx.tenant.id,
+            intent_id,
+            payload.target_id,
+            rule_set_id=rule_set_id,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if row is None:
         raise HTTPException(status_code=404, detail="检查项不存在")
-    return _to_out(row, check_intent_service.count_rules_by_intent(db, ctx.tenant.id))
+    counts = check_intent_service.count_rules_by_intent(
+        db, ctx.tenant.id, rule_set_id
+    )
+    return _to_out(row, counts)
 
 
 @router.delete("/{intent_id}")
 def delete_check_intent(
     intent_id: uuid.UUID,
+    rule_set_id: uuid.UUID = Query(...),
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(require_permission("rules.manage")),
 ) -> dict:
     """删除检查项（仍被规则引用时拒绝，需先改名或合并）。"""
     try:
-        ok = check_intent_service.delete_intent(db, ctx.tenant.id, intent_id)
+        ok = check_intent_service.delete_intent(
+            db, ctx.tenant.id, intent_id, rule_set_id=rule_set_id
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not ok:

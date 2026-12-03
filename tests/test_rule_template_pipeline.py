@@ -59,6 +59,9 @@ def _pick(values: dict, *prefixes: str) -> str:
 
 
 class _FakeResult:
+    def __init__(self, scalar=None):
+        self._scalar = scalar
+
     def scalars(self):
         return self
 
@@ -66,7 +69,7 @@ class _FakeResult:
         return []
 
     def first(self):
-        return None
+        return self._scalar
 
     def scalar_one_or_none(self):
         return SimpleNamespace(tenant_id=uuid.UUID(int=1))
@@ -74,6 +77,19 @@ class _FakeResult:
 
 class _FakeDB:
     def execute(self, _statement):
+        from app.models import RuleSet
+
+        # 导入链路会按 rule_set_id 校验规则集并写检查项成员关系；
+        # 纯提示词用例没有真库，返回一个可写的最小规则集行即可。
+        if any(
+            description.get("entity") is RuleSet
+            for description in getattr(_statement, "column_descriptions", [])
+        ):
+            return _FakeResult(
+                scalar=SimpleNamespace(
+                    tenant_id=uuid.UUID(int=1), check_categories=[]
+                )
+            )
         return _FakeResult()
 
     def commit(self):

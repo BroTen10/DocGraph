@@ -282,7 +282,7 @@ export default function ResultsPage() {
         result: verdictModal.result,
         note: verdictModal.note.trim() || undefined,
       })
-      message.success('已改判：该修正会回灌给模型，同类问题不再判错')
+      message.success('已改判：结论、理由和证据引用已记录，将用于后续判定改进')
       setVerdictModal((s) => ({ ...s, open: false }))
       if (selectedId) await loadResult(selectedId)
     } catch (e) {
@@ -420,7 +420,7 @@ export default function ResultsPage() {
         <Space size={4} wrap>
           {resultTag(record.result)}
           {isHumanOverridden(record) && (
-            <Tooltip title="人工改判过：该修正已回灌给模型，同类问题不再判错">
+            <Tooltip title="人工改判过：结论、理由和证据引用已记录，将用于后续判定改进">
               <Tag color="gold" style={{ fontSize: 10 }}>已改判</Tag>
             </Tooltip>
           )}
@@ -540,7 +540,7 @@ export default function ResultsPage() {
           <Space size={4} wrap>
             {resultTag(v)}
             {isHumanOverridden(record) && (
-              <Tooltip title="人工改判过：该修正已回灌给模型，同类问题不再判错">
+              <Tooltip title="人工改判过：结论、理由和证据引用已记录，将用于后续判定改进">
                 <Tag color="gold" style={{ fontSize: 10 }}>已改判</Tag>
               </Tooltip>
             )}

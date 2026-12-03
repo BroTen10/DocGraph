@@ -19,6 +19,9 @@ vi.mock('../auth/AuthContext', () => ({
   useAuth: () => ({ hasPermission: () => true, user: null, memberships: [] }),
 }))
 vi.mock('../components/VersionCard', () => ({ default: () => null }))
+vi.mock('../context/RuleSetContext', () => ({
+  useRuleSet: () => ({ currentId: 'rs-1', current: { id: 'rs-1', name: '测试规则集' } }),
+}))
 
 const docType: DocTypeItem = {
   id: 'dt-1',
@@ -121,6 +124,8 @@ describe('DocTypesPage：别名只读 + 请求体不含别名字段', () => {
 })
 
 describe('CheckIntentsPage：别名只读 + 请求体不含 aliases', () => {
+  // 多次打开/关闭 antd 弹窗 + userEvent 逐键输入，全量并发时接近 30s 默认上限；
+  // 单跑约 16s。这里只放宽本用例的时间预算，断言与路径不变。
   it('新建与编辑都不再提交别名；别名以只读形式展示', async () => {
     vi.spyOn(checkIntentsApi, 'list').mockResolvedValue([intent])
     const create = vi.spyOn(checkIntentsApi, 'create').mockResolvedValue(intent)
@@ -142,13 +147,15 @@ describe('CheckIntentsPage：别名只读 + 请求体不含 aliases', () => {
     await userEvent.type(screen.getByLabelText('检查项名称'), '形式合规')
     await userEvent.click(confirmButton())
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-    expect(create.mock.calls[0][0]).not.toHaveProperty('aliases')
+    expect(create.mock.calls[0][0]).toBe('rs-1')
+    expect(create.mock.calls[0][1]).not.toHaveProperty('aliases')
 
     await userEvent.click(screen.getAllByRole('button', { name: /编\s*辑$/ })[0])
     expect((await screen.findAllByText('金额校验')).length).toBeGreaterThan(1)
     await userEvent.click(confirmButton())
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
-    expect(update.mock.calls[0][1]).not.toHaveProperty('aliases')
+    expect(update.mock.calls[0][0]).toBe('rs-1')
+    expect(update.mock.calls[0][2]).not.toHaveProperty('aliases')
 
     // 改名/状态更新仍照常提交（只读别名不影响其它字段）
     await userEvent.click(screen.getAllByRole('button', { name: /编\s*辑$/ })[0])
@@ -156,8 +163,8 @@ describe('CheckIntentsPage：别名只读 + 请求体不含 aliases', () => {
     await userEvent.type(screen.getByLabelText('检查项名称'), '金额核对')
     await userEvent.click(confirmButton())
     await waitFor(() => expect(update).toHaveBeenCalledTimes(2))
-    const payload = update.mock.calls[1][1] as unknown as Record<string, unknown>
+    const payload = update.mock.calls[1][2] as unknown as Record<string, unknown>
     expect(payload.name).toBe('金额核对')
     expect(payload).not.toHaveProperty('aliases')
-  })
+  }, 60_000)
 })

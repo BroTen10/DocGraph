@@ -310,6 +310,86 @@ def test_operand_and_checks() -> None:
     )
 
 
+def test_rule_requested_field_is_recovered_from_ocr_key_value_text() -> None:
+    """规则新增字段未进旧 OCR 模板时，原文事实仍可被引用与重算。"""
+
+    invoice = Document(
+        doc_type="销售发票",
+        file_name="invoice.pdf",
+        extracted_fields={"金额": 21028.16},
+        ocr_text=(
+            "合同号:1012866493 成交方式:FOB 运输方式:车运 "
+            "共计美元:2932.88 汇率:7.1698"
+        ),
+        ocr_confidence=0.98,
+    )
+    customs = Document(
+        doc_type="出口报关单",
+        file_name="customs.pdf",
+        extracted_fields={"总价": 2932.88, "币别": "美元"},
+        ocr_text="币别:美元\n总价:2932.88",
+        ocr_confidence=0.98,
+    )
+    bundle = build_evidence_bundle([customs, invoice])
+    intents = [
+        {
+            "evidence_needed": [
+                {"doc_type": "出口报关单", "field": "总价"},
+                {"doc_type": "增值税发票", "field": "共计美元"},
+            ]
+        }
+    ]
+
+    assert judge._enrich_legacy_bundle_from_rule_fields(bundle, [customs, invoice], intents) == 1
+    value, error = resolve_operand(
+        bundle, {"cite": "共计美元", "doc_type": "销售发票"}
+    )
+    assert error is None
+    assert float(value) == 2932.88
+    assert resolve_citation(bundle, "invoice.pdf", "共计美元", 2932.88)["ok"] is True
+    recovered = next(
+        fact
+        for fact in bundle["docs"][1]["facts"]
+        if fact["key"] == "共计美元"
+    )
+    assert recovered["source"] == "ocr_key_value_recovery"
+    assert "共计美元:2932.88" in recovered["raw"]
+
+    # 规则目标类型与实际注册类型不同时，只要该字段在证据包中有唯一文档类型，验证门也应该能重算。
+    ok, errors, _meta, _dropped = judge.verify_verdict(
+        bundle,
+        {"rule_id": "R0005"},
+        {
+            "rule_id": "R0005",
+            "verdict": "pass",
+            "confidence": 0.95,
+            "checks": [
+                {
+                    "op": "eq",
+                    "left": {"cite": "共计美元", "doc_type": "增值税发票"},
+                    "right": 2932.88,
+                    "ok": True,
+                }
+            ],
+            "citations": [{"doc": "invoice.pdf", "key": "共计美元", "value": 2932.88}],
+        },
+    )
+    assert ok, errors
+
+
+def test_raw_recovery_does_not_guess_undeclared_or_unlabelled_fields() -> None:
+    doc = Document(
+        doc_type="generic",
+        file_name="generic.pdf",
+        extracted_fields={},
+        ocr_text="alpha:123\n456",
+    )
+    bundle = build_evidence_bundle([doc])
+    intents = [{"evidence_needed": [{"doc_type": "generic", "field": "beta"}]}]
+    assert judge._enrich_legacy_bundle_from_rule_fields(bundle, [doc], intents) == 0
+    assert bundle["docs"][0]["facts"] == []
+
+
 # ============ 3. 意图编译 ============
 
 def test_gate_self_contradiction() -> None:
